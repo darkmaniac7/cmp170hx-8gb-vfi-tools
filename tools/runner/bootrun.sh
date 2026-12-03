@@ -17,7 +17,7 @@
 #      SENT0_CONTINUE, POISON_RESET
 #      (SENTINEL_EXPECT comes from the card function)
 # Exit codes: 1 bench never came up, 2 usage or config (or a run log it cannot write), 3 host guard or preflight
-# failed, 4 plan checksum failed or mismatched, 5 identity or die ID mismatch, 6 not a fresh boot (up longer than
+# failed, 4 plan checksum failed or mismatched (or the CORE_PIN_TAG import failed), 5 identity or die ID mismatch, 6 not a fresh boot (up longer than
 # FRESH_MAX, or the same boot id after the power cycle), 7 bench did not power off, 8 runner transfer failed,
 # 16 temperature gate (TMIN not reached within TCAP: no shot); otherwise the runner's own exit code (0 sequence done
 # or goldilocks held, 7 park failed, 9 controller off, 10 tipped, 13 partial held, 14 mistimed, 15 DSOV 0 held during a GFW stall,
@@ -72,14 +72,21 @@ if [ -n "$PLAN_FILES" ]; then
     || { echo "PLAN SHA FAILED (need $nf hashes on each side): stop"; exit 4; }
   [ "$a" = "$b" ] && echo "PLAN SHA MATCH ($CARD)" || { echo "PLAN SHA MISMATCH: stop"; exit 4; }
 fi
-ssh "$H" "mkdir -p $(printf %q "$BENCH_DIR")" && scp -q "$RUNNER" "$H:$BENCH_DIR/bisect_shots.py" \
-  && scp -q "$HERE/park.py" "$HERE/preflight.py" "$TOOLS/vfi_snap.py" "$TOOLS/vfi_common.py" "$H:$BENCH_DIR/" \
+STAGE_DIR=${BENCH_STAGE_DIR:-}
+if [ -z "$STAGE_DIR" ] && [ -f "$TOOLS/cimp/cimp_burn.py" ]; then
+  _PIN8=$(python3 -I -c 'import sys; sys.path.insert(0, sys.argv[1]); import cimp_burn as cb; print(cb.CORE_PIN_TAG)' "$TOOLS/cimp" 2>/dev/null || true)
+  [ -n "$_PIN8" ] || { echo "CORE_PIN_TAG import from $TOOLS/cimp/cimp_burn.py failed, so the per-pin staging dir is unknown and the shared $BENCH_DIR would be used (another checkout stages there): fix python3 / the checkout, or set BENCH_STAGE_DIR explicitly: stop"; exit 4; }
+  STAGE_DIR="$BENCH_DIR/burn-$_PIN8"
+fi
+: "${STAGE_DIR:=$BENCH_DIR}"
+ssh "$H" "mkdir -p $(printf %q "$STAGE_DIR")" && scp -q "$RUNNER" "$H:$STAGE_DIR/bisect_shots.py" \
+  && scp -q "$HERE/park.py" "$HERE/preflight.py" "$TOOLS/vfi_snap.py" "$TOOLS/vfi_common.py" "$TOOLS/cardlock.py" "$H:$STAGE_DIR/" \
   || { echo "RUNNER TRANSFER FAILED: stop"; exit 8; }
 L=${BOOTRUN_LOG:-${LOG_DIR:-.}/bootrun-$CARD.last}; mkdir -p "$(dirname "$L")"
 # the hold check below greps this file: empty it first, so a log tee cannot write never shows an old run's hold
 : 2>/dev/null > "$L" || { echo "RUN LOG $L is not writable: stop"; exit 2; }
 XENV="REPEAT=${REPEAT:-1} SHOTCAP=${SHOTCAP:-450} LOSTRUN=${LOSTRUN:-8} RESTORE_WAIT=${RESTORE_WAIT:-8.0} CELLLOST=${CELLLOST:-0} CLASSIFY_WRITE=${CLASSIFY_WRITE:-0} SENTINEL=${SENTINEL:-0x820410} BAD0_FOLLOWUP=${BAD0_FOLLOWUP:-0} GFW_WAIT=${GFW_WAIT:-5} LOST_NOPARK=${LOST_NOPARK:-0} PARTIAL_CONTINUE=${PARTIAL_CONTINUE:-0} SHOOT_THROUGH_STALLS=${SHOOT_THROUGH_STALLS:-0} STALLRUN=${STALLRUN:-8} SENT0_CONTINUE=${SENT0_CONTINUE:-0} POISON_RESET=${POISON_RESET:-0} SENTINEL_EXPECT=$SENTINEL_EXPECT"
-ssh "$H" "bash -s -- $(printf '%q ' "$TAG" "$SEQ" "$GPC" "$SMC" "$FLOOR" "$TMIN" "$TCAP" "$TRACE" "$PARK_EACH" "$XENV" "${RUNTO:-900}" "$BENCH_DIR" "$BENCH_PY" "${BENCH_TASKSET:-}" "$PORT" "$CARD_BDF" "${GLITCH_CMDLINE:-}" "${MASK_PCIEHP:-0}" "${TSTART:-99999}" "$DIE")" <<'R' | tee "$L"
+ssh "$H" "bash -s -- $(printf '%q ' "$TAG" "$SEQ" "$GPC" "$SMC" "$FLOOR" "$TMIN" "$TCAP" "$TRACE" "$PARK_EACH" "$XENV" "${RUNTO:-900}" "$STAGE_DIR" "$BENCH_PY" "${BENCH_TASKSET:-}" "$PORT" "$CARD_BDF" "${GLITCH_CMDLINE:-}" "${MASK_PCIEHP:-0}" "${TSTART:-99999}" "$DIE")" <<'R' | tee "$L"
 TAG=$1; SEQ=$2; GPC=$3; SMC=$4; FLOOR=$5; TMIN=$6; TCAP=$7; TRACE=$8; PARK_EACH=$9; XENV=${10}; RUNTO=${11}
 D=${12}; PY=${13}; TS=${14}; PORT=${15}; BDF=${16}; CMDW=${17}; MASK=${18}; TSTART=${19:-99999}; DIE=${20:-}
 PYV="$TS $PY"
@@ -91,15 +98,15 @@ lsmod | grep -q '^nvidia ' && stop "HOST GUARD: the nvidia module is loaded" 3
 lsmod | grep -q '^nouveau ' && stop "HOST GUARD: the nouveau module is loaded" 3
 [ ! -e /sys/kernel/security/lockdown ] || grep -q '\[none\]' /sys/kernel/security/lockdown || stop "HOST GUARD: kernel lockdown is on (Secure Boot?)" 3
 if [ -z "$BDF" ]; then
-  mapfile -t B < <(lspci -Dn -d 10de:20c2 | awk '{print $1}')
-  [ ${#B[@]} -eq 1 ] || stop "HOST GUARD: expected exactly one 10de:20c2 card, found ${#B[@]}" 3
+  mapfile -t B < <({ lspci -Dn -d 10de:20c2; lspci -Dn -d 10de:20b5; } | awk '{print $1}' | sort -u)
+  [ ${#B[@]} -eq 1 ] || stop "HOST GUARD: expected exactly one 10de:20c2 card (or 10de:20b5), found ${#B[@]}" 3
   BDF=${B[0]}
 fi
 [ -e "/sys/bus/pci/devices/$BDF" ] || stop "HOST GUARD: no PCI device $BDF" 3
 # vendor and device from sysfs (cached by the kernel, no config access) before any config or BAR0 access: a stale bdf
 # must not reach another device
 ID="$(cat "/sys/bus/pci/devices/$BDF/vendor" 2>/dev/null):$(cat "/sys/bus/pci/devices/$BDF/device" 2>/dev/null)"
-[ "$ID" = 0x10de:0x20c2 ] || stop "HOST GUARD: $BDF is $ID, not a 10de:20c2 card" 3
+[ "$ID" = 0x10de:0x20c2 ] || [ "$ID" = 0x10de:0x20b5 ] || stop "HOST GUARD: $BDF is $ID, not a 10de:20c2 card (or 10de:20b5)" 3
 DRV=$(basename "$(readlink "/sys/bus/pci/devices/$BDF/driver" 2>/dev/null)" 2>/dev/null)
 [ -z "$DRV" ] || [ "$DRV" = pci-stub ] || stop "HOST GUARD: driver $DRV is bound to $BDF (only pci-stub is allowed)" 3
 [ -e "$PORT" ] || stop "HOST GUARD: no Pico serial port at $PORT" 3
@@ -118,9 +125,19 @@ case "$GFW" in 0x1) stop "HOST GUARD: GFW boot progress reads 0x01 (still bootin
 echo "card $BDF gfw=$GFW pico=$PORT"
 CRP=$(basename "$(dirname "$(readlink -f "/sys/bus/pci/devices/$BDF")")")
 if [ "$MASK" = 1 ] && lspci -s "$CRP" -vv 2>/dev/null | grep -q "HotPlug+"; then setpci -s "$CRP" CAP_EXP+18.w=0000:1028; echo "pciehp interrupts masked on $CRP (SltCtl=$(setpci -s "$CRP" CAP_EXP+18.w))"; fi
-temp(){ $PYV -I -c "import sys
+temp(){ $PYV -I -c "import os, sys
+sys.path.insert(0, sys.argv[2])
+import cardlock
 from ga100vfi.glitch import Card
-c = Card(sys.argv[1]); d = c.read(0x25, 0x8D, 2); print(d[0] | d[1] << 8); c.close()" "$PORT" 2>/dev/null; }
+lk = cardlock.take_wait(os.environ.get('VFI_PICO_LOCK', cardlock.PICO_LOCK_PATH), wait_s=2.0)
+try:
+    c = Card(sys.argv[1])
+    try:
+        d = c.read(0x25, 0x8D, 2); print(d[0] | d[1] << 8)
+    finally:
+        c.close()
+finally:
+    os.close(lk)" "$PORT" "$D" 2>/dev/null; }
 timeout 60 $PYV -I "$D/preflight.py" "$PORT" > /tmp/vfi-pf.out 2>&1; grep -E "PREFLIGHT|pico v" /tmp/vfi-pf.out
 grep -q "PREFLIGHT OK" /tmp/vfi-pf.out || { echo "PREFLIGHT FAILED: stop"; tail -4 /tmp/vfi-pf.out; exit 3; }
 timeout 60 $PYV -E -s "$D/vfi_snap.py" --bdf "$BDF" --port "$PORT" --label preflight --outdir "$D/snaps" ${DIE:+--die-id "$DIE"} > /tmp/vfi-snap.out 2>&1
@@ -155,7 +172,7 @@ if grep -q "^>>> GOLDILOCKS HELD" "$L"; then
   fi
   if [ -n "${ON_HOLD:-}" ]; then echo -n "NO_ON_HOLD=1, the ON_HOLD hook was not run: stopping here."
   else echo -n "No ON_HOLD hook set: stopping here."; fi
-  echo " Read the held state on the bench (vfi_snap.py in $BENCH_DIR), then park (park.py) or power-cycle."
+  echo " Read the held state on the bench (vfi_snap.py in $STAGE_DIR), then park (park.py) or power-cycle."
   exit 0
 fi
 r=$(grep -E "TIPPED|MISTIMED at|PARTIAL HELD|STALL DSOV0 HELD|sequence exhausted|CONTROLLER OFF|NO DIP|STOP|FAILED|MISMATCH|HOST GUARD" "$L" | head -1)

@@ -1360,7 +1360,8 @@ def cmd_strategy(a):
 def main(argv=None):
     p = argparse.ArgumentParser(prog="goldilocks_hunt.py", description=__doc__.split("\n\n")[0],
                                 formatter_class=argparse.RawDescriptionHelpFormatter,
-                                epilog="Run `goldilocks_hunt.py strategy` for the strategy and the stop rules.")
+                                epilog="Run `goldilocks_hunt.py strategy` for the strategy and the stop rules.",
+                                allow_abbrev=False)
     sub = p.add_subparsers(dest="cmd", required=True)
 
     def plan_opts(sp, reps, pw=DEFAULT_PW):
@@ -1386,7 +1387,7 @@ def main(argv=None):
         sp.add_argument("--out", help="write the plan JSON to this file (for `run`)")
         sp.add_argument("--json", action="store_true", help="print the plan JSON instead of the summary")
 
-    sp = sub.add_parser("train", help="phase 2: community train ladder")
+    sp = sub.add_parser("train", help="phase 2: community train ladder", allow_abbrev=False)
     sp.add_argument("--depths", help="comma-separated mV list, shallow first (default: --from to --to in VID steps)")
     sp.add_argument("--from", dest="from_mv", type=int, default=400, help="shallowest depth, mV (default 400)")
     sp.add_argument("--to", dest="to_mv", type=int, default=350, help="deepest depth, mV (default 350)")
@@ -1396,7 +1397,7 @@ def main(argv=None):
     plan_opts(sp, 4)
     sp.set_defaults(func=cmd_train)
 
-    sp = sub.add_parser("readmap", help="phase 3: fuse-read window map (one fast dip after the release)")
+    sp = sub.add_parser("readmap", help="phase 3: fuse-read window map (one fast dip after the release)", allow_abbrev=False)
     sp.add_argument("--v", required=True, help="depth(s), mV: the poison-edge code of the train map")
     sp.add_argument("--s1-from", type=int, default=40)
     sp.add_argument("--s1-to", type=int, default=160)
@@ -1404,7 +1405,7 @@ def main(argv=None):
     plan_opts(sp, 3)
     sp.set_defaults(func=cmd_readmap)
 
-    sp = sub.add_parser("init", help="phase 4: init-phase release-edge scan (one fast dip ending at or before the release)")
+    sp = sub.add_parser("init", help="phase 4: init-phase release-edge scan (one fast dip ending at or before the release)", allow_abbrev=False)
     sp.add_argument("--depths", default="450,425,400,388,381,375", help="mV list, shallow first (default 450,425,400,388,381,375)")
     sp.add_argument("--s1-from", type=int, default=-47, help="latest s1, us (default -47: the write ends at the release)")
     sp.add_argument("--s1-to", type=int, default=-100)
@@ -1412,7 +1413,7 @@ def main(argv=None):
     plan_opts(sp, 3)
     sp.set_defaults(func=cmd_init)
 
-    sp = sub.add_parser("slow", help="phase 5: slow-slew (fast 0) edge scan at one code")
+    sp = sub.add_parser("slow", help="phase 5: slow-slew (fast 0) edge scan at one code", allow_abbrev=False)
     sp.add_argument("--v", required=True, help="depth(s), mV: the code where s1 -47 reads under and earlier is poison")
     sp.add_argument("--s1-from", type=int, default=-47)
     sp.add_argument("--s1-to", type=int, default=-100)
@@ -1420,7 +1421,7 @@ def main(argv=None):
     plan_opts(sp, 2)
     sp.set_defaults(func=cmd_slow)
 
-    sp = sub.add_parser("dwell", help="many shots at one cell, optionally over several fresh boots")
+    sp = sub.add_parser("dwell", help="many shots at one cell, optionally over several fresh boots", allow_abbrev=False)
     sp.add_argument("--v", type=int, required=True)
     sp.add_argument("--s1", type=int, default=None, help="first dip write start relative to the release, us")
     sp.add_argument("--td", type=int, default=None, help="td instead of --s1 (s1 = td - delay)")
@@ -1432,7 +1433,7 @@ def main(argv=None):
     plan_opts(sp, 10)
     sp.set_defaults(func=cmd_dwell)
 
-    sp = sub.add_parser("overlap", help="phase 6, push3 only: one long dip, restore write in flight across the release")
+    sp = sub.add_parser("overlap", help="phase 6, push3 only: one long dip, restore write in flight across the release", allow_abbrev=False)
     sp.add_argument("--v", default="388,381,375,369", help="depths, mV, shallow first (default 388,381,375,369)")
     sp.add_argument("--s1", default="-177,-130", help="dip write starts, us (default -177,-130: falls near -130 and -83)")
     sp.add_argument("--rises", default="0,3,7,11,17", help="when the rail is back up, us after the release (default 0,3,7,11,17)")
@@ -1442,7 +1443,7 @@ def main(argv=None):
     plan_opts(sp, 1)
     sp.set_defaults(func=cmd_overlap, vr=625)
 
-    sp = sub.add_parser("check", help="legality of a step list (JSON or file) or a plan file")
+    sp = sub.add_parser("check", help="legality of a step list (JSON or file) or a plan file", allow_abbrev=False)
     sp.add_argument("steps")
     sp.add_argument("--allow-overlap", action="store_true", help="push3: writes in flight across the release are legal")
     sp.add_argument("--floor", type=int, default=None, help="floor, mV (default: the plan's FLOOR, else none)")
@@ -1450,13 +1451,13 @@ def main(argv=None):
     sp.add_argument("-v", "--verbose", action="store_true", help="print each step's write timeline")
     sp.set_defaults(func=cmd_check)
 
-    sp = sub.add_parser("tally", help="per-cell counts and codes from runner logs, edges and the next phase")
+    sp = sub.add_parser("tally", help="per-cell counts and codes from runner logs, edges and the next phase", allow_abbrev=False)
     sp.add_argument("logs", nargs="+", help="log files or directories (bootrun logs, runner output)")
     sp.add_argument("--skip-after-park", action="store_true", help="also leave out shots right after a park")
     sp.add_argument("--json", action="store_true")
     sp.set_defaults(func=cmd_tally)
 
-    sp = sub.add_parser("run", help="drive bootrun.sh through a plan (dry run unless --execute)")
+    sp = sub.add_parser("run", help="drive bootrun.sh through a plan (dry run unless --execute)", allow_abbrev=False)
     sp.add_argument("plan")
     sp.add_argument("--card", required=True, help="the card name in bench.conf (card_<name>)")
     sp.add_argument("--execute", action="store_true", help="really power-cycle and shoot")
@@ -1471,7 +1472,7 @@ def main(argv=None):
     sp.add_argument("--pw-min", type=int, default=W)
     sp.set_defaults(func=cmd_run)
 
-    sp = sub.add_parser("strategy", help="print the strategy, the agent loop and the stop rules")
+    sp = sub.add_parser("strategy", help="print the strategy, the agent loop and the stop rules", allow_abbrev=False)
     sp.set_defaults(func=cmd_strategy)
 
     a = p.parse_args(argv)

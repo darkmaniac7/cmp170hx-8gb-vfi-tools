@@ -122,9 +122,31 @@ const PARITY = fs.readdirSync(path.join(HERE, 'cases')).filter((f) => /^C\d+/.te
 const parityRuns = {};
 PARITY.forEach((name) => {
   const c = loadCase(name);
-  const rep = FP.run(JSON.stringify(c.dump), { groups: c.groups });
-  const r = ref('plan', [path.join(HERE, 'cases', name + '.json')]);
-  parityRuns[name] = { c, rep, r };
+  let dumpForParity = c.dump;
+  let groupsForParity = c.groups;
+  let r;
+  if (name === 'C02-sample-all-groups') {
+    const combinedRep = FP.run(JSON.stringify(c.dump), { groups: c.groups });
+    check('C02-sample-all-groups: combined core+sys_pipe on pre-Green sample is refused (strict Red line 7)',
+      combinedRep.planState === 'refused' &&
+      hasMsg(combinedRep.refusals, 'separate pass after Green is verified cold') &&
+      hasMsg(combinedRep.refusals, 'extended groups need a completed Green burn verified cold'),
+      combinedRep.refusals);
+    const coreRep = FP.run(JSON.stringify(c.dump), { groups: { compute: true, memory: true, pcie: true } });
+    dumpForParity = clone(c.dump);
+    if (coreRep.plan) {
+      coreRep.plan.records.forEach((rec) => { dumpForParity.ff_rows[String(rec.row)] = FP.hex(rec.word, 8); });
+      Object.keys(coreRep.targets).forEach((k) => {
+        if (FP.BY_KEY[k].group !== 'pcie') { dumpForParity.option_words[k] = FP.pyHex(coreRep.targets[k]); }
+      });
+    }
+    groupsForParity = { compute: false, memory: false, pcie: false, nvlink: true, sys_pipe: true };
+    r = refPlanFor(dumpForParity, groupsForParity);
+  } else {
+    r = ref('plan', [path.join(HERE, 'cases', name + '.json')]);
+  }
+  const rep = FP.run(JSON.stringify(dumpForParity), { groups: groupsForParity });
+  parityRuns[name] = { c: Object.assign({}, c, { dump: dumpForParity, groups: groupsForParity }), rep, r };
   const tag = name + ': ';
   if (!check(tag + 'planner accepts and plans', rep.ok && (rep.planState === 'ok' || rep.planState === 'noop'), { state: rep.planState, refusals: rep.refusals, errors: rep.errors })) { return; }
   if (!check(tag + 'ffcalc loads, analyzes and plans', !r.load_error && !r.analysis_error && !r.plan_error, r)) { return; }
@@ -142,7 +164,7 @@ PARITY.forEach((name) => {
   check(tag + 'GiB now = ffcalc fb_now_gib', a.fbp.nowGib === r.analysis.fb_now_gib, [a.fbp.nowGib, r.analysis.fb_now_gib]);
   check(tag + 'used and blank FF rows = ffcalc', rep.used === r.analysis.ff_rows_used && rep.blank === r.analysis.ff_rows_free,
     [rep.used, rep.blank, r.analysis.ff_rows_used, r.analysis.ff_rows_free]);
-  const curDiff = FP.FIELDS.filter((f) => rep.current[f.key] !== r.analysis.current[f.key]).map((f) => f.key);
+  const curDiff = FP.FIELDS.filter((f) => Object.prototype.hasOwnProperty.call(r.analysis.current, f.key) && rep.current[f.key] !== r.analysis.current[f.key]).map((f) => f.key);
   check(tag + 'current field values decoded from the FF rows = ffcalc decode_current', curDiff.length === 0, curDiff);
   /* records */
   const mine = plannerRecs(rep);
@@ -156,12 +178,12 @@ PARITY.forEach((name) => {
   }).map((x) => x.chain + ':' + x.block);
   check(tag + 'same fields per record', fDiff.length === 0, fDiff);
   check(tag + 'same row numbers used (order may differ)', setEq(mine.map((x) => x.row), theirs.map((x) => x.row)));
-  const rows = rowsOfDump(c.dump);
+  const rows = rowsOfDump(dumpForParity);
   check(tag + 'identical final replayed state', eq(finalBlocksOf(rows, mine), r.final_blocks));
   check(tag + "planner's own simulation passed", !rep.plan || (rep.simulation && rep.simulation.ok), rep.simulation && rep.simulation.errors);
   if (rep.plan) {
     const exported = JSON.parse(FP.exportPlan(rep));
-    const s = refSim(c.dump, exported);
+    const s = refSim(dumpForParity, exported);
     check(tag + 'ffcalc simulate on the exported plan: 0 errors', s.errors.length === 0, s.errors);
     check(tag + 'ffcalc simulate: nothing pending among the planned fields', s.pending.filter((k) => rep.selectedKeys.indexOf(k) >= 0).length === 0, s.pending);
     /* rows consecutive from last used + 1 */
@@ -170,7 +192,7 @@ PARITY.forEach((name) => {
     /* lab order */
     const groupsSeq = mine.map((x) => x.placedIn);
     const order = FP.GROUP_ORDER;
-    check(tag + 'group order compute, memory, PCIe, NVLink, SYS_PIPE', groupsSeq.every((g, i) => i === 0 || order.indexOf(groupsSeq[i - 1]) <= order.indexOf(g)), groupsSeq);
+    check(tag + 'group order compute, memory, PCIe, NVDEC, NVJPG/OFA, SYS_PIPE, NVLink', groupsSeq.every((g, i) => i === 0 || order.indexOf(groupsSeq[i - 1]) <= order.indexOf(g)), groupsSeq);
     const comp = mine.filter((x) => x.placedIn === 'compute');
     const memr = mine.filter((x) => x.placedIn === 'memory');
     if (comp.some((x) => x.chain === 1 && x.block === 8)) { check(tag + 'compute ends with chain 1 block 8', comp[comp.length - 1].block === 8); }
@@ -213,7 +235,7 @@ PARITY.forEach((name) => {
   const s02 = parityRuns['C02-sample-all-groups'];
   if (s02 && s02.rep.plan) {
     const b23 = s02.rep.plan.records.filter((x) => x.chain === 1 && x.block === 23);
-    check('C02: block 23 (NVLink and SYS_PIPE) written once with a warning', b23.length === 1 && hasMsg(s02.rep.warnings, 'block 23 carries changes for nvlink and sys_pipe'));
+    check('C02: block 23 (SYS_PIPE and NVLink) written once with a warning', b23.length === 1 && hasMsg(s02.rep.warnings, 'block 23 carries changes for sys_pipe and nvlink'));
   }
   const s12 = parityRuns['C12-few-free-rows'];
   if (s12) { check('C12: warns that fewer than 16 blank rows remain', hasMsg(s12.rep.warnings, 'blank FF rows would remain')); }
@@ -283,7 +305,7 @@ sec('rows file');
   const r = refRows(text);
   const nz = Object.keys(r.rows).filter((k) => +k >= 222 && +k <= 486 && r.rows[k] !== 0).length;
   check('decoded record count = nonzero FF rows', rep.decoded.length === nz, [rep.decoded.length, nz]);
-  const diff = FP.FIELDS.filter((f) => rep.current[f.key] !== r.current[f.key]).map((f) => f.key);
+  const diff = FP.FIELDS.filter((f) => Object.prototype.hasOwnProperty.call(r.current, f.key) && rep.current[f.key] !== r.current[f.key]).map((f) => f.key);
   check('decoded field values = ffcalc decode_current', diff.length === 0, diff);
   check('superseded records are marked', rep.decoded.filter((x) => x.supersededBy).length === 4);
   const samples = [
@@ -465,6 +487,820 @@ sec('after the burn');
 })();
 
 /* ======================================================================= */
+sec('extended mig/media');
+(function () {
+  const c = loadCase('C03-published-full');
+  const oldSnap = clone(c.vfi_snap);
+  const oldCoreRep = FP.run(JSON.stringify(oldSnap), {});
+  const oldCoreExport = FP.exportPlan(oldCoreRep);
+  const oldCoreObj = oldCoreExport ? JSON.parse(oldCoreExport) : null;
+  const SWEEP_SHA = 'a'.repeat(64);
+  const SWEEP_SHA_UP = 'A'.repeat(64);
+  const SWEEP_SNAP_SHA = 'b'.repeat(64);
+  const SWEEP_LOG_SHA = 'c'.repeat(64);
+  const SWEEP_TOOL = 'tools/burn/media_sweep.py';
+  const SWEEP_UTC = '2026-01-02T00:00:00Z';
+
+  function snapDieId(snapObj) {
+    return snapObj.rows.slice(8, 16)
+      .map((v) => (parseInt(v, 16) >>> 0).toString(16).padStart(8, '0'))
+      .join('');
+  }
+  const SNAP_DIE_ID = snapDieId(oldSnap);
+  const OTHER_DIE_ID = (SNAP_DIE_ID[0] === '0' ? '1' : '0') + SNAP_DIE_ID.slice(1);
+
+  function makeSweep(masks, extra) {
+    const out = Object.assign({
+      die_id: SNAP_DIE_ID,
+      log_sha256: SWEEP_LOG_SHA,
+      mode: 'log',
+      sha256: SWEEP_SHA,
+      snapshot_sha256: SWEEP_SNAP_SHA,
+      tool: SWEEP_TOOL,
+      utc: SWEEP_UTC
+    }, masks || {}, extra || {});
+    return out;
+  }
+  function makeAttestSweep(masks, extra) {
+    const out = Object.assign({
+      attested_card: 'card-test-01',
+      die_id: SNAP_DIE_ID,
+      mode: 'owner_attestation',
+      sha256: SWEEP_SHA,
+      snapshot_sha256: SWEEP_SNAP_SHA,
+      tool: SWEEP_TOOL,
+      utc: SWEEP_UTC
+    }, masks || {}, extra || {});
+    return out;
+  }
+  function extGroups(extra) {
+    return Object.assign({ compute: false, memory: false, pcie: false }, extra || {});
+  }
+
+  check('core-only export omits allow_extended_groups, media_keep_off and media_sweep',
+    !!oldCoreObj && !('allow_extended_groups' in oldCoreObj) && !('media_keep_off' in oldCoreObj) && !('media_sweep' in oldCoreObj));
+  check('core-only exportPlan ignores stray media_sweep opts (b9a113d byte-identity)',
+    FP.exportPlan(oldCoreRep, { media_keep_off: { nvdec: 0 }, media_sweep: makeSweep({ nvdec_mask: 0 }) }) === oldCoreExport);
+  check('FusePlan exposes FIELDS, KEEP_FIELDS and EXTENDED_GROUPS',
+    Array.isArray(FP.FIELDS) && Array.isArray(FP.KEEP_FIELDS) && eq(FP.EXTENDED_GROUPS, ['sys_pipe', 'nvdec', 'nvjpg_ofa']));
+  check('no "or plan all groups together" escape wording in fuseplan.html',
+    HTML.indexOf('or plan all groups together') < 0);
+
+  const ALL_EXT_REGS = [
+    'OPT_SYS_PIPE_DISABLE', 'OPT_SYS_PIPE_DEFECTIVE', 'OPT_SYS_PIPE_STATUS',
+    'OPT_NVDEC_DISABLE', 'OPT_NVDEC_STATUS',
+    'OPT_NVJPG_DISABLE', 'OPT_NVJPG_STATUS',
+    'OPT_OFA_DISABLE', 'OPT_OFA_STATUS',
+    'OPT_NVLINK_DISABLE', 'OPT_NVLINK_DEFECTIVE', 'OPT_NVLINK_STATUS'
+  ];
+
+  function makeExtSnap(opts) {
+    opts = opts || {};
+    const s = clone(c.vfi_snap);
+    /* Put chain 1 block 9 = 0x0004 (bit146=1) into a free FF row if requested. */
+    if (opts.withBlk9 !== false) {
+      let last = 221;
+      for (let r = 222; r <= 486; r++) { if (parseInt(s.rows[r], 16) !== 0) { last = r; } }
+      s.rows[last + 1] = FP.hex(FP.encode(1, 9, opts.blk9 !== undefined ? opts.blk9 : 0x0004), 8);
+      s.rows_nonzero = s.rows.filter((x) => parseInt(x, 16) !== 0).length;
+    }
+    s.ext_regs_captured = true;
+    s.regs.OPT_SYS_PIPE_DISABLE = FP.hex(opts.sysDis !== undefined ? opts.sysDis : 0xfe, 8);
+    s.regs.OPT_SYS_PIPE_DEFECTIVE = FP.hex(opts.sysDef !== undefined ? opts.sysDef : 0x00, 8);
+    s.regs.OPT_SYS_PIPE_STATUS = FP.hex(opts.sysSt !== undefined ? opts.sysSt : 0xfe, 8);
+    s.regs.OPT_NVDEC_DISABLE = FP.hex(opts.nvdecDis !== undefined ? opts.nvdecDis : 0x1f, 8);
+    s.regs.OPT_NVDEC_STATUS = FP.hex(opts.nvdecSt !== undefined ? opts.nvdecSt : 0x1f, 8);
+    s.regs.OPT_NVJPG_DISABLE = FP.hex(opts.nvjpgDis !== undefined ? opts.nvjpgDis : 1, 8);
+    s.regs.OPT_NVJPG_STATUS = FP.hex(opts.nvjpgSt !== undefined ? opts.nvjpgSt : 1, 8);
+    s.regs.OPT_OFA_DISABLE = FP.hex(opts.ofaDis !== undefined ? opts.ofaDis : 1, 8);
+    s.regs.OPT_OFA_STATUS = FP.hex(opts.ofaSt !== undefined ? opts.ofaSt : 1, 8);
+    s.regs.OPT_NVLINK_DISABLE = FP.hex(opts.nvlinkDis !== undefined ? opts.nvlinkDis : 0x7, 8);
+    s.regs.OPT_NVLINK_DEFECTIVE = FP.hex(opts.nvlinkDef !== undefined ? opts.nvlinkDef : 0x0, 8);
+    s.regs.OPT_NVLINK_STATUS = FP.hex(opts.nvlinkSt !== undefined ? opts.nvlinkSt : 0x7, 8);
+    s.row_read_watch = [
+      'CRC_STATUS', 'DEBUGCTRL', 'DSOV', 'FBP_DEFECTIVE', 'FBP_DISABLE', 'FBP_R_820368', 'FBP_STATUS',
+      'FBIO_DEFECTIVE', 'FBIO_DISABLE', 'FBPA_DEFECTIVE', 'GPC_DEFECTIVE', 'GPC_DISABLE', 'GPC_STATUS',
+      'IFF_RECORD', 'OPT_DISABLE_GEN3_SPEED', 'OPT_PCIE_BOOT_GEN23_DIS', 'OPT_PCIE_BOOT_GEN3_DIS',
+      'OPT_PCIE_MAGIC_BITS_D', 'PES_DEFECTIVE', 'PES_DISABLE', 'PMC_BOOT_0', 'ROP_L2_DEFECTIVE', 'ROP_L2_DISABLE'
+    ].concat(ALL_EXT_REGS);
+    return s;
+  }
+
+  function applyCoreGroups(s, grp) {
+    const repG = FP.run(JSON.stringify(s), { groups: grp });
+    if (!repG.plan) { throw new Error('core group fixture failed: ' + repG.refusals.join(' | ')); }
+    const out = clone(s);
+    repG.plan.records.forEach((r) => { out.rows[r.row] = FP.hex(r.word, 8); });
+    out.rows_nonzero = out.rows.filter((x) => parseInt(x, 16) !== 0).length;
+    if (grp.compute) {
+      out.regs.GPC_DISABLE = FP.hex(repG.targets.gpc_disable, 8);
+      out.regs.GPC_STATUS = FP.hex(repG.targets.gpc_disable, 8);
+      out.regs.PES_DISABLE = FP.hex(repG.targets.pes_disable, 8);
+      out.per_gpc.tpc_disable = [];
+      for (let i = 0; i < 8; i++) { out.per_gpc.tpc_disable.push(FP.pyHex(repG.targets['tpc_gpc' + i + '_disable'])); }
+      out.per_gpc.tpc_status = out.per_gpc.tpc_disable.slice();
+      out.sm_status_now = repG.analysis.sm.ceiling.total;
+    }
+    if (grp.memory) {
+      out.regs.FBP_DISABLE = FP.hex(repG.targets.fbp_disable, 8);
+      out.regs.FBP_STATUS = FP.hex(repG.targets.fbp_disable, 8);
+      out.regs.FBP_R_820368 = FP.hex(repG.targets.fbpa_disable, 8);
+      out.regs.FBIO_DISABLE = FP.hex(repG.targets.fbio_disable, 8);
+      out.regs.ROP_L2_DISABLE = FP.hex(repG.targets.rop_l2_disable, 8);
+    }
+    if (grp.pcie) {
+      out.regs.OPT_DISABLE_GEN3_SPEED = '0x00000000';
+      out.regs.OPT_PCIE_MAGIC_BITS_D = '0x14680000';
+      out.regs.OPT_PCIE_BOOT_GEN23_DIS = '0x00000000';
+      out.regs.OPT_PCIE_BOOT_GEN3_DIS = '0x00000000';
+    }
+    return out;
+  }
+
+  function applyCoreGreen(s) {
+    return applyCoreGroups(s, { compute: true, memory: true, pcie: true });
+  }
+
+  function makePostGreenExtSnap(opts) {
+    return applyCoreGreen(makeExtSnap(opts));
+  }
+
+  function appendRow(s, chain, block, data) {
+    let last = 221;
+    for (let r = 222; r <= 486; r++) { if (parseInt(s.rows[r], 16) !== 0) { last = r; } }
+    s.rows[last + 1] = FP.hex(FP.encode(chain, block, data), 8);
+    s.rows_nonzero = s.rows.filter((x) => parseInt(x, 16) !== 0).length;
+    return last + 1;
+  }
+
+  /* Core-only export on a snapshot with the new MIG/Media regs (same FF rows) is byte-identical to the old snapshot */
+  const newSnapSameRows = makeExtSnap({ withBlk9: false });
+  const newCoreRep = FP.run(JSON.stringify(newSnapSameRows), {});
+  check('core-only export on new snapshot is byte-identical to old snapshot',
+    newCoreRep.planState === 'ok' && FP.exportPlan(newCoreRep) === oldCoreExport);
+
+  /* parity-01 / gates-03 / mutants-08: core-only export unaffected by inconsistent/out-of-field extended registers */
+  const badExtCoreSnap = makeExtSnap({
+    withBlk9: false,
+    sysDis: 0xbadf5040, sysSt: 0xbadf5040, sysDef: 0x1ff,
+    nvdecDis: 0x0f, nvdecSt: 0x0f,
+    nvlinkDis: 0x0, nvlinkSt: 0x0
+  });
+  const badExtCoreRep = FP.run(JSON.stringify(badExtCoreSnap), {});
+  check('parity-01: core-only export on snapshot with inconsistent/out-of-field extended regs is byte-identical to b9a113d',
+    badExtCoreRep.planState === 'ok' && FP.exportPlan(badExtCoreRep) === oldCoreExport, badExtCoreRep.refusals);
+
+  /* Green-only refusal list returns early on pre-planning refusals (SM self-check) */
+  const sGreenEarlyRef = clone(oldSnap);
+  sGreenEarlyRef.sm_status_now = 999;
+  sGreenEarlyRef.regs.FBP_DISABLE = '0x00000850';
+  const repGreenEarlyRef = FP.run(JSON.stringify(sGreenEarlyRef), {});
+  check('Green-only SM-count refusal stops before checkLive',
+    repGreenEarlyRef.planState === 'refused' && repGreenEarlyRef.refusals.length === 1 &&
+    hasMsg(repGreenEarlyRef.refusals, "snapshot's own SM counts") &&
+    !hasMsg(repGreenEarlyRef.refusals, 'OPT_FBP_DISABLE'), repGreenEarlyRef.refusals);
+
+  /* STRICT Red line 7 (extended groups require Green complete):
+     (1) ANY combined core + extended selection is refused on both pre-Green and post-Green snapshots.
+     (2) ANY incomplete core field (compute, memory, or PCIe) refuses every ext-only group. */
+  const sPre = makeExtSnap();
+  const sPost = makePostGreenExtSnap();
+  [
+    ['all-core+sys_pipe', { compute: true, memory: true, pcie: true, sys_pipe: true }, {}, null],
+    ['all-core+nvdec', { compute: true, memory: true, pcie: true, nvdec: true }, { nvdec: 0 }, makeSweep({ nvdec_mask: 0 })],
+    ['all-core+nvjpg_ofa', { compute: true, memory: true, pcie: true, nvjpg_ofa: true }, { nvjpg_ofa: 0 }, makeSweep({ nvjpg_ofa: 0 })],
+    ['all-core+all-ext', { compute: true, memory: true, pcie: true, nvdec: true, nvjpg_ofa: true, sys_pipe: true }, { nvdec: 0, nvjpg_ofa: 0 }, makeSweep({ nvdec_mask: 0, nvjpg_ofa: 0 })],
+    ['compute+sys_pipe', { compute: true, memory: false, pcie: false, sys_pipe: true }, {}, null],
+    ['memory+nvdec', { compute: false, memory: true, pcie: false, nvdec: true }, { nvdec: 0 }, makeSweep({ nvdec_mask: 0 })],
+    ['pcie+nvjpg_ofa', { compute: false, memory: false, pcie: true, nvjpg_ofa: true }, { nvjpg_ofa: 0 }, makeSweep({ nvjpg_ofa: 0 })],
+    ['compute+memory+sys_pipe', { compute: true, memory: true, pcie: false, sys_pipe: true }, {}, null],
+    ['compute+pcie+nvdec', { compute: true, memory: false, pcie: true, nvdec: true }, { nvdec: 0 }, makeSweep({ nvdec_mask: 0 })]
+  ].forEach(([label, grp, mko, ms]) => {
+    const opts = { groups: grp };
+    if (Object.keys(mko).length) { opts.media_keep_off = mko; }
+    if (ms) { opts.media_sweep = ms; }
+    const rPre = FP.run(JSON.stringify(sPre), opts);
+    expectRefused('RL7 combined pre-Green ' + label + ' (separate pass)', rPre, 'separate pass after Green is verified cold');
+    expectRefused('RL7 combined pre-Green ' + label + ' (Green target)', rPre, 'extended groups need a completed Green burn verified cold');
+    const rPost = FP.run(JSON.stringify(sPost), opts);
+    expectRefused('RL7 combined post-Green ' + label + ' (separate pass)', rPost, 'separate pass after Green is verified cold');
+  });
+
+  expectRefused('RL7 pre-Green sys_pipe alone',
+    FP.run(JSON.stringify(sPre), { groups: extGroups({ sys_pipe: true }) }),
+    'extended groups need a completed Green burn verified cold');
+  expectRefused('RL7 pre-Green nvdec alone',
+    FP.run(JSON.stringify(sPre), { groups: extGroups({ nvdec: true }), media_keep_off: { nvdec: 0 }, media_sweep: makeSweep({ nvdec_mask: 0 }) }),
+    'extended groups need a completed Green burn verified cold');
+  expectRefused('RL7 pre-Green nvjpg_ofa alone',
+    FP.run(JSON.stringify(sPre), { groups: extGroups({ nvjpg_ofa: true }), media_keep_off: { nvjpg_ofa: 0 }, media_sweep: makeSweep({ nvjpg_ofa: 0 }) }),
+    'extended groups need a completed Green burn verified cold');
+
+  /* Partial Green fixtures isolating each core group alone: PCIe-pending, memory-pending, compute-pending (green-complete-02) */
+  const sPciePending = applyCoreGroups(makeExtSnap(), { compute: true, memory: true, pcie: false });
+  const sMemPending = applyCoreGroups(makeExtSnap(), { compute: true, memory: false, pcie: true });
+  const sCompPending = applyCoreGroups(makeExtSnap(), { compute: false, memory: true, pcie: true });
+  check('RL7 fixture sMemPending has only memory pending',
+    FP.run(JSON.stringify(sMemPending), {}).plan.records.every((r) => r.placedIn === 'memory'));
+  check('RL7 fixture sCompPending has only compute pending',
+    FP.run(JSON.stringify(sCompPending), {}).plan.records.every((r) => r.placedIn === 'compute'));
+  check('RL7 fixture sPciePending has only pcie pending',
+    FP.run(JSON.stringify(sPciePending), {}).plan.records.every((r) => r.placedIn === 'pcie'));
+
+  [
+    ['pcie-pending', sPciePending, 'disable_gen3_speed_bit9'],
+    ['memory-pending', sMemPending, 'fbp_disable'],
+    ['compute-pending', sCompPending, 'gpc_disable']
+  ].forEach(([kind, snapObj, expectedField]) => {
+    [
+      ['sys_pipe', { groups: extGroups({ sys_pipe: true }) }],
+      ['nvdec', { groups: extGroups({ nvdec: true }), media_keep_off: { nvdec: 0 }, media_sweep: makeSweep({ nvdec_mask: 0 }) }],
+      ['nvjpg_ofa', { groups: extGroups({ nvjpg_ofa: true }), media_keep_off: { nvjpg_ofa: 0 }, media_sweep: makeSweep({ nvjpg_ofa: 0 }) }]
+    ].forEach(([gname, runOpts]) => {
+      const r = FP.run(JSON.stringify(snapObj), runOpts);
+      expectRefused('RL7 ' + kind + ' ' + gname + ' (gate)', r, 'extended groups need a completed Green burn verified cold');
+      expectRefused('RL7 ' + kind + ' ' + gname + ' (field)', r, expectedField);
+    });
+  });
+
+  /* Post-Green snapshot: SYS_PIPE alone on vfi_snap */
+  const repSp = FP.run(JSON.stringify(sPost), { groups: extGroups({ sys_pipe: true }) });
+  check('sys_pipe alone post-Green plans 1 record on block 23 preserving nvlink and bit371',
+    repSp.planState === 'ok' && repSp.plan.records.length === 1 &&
+    repSp.plan.records[0].chain === 1 && repSp.plan.records[0].block === 23 &&
+    repSp.plan.records[0].newValue === 0x000f, repSp.refusals);
+  const expSp = repSp.plan ? JSON.parse(FP.exportPlan(repSp)) : null;
+  check('sys_pipe export sets allow_extended_groups=["sys_pipe"] and omits media_keep_off and media_sweep',
+    !!expSp && eq(expSp.allow_extended_groups, ['sys_pipe']) && !('media_keep_off' in expSp) && !('media_sweep' in expSp));
+  check('sys_pipe exportPlan omits media_sweep even if opts passed',
+    !('media_sweep' in JSON.parse(FP.exportPlan(repSp, { media_sweep: makeSweep({ nvdec_mask: 0 }) }))));
+
+  /* SYS_PIPE with defective pipe 1 keeps bit 1 set */
+  const sSpDef = makePostGreenExtSnap({ sysDef: 0x02 });
+  const repSpDef = FP.run(JSON.stringify(sSpDef), { groups: extGroups({ sys_pipe: true }) });
+  check('sys_pipe targets OPT_SYS_PIPE_DEFECTIVE (0x02)',
+    repSpDef.planState === 'ok' && repSpDef.targets.sys_pipe_disable === 0x02 &&
+    repSpDef.plan.records[0].newValue === 0x002f, repSpDef.refusals);
+
+  /* hw-risk-3: SYS_PIPE target includes dead GPCs (post-Green standalone ok; combined refused) */
+  const sDeadGpcPre = makeExtSnap();
+  sDeadGpcPre.regs.GPC_DEFECTIVE = '0x00000080';
+  sDeadGpcPre.regs.GPC_DISABLE = '0x00000093';
+  sDeadGpcPre.regs.GPC_STATUS = '0x00000093';
+  sDeadGpcPre.sm_ceiling_nondefective = 110;
+  sDeadGpcPre.sm_status_now = 56;
+  appendRow(sDeadGpcPre, 1, 8, (0xf800 | (0x93 << 3) | 0x6));
+  expectRefused('hw-risk-3: combined compute + sys_pipe on dead-GPC card refused (strict Red line 7)',
+    FP.run(JSON.stringify(sDeadGpcPre), { groups: { compute: true, memory: true, pcie: true, sys_pipe: true } }),
+    'separate pass after Green is verified cold');
+  const sDeadGpcPost = applyCoreGreen(sDeadGpcPre);
+  const repDeadPost = FP.run(JSON.stringify(sDeadGpcPost), {
+    groups: extGroups({ sys_pipe: true })
+  });
+  check('hw-risk-3: post-Green sys_pipe alone with dead GPC 7 keeps pipe 7 off (target 0x80, block 23 0x080f)',
+    repDeadPost.planState === 'ok' && repDeadPost.targets.sys_pipe_disable === 0x80 &&
+    repDeadPost.plan.records.length === 1 && repDeadPost.plan.records[0].newValue === 0x080f, repDeadPost.refusals);
+
+  /* green-complete-05: simulatePlan catches forged sys_pipe record enabling a disabled GPC's pipe */
+  {
+    const deadRows = new Map();
+    sDeadGpcPost.rows.forEach((v, r) => { deadRows.set(r, parseInt(v, 16)); });
+    const nextRow = repDeadPost.plan.records[0].row;
+    const forgedRec = [{
+      row: nextRow, chain: 1, block: 23,
+      oldValue: 0x0fef, newValue: 0x000f,
+      word: FP.encode(1, 23, 0x000f)
+    }];
+    const simBad = FP.simulatePlan(deadRows, forgedRec, { sys_pipe_disable: 0x00 }, ['sys_pipe_disable']);
+    check('green-complete-05: simulatePlan refuses sys_pipe record that enables a dead GPC pipe',
+      !simBad.ok && hasMsg(simBad.errors, 'enables a pipe whose GPC is disabled'), simBad.errors);
+  }
+
+  /* NVDEC alone post-Green with explicit media_keep_off + media_sweep (0 and non-zero mask) + warning */
+  const repNv = FP.run(JSON.stringify(sPost), {
+    groups: extGroups({ nvdec: true }),
+    media_keep_off: { nvdec: 0 },
+    media_sweep: makeSweep({ nvdec_mask: 0 })
+  });
+  check('nvdec alone post-Green with media_keep_off=0 plans 1 record on block 8 (0x0006)',
+    repNv.planState === 'ok' && repNv.plan.records.length === 1 &&
+    repNv.plan.records[0].chain === 1 && repNv.plan.records[0].block === 8 &&
+    repNv.plan.records[0].newValue === 0x0006, repNv.refusals);
+  check('nvdec all-disabled (0x1f) emits functional-sweep warning',
+    hasMsg(repNv.warnings, 'volatile functional sweep') && hasMsg(repNv.warnings, '0x1f'), repNv.warnings);
+  const expNv = repNv.plan ? JSON.parse(FP.exportPlan(repNv)) : null;
+  check('nvdec export sets allow_extended_groups, media_keep_off and sorted media_sweep (log mode)',
+    !!expNv && eq(expNv.allow_extended_groups, ['nvdec']) && eq(expNv.media_keep_off, { nvdec: 0 }) &&
+    !!expNv.media_sweep && eq(Object.keys(expNv.media_sweep), ['die_id', 'log_sha256', 'mode', 'nvdec_mask', 'sha256', 'snapshot_sha256', 'tool', 'utc']) &&
+    eq(expNv.media_sweep, {
+      die_id: SNAP_DIE_ID, log_sha256: SWEEP_LOG_SHA, mode: 'log', nvdec_mask: 0,
+      sha256: SWEEP_SHA, snapshot_sha256: SWEEP_SNAP_SHA, tool: SWEEP_TOOL, utc: SWEEP_UTC
+    }));
+
+  const sPostLeap = clone(sPost);
+  sPostLeap.utc = '2024-02-29T00:00:00+00:00';
+  const repNvKeep1 = FP.run(JSON.stringify(sPostLeap), {
+    groups: extGroups({ nvdec: true }),
+    mediaKeepOff: { nvdec: 0x02 },
+    mediaSweep: makeAttestSweep({ nvdec_mask: 0x02 }, { utc: '2024-02-29T23:59:59Z' })
+  });
+  const expNvKeep1 = repNvKeep1.plan ? JSON.parse(FP.exportPlan(repNvKeep1)) : null;
+  check('nvdec with mediaKeepOff/mediaSweep (owner_attestation + leap-day UTC) keeps NVDEC1 off (block 8 0x1006)',
+    repNvKeep1.planState === 'ok' && repNvKeep1.targets.nvdec_disable === 2 &&
+    repNvKeep1.plan.records.length === 1 && repNvKeep1.plan.records[0].newValue === 0x1006 &&
+    !!expNvKeep1 && eq(expNvKeep1.media_keep_off, { nvdec: 2 }) &&
+    !!expNvKeep1.media_sweep && eq(Object.keys(expNvKeep1.media_sweep), ['attested_card', 'die_id', 'mode', 'nvdec_mask', 'sha256', 'snapshot_sha256', 'tool', 'utc']) &&
+    expNvKeep1.media_sweep.attested_card === 'card-test-01' &&
+    !('log_sha256' in expNvKeep1.media_sweep) &&
+    expNvKeep1.media_sweep.nvdec_mask === 2, repNvKeep1.refusals);
+
+  /* NVJPG / OFA alone post-Green, swapped pair, and combined with sys_pipe */
+  const repJo = FP.run(JSON.stringify(sPost), {
+    groups: extGroups({ nvjpg_ofa: true }),
+    media_keep_off: { nvjpg_ofa: 0 },
+    media_sweep: makeSweep({ nvjpg_ofa: 0 })
+  });
+  check('nvjpg_ofa alone post-Green plans block 9 (0x0000) and block 23 (0x0fe7)',
+    repJo.planState === 'ok' && repJo.plan.records.length === 2 &&
+    repJo.plan.records[0].block === 9 && repJo.plan.records[0].newValue === 0x0000 &&
+    repJo.plan.records[1].block === 23 && repJo.plan.records[1].newValue === 0x0fe7, repJo.refusals);
+  const expJo = repJo.plan ? JSON.parse(FP.exportPlan(repJo)) : null;
+  check('nvjpg_ofa DISABLE==1 emits functional-sweep warning and exports media_keep_off + sorted media_sweep with die_id',
+    hasMsg(repJo.warnings, 'volatile functional sweep') && !!expJo &&
+    eq(expJo.media_keep_off, { nvjpg_ofa: 0 }) &&
+    eq(Object.keys(expJo.media_sweep), ['die_id', 'log_sha256', 'mode', 'nvjpg_ofa', 'sha256', 'snapshot_sha256', 'tool', 'utc']) &&
+    eq(expJo.media_sweep, {
+      die_id: SNAP_DIE_ID, log_sha256: SWEEP_LOG_SHA, mode: 'log', nvjpg_ofa: 0,
+      sha256: SWEEP_SHA, snapshot_sha256: SWEEP_SNAP_SHA, tool: SWEEP_TOOL, utc: SWEEP_UTC
+    }), repJo.warnings);
+
+  const sSwap = makePostGreenExtSnap({ withBlk9: false, nvjpgDis: 1, nvjpgSt: 1, ofaDis: 0, ofaSt: 0 });
+  const repSwap = FP.run(JSON.stringify(sSwap), {
+    groups: extGroups({ nvjpg_ofa: true }),
+    media_keep_off: { nvjpg_ofa: 0 },
+    media_sweep: makeSweep({ nvjpg_ofa: 0 })
+  });
+  check('nvjpg_ofa accepts swapped pair [0,1] == [1,0] and clears only block 23 bit 3',
+    repSwap.planState === 'ok' && repSwap.plan.records.length === 1 &&
+    repSwap.plan.records[0].block === 23 && repSwap.plan.records[0].newValue === 0x0fe7, repSwap.refusals);
+
+  const repJoSp = FP.run(JSON.stringify(sPost), {
+    groups: extGroups({ nvjpg_ofa: true, sys_pipe: true }),
+    media_keep_off: { nvjpg_ofa: 0 },
+    media_sweep: makeSweep({ nvjpg_ofa: 0 })
+  });
+  const b23s = repJoSp.plan ? repJoSp.plan.records.filter((r) => r.chain === 1 && r.block === 23) : [];
+  const expJoSp = repJoSp.plan ? JSON.parse(FP.exportPlan(repJoSp)) : null;
+  check('nvjpg_ofa + sys_pipe writes block 23 once in nvjpg_ofa, never repeated in sys_pipe',
+    repJoSp.planState === 'ok' && b23s.length === 1 && b23s[0].placedIn === 'nvjpg_ofa' &&
+    b23s[0].newValue === 0x0007 && repJoSp.plan.records.every((r) => r.placedIn !== 'sys_pipe'), repJoSp.refusals);
+  check('nvjpg_ofa + sys_pipe sets sorted allow_extended_groups, media_keep_off and media_sweep',
+    !!expJoSp &&
+    eq(expJoSp.allow_extended_groups, ['nvjpg_ofa', 'sys_pipe']) &&
+    eq(expJoSp.media_keep_off, { nvjpg_ofa: 0 }) &&
+    eq(Object.keys(expJoSp.media_sweep), ['die_id', 'log_sha256', 'mode', 'nvjpg_ofa', 'sha256', 'snapshot_sha256', 'tool', 'utc']));
+
+  /* All 3 extended groups together on a post-Green snapshot */
+  const repAllExt = FP.run(JSON.stringify(sPost), {
+    groups: extGroups({ nvdec: true, nvjpg_ofa: true, sys_pipe: true }),
+    media_keep_off: { nvdec: 0, nvjpg_ofa: 0 },
+    media_sweep: makeSweep({ nvdec_mask: 0, nvjpg_ofa: 0 })
+  });
+  const expAllExt = repAllExt.plan ? JSON.parse(FP.exportPlan(repAllExt)) : null;
+  check('all 3 extended groups post-Green plan and simulate cleanly with sorted media_sweep',
+    repAllExt.planState === 'ok' && repAllExt.simulation && repAllExt.simulation.ok &&
+    !!expAllExt && eq(expAllExt.allow_extended_groups, ['nvdec', 'nvjpg_ofa', 'sys_pipe']) &&
+    !!expAllExt.media_keep_off && eq(Object.keys(expAllExt.media_keep_off), ['nvdec', 'nvjpg_ofa']) &&
+    eq(expAllExt.media_keep_off, { nvdec: 0, nvjpg_ofa: 0 }) &&
+    !!expAllExt.media_sweep && eq(Object.keys(expAllExt.media_sweep), ['die_id', 'log_sha256', 'mode', 'nvdec_mask', 'nvjpg_ofa', 'sha256', 'snapshot_sha256', 'tool', 'utc']) &&
+    eq(expAllExt.media_sweep, {
+      die_id: SNAP_DIE_ID, log_sha256: SWEEP_LOG_SHA, mode: 'log', nvdec_mask: 0, nvjpg_ofa: 0,
+      sha256: SWEEP_SHA, snapshot_sha256: SWEEP_SNAP_SHA, tool: SWEEP_TOOL, utc: SWEEP_UTC
+    }), repAllExt.refusals);
+
+  /* Post-burn cold no-op AND media re-disable (hw-risk-2) */
+  const sAfter = clone(sPost);
+  if (repAllExt.plan) { repAllExt.plan.records.forEach((r) => { sAfter.rows[r.row] = FP.hex(r.word, 8); }); }
+  sAfter.regs.OPT_SYS_PIPE_DISABLE = '0x00000000'; sAfter.regs.OPT_SYS_PIPE_STATUS = '0x00000000';
+  sAfter.regs.OPT_NVDEC_DISABLE = '0x00000000'; sAfter.regs.OPT_NVDEC_STATUS = '0x00000000';
+  sAfter.regs.OPT_NVJPG_DISABLE = '0x00000000'; sAfter.regs.OPT_NVJPG_STATUS = '0x00000000';
+  sAfter.regs.OPT_OFA_DISABLE = '0x00000000'; sAfter.regs.OPT_OFA_STATUS = '0x00000000';
+  const repNoop = FP.run(JSON.stringify(sAfter), {
+    groups: extGroups({ nvdec: true, nvjpg_ofa: true, sys_pipe: true }),
+    media_keep_off: { nvdec: 0, nvjpg_ofa: 0 },
+    media_sweep: makeSweep({ nvdec_mask: 0, nvjpg_ofa: 0 })
+  });
+  check('post-burn cold snapshot with all extended groups is noop', repNoop.ok && repNoop.planState === 'noop', repNoop.refusals);
+
+  /* Re-disable NVDEC1 (0x00 -> 0x02) keeping bits 0..10 (FBPA=0x6, GPC=0) */
+  const repRedisNv = FP.run(JSON.stringify(sAfter), {
+    groups: extGroups({ nvdec: true }),
+    media_keep_off: { nvdec: 2 },
+    media_sweep: makeSweep({ nvdec_mask: 2 })
+  });
+  check('hw-risk-2: re-disable NVDEC1 (0 -> 2) plans 1 block-8 record 0x1006',
+    repRedisNv.planState === 'ok' && repRedisNv.plan.records.length === 1 &&
+    repRedisNv.plan.records[0].chain === 1 && repRedisNv.plan.records[0].block === 8 &&
+    repRedisNv.plan.records[0].oldValue === 0x0006 && repRedisNv.plan.records[0].newValue === 0x1006 &&
+    eq(JSON.parse(FP.exportPlan(repRedisNv)).media_keep_off, { nvdec: 2 }), repRedisNv.refusals);
+
+  /* Re-disable NVJPG/OFA (0 -> 1) keeping bits 146 & 371 together and NVLink/SYS_PIPE untouched */
+  const repRedisJo = FP.run(JSON.stringify(sAfter), {
+    groups: extGroups({ nvjpg_ofa: true }),
+    media_keep_off: { nvjpg_ofa: 1 },
+    media_sweep: makeSweep({ nvjpg_ofa: 1 })
+  });
+  check('hw-risk-2: re-disable NVJPG/OFA (0 -> 1) plans block 9 (0x0004) and block 23 (0x000f)',
+    repRedisJo.planState === 'ok' && repRedisJo.plan.records.length === 2 &&
+    repRedisJo.plan.records[0].block === 9 && repRedisJo.plan.records[0].newValue === 0x0004 &&
+    repRedisJo.plan.records[1].block === 23 && repRedisJo.plan.records[1].newValue === 0x000f &&
+    eq(JSON.parse(FP.exportPlan(repRedisJo)).media_keep_off, { nvjpg_ofa: 1 }), repRedisJo.refusals);
+
+  /* Clearing a non-stock prior NVDEC mask (0x02 -> 0x00) succeeds when media_keep_off.nvdec === 0 */
+  const sPriorMask = clone(sAfter);
+  appendRow(sPriorMask, 1, 8, 0x1006);
+  sPriorMask.regs.OPT_NVDEC_DISABLE = '0x00000002';
+  sPriorMask.regs.OPT_NVDEC_STATUS = '0x00000002';
+  const repClearPrior = FP.run(JSON.stringify(sPriorMask), {
+    groups: extGroups({ nvdec: true }),
+    media_keep_off: { nvdec: 0 },
+    media_sweep: makeSweep({ nvdec_mask: 0 })
+  });
+  check('clearing prior NVDEC mask (0x02 -> 0x00) plans block 8 0x1006 -> 0x0006',
+    repClearPrior.planState === 'ok' && repClearPrior.plan.records.length === 1 &&
+    repClearPrior.plan.records[0].oldValue === 0x1006 && repClearPrior.plan.records[0].newValue === 0x0006, repClearPrior.refusals);
+
+  /* Extended group refusals: media_keep_off required & validated */
+  expectRefused('M01 nvdec missing media_keep_off',
+    FP.run(JSON.stringify(sPost), { groups: extGroups({ nvdec: true }), media_sweep: makeSweep({ nvdec_mask: 0 }) }),
+    'media_keep_off.nvdec');
+  expectRefused('M02 nvdec invalid media_keep_off (32)',
+    FP.run(JSON.stringify(sPost), { groups: extGroups({ nvdec: true }), media_keep_off: { nvdec: 32 }, media_sweep: makeSweep({ nvdec_mask: 0 }) }),
+    'media_keep_off.nvdec');
+  expectRefused('M03 nvdec invalid media_keep_off (-1)',
+    FP.run(JSON.stringify(sPost), { groups: extGroups({ nvdec: true }), media_keep_off: { nvdec: -1 }, media_sweep: makeSweep({ nvdec_mask: 0 }) }),
+    'media_keep_off.nvdec');
+  expectRefused('M04 nvdec non-int media_keep_off (string)',
+    FP.run(JSON.stringify(sPost), { groups: extGroups({ nvdec: true }), media_keep_off: { nvdec: '0' }, media_sweep: makeSweep({ nvdec_mask: 0 }) }),
+    'media_keep_off.nvdec');
+  expectRefused('M05 nvdec boolean media_keep_off',
+    FP.run(JSON.stringify(sPost), { groups: extGroups({ nvdec: true }), media_keep_off: { nvdec: false }, media_sweep: makeSweep({ nvdec_mask: 0 }) }),
+    'media_keep_off.nvdec');
+  expectRefused('M06 nvjpg_ofa missing media_keep_off',
+    FP.run(JSON.stringify(sPost), { groups: extGroups({ nvjpg_ofa: true }), media_sweep: makeSweep({ nvjpg_ofa: 0 }) }),
+    'media_keep_off.nvjpg_ofa');
+  expectRefused('M07 nvjpg_ofa invalid media_keep_off (2)',
+    FP.run(JSON.stringify(sPost), { groups: extGroups({ nvjpg_ofa: true }), media_keep_off: { nvjpg_ofa: 2 }, media_sweep: makeSweep({ nvjpg_ofa: 0 }) }),
+    'media_keep_off.nvjpg_ofa');
+  expectRefused('M08 nvjpg_ofa boolean media_keep_off',
+    FP.run(JSON.stringify(sPost), { groups: extGroups({ nvjpg_ofa: true }), media_keep_off: { nvjpg_ofa: true }, media_sweep: makeSweep({ nvjpg_ofa: 0 }) }),
+    'media_keep_off.nvjpg_ofa');
+  expectRefused('M09 stray media_keep_off on core-only',
+    FP.run(JSON.stringify(sPre), { groups: { compute: true, memory: true, pcie: true }, media_keep_off: { nvdec: 0 } }),
+    'media_keep_off');
+  expectRefused('M10 stray media_keep_off key for unselected group',
+    FP.run(JSON.stringify(sPost), { groups: extGroups({ nvdec: true }), media_keep_off: { nvdec: 0, nvjpg_ofa: 0 }, media_sweep: makeSweep({ nvdec_mask: 0 }) }),
+    'unknown or unselected key');
+
+  /* media_sweep required, validated, die-bound, matched, and no stray keys */
+  {
+    const rMs01 = FP.run(JSON.stringify(sPost), { groups: extGroups({ nvdec: true }), media_keep_off: { nvdec: 0 } });
+    expectRefused('MS01 nvdec missing media_sweep', rMs01, 'media_sweep');
+    expectRefused('MS01 nvdec missing media_sweep names media_sweep.py', rMs01, 'tools/burn/media_sweep.py');
+    const rMs02 = FP.run(JSON.stringify(sPost), { groups: extGroups({ nvjpg_ofa: true }), media_keep_off: { nvjpg_ofa: 0 } });
+    expectRefused('MS02 nvjpg_ofa missing media_sweep', rMs02, 'media_sweep');
+    expectRefused('MS02 nvjpg_ofa missing media_sweep names media_sweep.py', rMs02, 'tools/burn/media_sweep.py');
+  }
+  [null, [], 'bad', 123].forEach((badMs, idx) => {
+    expectRefused('MS03 malformed media_sweep #' + idx,
+      FP.run(JSON.stringify(sPost), { groups: extGroups({ nvdec: true }), media_keep_off: { nvdec: 0 }, media_sweep: badMs }),
+      'media_sweep');
+  });
+  [undefined, '', 'a'.repeat(63), 'a'.repeat(65), SWEEP_SHA_UP, 'g'.repeat(64), 123].forEach((badSha, idx) => {
+    expectRefused('MS04 bad media_sweep.sha256 #' + idx,
+      FP.run(JSON.stringify(sPost), { groups: extGroups({ nvdec: true }), media_keep_off: { nvdec: 0 }, media_sweep: makeSweep({ nvdec_mask: 0 }, { sha256: badSha }) }),
+      'media_sweep.sha256');
+  });
+  [undefined, '', '   ', 123, 'banana', '2026-02-30T00:00:00Z', '2026-02-29T00:00:00Z', '2026-01-02T00:00:00+00:00', '2026-01-02T00:00:00.000Z', ' 2026-01-02T00:00:00Z', '2026-01-02T00:00:00Z\n'].forEach((badUtc, idx) => {
+    expectRefused('MS05 bad media_sweep.utc #' + idx,
+      FP.run(JSON.stringify(sPost), { groups: extGroups({ nvdec: true }), media_keep_off: { nvdec: 0 }, media_sweep: makeSweep({ nvdec_mask: 0 }, { utc: badUtc }) }),
+      'must be a valid ISO-8601 UTC timestamp');
+  });
+  {
+    const futureUtc = new Date(Date.now() + 600 * 1000).toISOString().slice(0, 19) + 'Z';
+    expectRefused('MS05b future media_sweep.utc (> +300s)',
+      FP.run(JSON.stringify(sPost), { groups: extGroups({ nvdec: true }), media_keep_off: { nvdec: 0 }, media_sweep: makeSweep({ nvdec_mask: 0 }, { utc: futureUtc }) }),
+      'in the future');
+    const fixedNowMs = Date.parse('2026-06-01T12:00:00Z');
+    const repWithinSkew = FP.run(JSON.stringify(sPost), {
+      groups: extGroups({ nvdec: true }),
+      media_keep_off: { nvdec: 0 },
+      media_sweep: makeSweep({ nvdec_mask: 0 }, { utc: '2026-06-01T12:05:00Z' }),
+      nowUtcMs: fixedNowMs
+    });
+    check('MS05c media_sweep.utc exactly +300s ahead is accepted', repWithinSkew.planState === 'ok', repWithinSkew.refusals);
+    expectRefused('MS05c media_sweep.utc +301s ahead is refused',
+      FP.run(JSON.stringify(sPost), {
+        groups: extGroups({ nvdec: true }),
+        media_keep_off: { nvdec: 0 },
+        media_sweep: makeSweep({ nvdec_mask: 0 }, { utc: '2026-06-01T12:05:01Z' }),
+        nowUtcMs: fixedNowMs
+      }),
+      'in the future');
+    expectRefused('MS05d media_sweep.utc earlier than snapshot utc is refused',
+      FP.run(JSON.stringify(sPost), {
+        groups: extGroups({ nvdec: true }),
+        media_keep_off: { nvdec: 0 },
+        media_sweep: makeSweep({ nvdec_mask: 0 }, { utc: '2025-12-31T23:59:59Z' })
+      }),
+      'earlier than the snapshot');
+    const repEqSnap = FP.run(JSON.stringify(sPost), {
+      groups: extGroups({ nvdec: true }),
+      media_keep_off: { nvdec: 0 },
+      media_sweep: makeSweep({ nvdec_mask: 0 }, { utc: '2026-01-01T00:00:00Z' })
+    });
+    check('MS05e media_sweep.utc equal to snapshot utc is accepted', repEqSnap.planState === 'ok', repEqSnap.refusals);
+    const sPostTz = clone(sPost);
+    delete sPostTz.utc;
+    sPostTz.timestamp = '2026-01-01T06:00:00+06:00';
+    expectRefused('MS05f snapshot timestamp with +06:00 offset refuses sweep 1s earlier',
+      FP.run(JSON.stringify(sPostTz), {
+        groups: extGroups({ nvdec: true }),
+        media_keep_off: { nvdec: 0 },
+        media_sweep: makeSweep({ nvdec_mask: 0 }, { utc: '2025-12-31T23:59:59Z' })
+      }),
+      'earlier than the snapshot');
+    const repTzOk = FP.run(JSON.stringify(sPostTz), {
+      groups: extGroups({ nvdec: true }),
+      media_keep_off: { nvdec: 0 },
+      media_sweep: makeSweep({ nvdec_mask: 0 }, { utc: '2026-01-01T00:00:00Z' })
+    });
+    check('MS05f snapshot timestamp with +06:00 offset accepts exact UTC match', repTzOk.planState === 'ok', repTzOk.refusals);
+    const repPostBurnBypass = FP.run(JSON.stringify(sPost), {
+      groups: extGroups({ nvdec: true }),
+      media_keep_off: { nvdec: 0 },
+      media_sweep: makeSweep({ nvdec_mask: 0 }, { utc: '2025-12-31T23:59:59Z' }),
+      allow_postburn_snap_sha: true
+    });
+    check('MS05g allow_postburn_snap_sha skips pre-snapshot lower bound', repPostBurnBypass.planState === 'ok', repPostBurnBypass.refusals);
+    expectRefused('MS05g allow_postburn_snap_sha still refuses future sweep utc',
+      FP.run(JSON.stringify(sPost), {
+        groups: extGroups({ nvdec: true }),
+        media_keep_off: { nvdec: 0 },
+        media_sweep: makeSweep({ nvdec_mask: 0 }, { utc: futureUtc }),
+        allow_postburn_snap_sha: true
+      }),
+      'in the future');
+  }
+  [undefined, -1, 32, '0', false].forEach((badMask, idx) => {
+    expectRefused('MS06 bad media_sweep.nvdec_mask #' + idx,
+      FP.run(JSON.stringify(sPost), { groups: extGroups({ nvdec: true }), media_keep_off: { nvdec: 0 }, media_sweep: makeSweep({ nvdec_mask: badMask }) }),
+      'media_sweep.nvdec_mask');
+  });
+  expectRefused('MS07 nvdec_mask != media_keep_off.nvdec',
+    FP.run(JSON.stringify(sPost), { groups: extGroups({ nvdec: true }), media_keep_off: { nvdec: 2 }, media_sweep: makeSweep({ nvdec_mask: 0 }) }),
+    'media_sweep.nvdec_mask');
+  [undefined, -1, 2, '0', true].forEach((badJo, idx) => {
+    expectRefused('MS08 bad media_sweep.nvjpg_ofa #' + idx,
+      FP.run(JSON.stringify(sPost), { groups: extGroups({ nvjpg_ofa: true }), media_keep_off: { nvjpg_ofa: 0 }, media_sweep: makeSweep({ nvjpg_ofa: badJo }) }),
+      'media_sweep.nvjpg_ofa');
+  });
+  expectRefused('MS09 nvjpg_ofa != media_keep_off.nvjpg_ofa',
+    FP.run(JSON.stringify(sPost), { groups: extGroups({ nvjpg_ofa: true }), media_keep_off: { nvjpg_ofa: 0 }, media_sweep: makeSweep({ nvjpg_ofa: 1 }) }),
+    'media_sweep.nvjpg_ofa');
+  expectRefused('MS10a stray nvjpg_ofa key in media_sweep on nvdec-only',
+    FP.run(JSON.stringify(sPost), { groups: extGroups({ nvdec: true }), media_keep_off: { nvdec: 0 }, media_sweep: makeSweep({ nvdec_mask: 0, nvjpg_ofa: 0 }) }),
+    'media_sweep has unknown or unselected key');
+  expectRefused('MS10b stray nvdec_mask key in media_sweep on nvjpg_ofa-only',
+    FP.run(JSON.stringify(sPost), { groups: extGroups({ nvjpg_ofa: true }), media_keep_off: { nvjpg_ofa: 0 }, media_sweep: makeSweep({ nvdec_mask: 0, nvjpg_ofa: 0 }) }),
+    'media_sweep has unknown or unselected key');
+  expectRefused('MS10c stray unknown key in media_sweep',
+    FP.run(JSON.stringify(sPost), { groups: extGroups({ nvdec: true }), media_keep_off: { nvdec: 0 }, media_sweep: makeSweep({ nvdec_mask: 0 }, { extra: 1 }) }),
+    'media_sweep has unknown or unselected key');
+  expectRefused('MS11a stray media_sweep on core-only',
+    FP.run(JSON.stringify(sPre), { groups: { compute: true, memory: true, pcie: true }, media_sweep: makeSweep({ nvdec_mask: 0 }) }),
+    'media_sweep is set without nvdec or nvjpg_ofa selected');
+  expectRefused('MS11b stray media_sweep on sys_pipe-only',
+    FP.run(JSON.stringify(sPost), { groups: extGroups({ sys_pipe: true }), media_sweep: makeSweep({ nvdec_mask: 0 }) }),
+    'media_sweep is set without nvdec or nvjpg_ofa selected');
+  {
+    const msNoDie = makeSweep({ nvdec_mask: 0 });
+    delete msNoDie.die_id;
+    const rNoDie = FP.run(JSON.stringify(sPost), { groups: extGroups({ nvdec: true }), media_keep_off: { nvdec: 0 }, media_sweep: msNoDie });
+    expectRefused('MS12 missing media_sweep.die_id', rNoDie, 'media_sweep.die_id must be a 64-character lowercase hex');
+    expectRefused('MS12 missing media_sweep.die_id names media_sweep.py', rNoDie, 'tools/burn/media_sweep.py');
+  }
+  [undefined, '', 'a'.repeat(63), 'a'.repeat(65), SNAP_DIE_ID.toUpperCase(), 'A'.repeat(64), 'g'.repeat(64), '0'.repeat(64), 'ffffffff' + '1'.repeat(56), 123].forEach((badDie, idx) => {
+    const rBadDie = FP.run(JSON.stringify(sPost), {
+      groups: extGroups({ nvdec: true }),
+      media_keep_off: { nvdec: 0 },
+      media_sweep: makeSweep({ nvdec_mask: 0 }, { die_id: badDie })
+    });
+    expectRefused('MS13 bad media_sweep.die_id #' + idx, rBadDie, 'media_sweep.die_id must be a 64-character lowercase hex');
+    expectRefused('MS13 bad media_sweep.die_id names media_sweep.py #' + idx, rBadDie, 'tools/burn/media_sweep.py');
+  });
+  {
+    const rWrongNv = FP.run(JSON.stringify(sPost), {
+      groups: extGroups({ nvdec: true }),
+      media_keep_off: { nvdec: 0 },
+      media_sweep: makeSweep({ nvdec_mask: 0 }, { die_id: OTHER_DIE_ID })
+    });
+    expectRefused('MS14a wrong-card die_id on nvdec', rWrongNv, 'media_sweep.die_id does not match');
+    expectRefused('MS14a wrong-card die_id names media_sweep.py', rWrongNv, 'tools/burn/media_sweep.py');
+    const rWrongJo = FP.run(JSON.stringify(sPost), {
+      groups: extGroups({ nvjpg_ofa: true }),
+      media_keep_off: { nvjpg_ofa: 0 },
+      media_sweep: makeSweep({ nvjpg_ofa: 0 }, { die_id: OTHER_DIE_ID })
+    });
+    expectRefused('MS14b wrong-card die_id on nvjpg_ofa', rWrongJo, 'media_sweep.die_id does not match');
+    /* Boundary rows 8 and 15 both contribute to die_id */
+    [8, 15].forEach((rowIdx) => {
+      const sFlipped = clone(sPost);
+      sFlipped.rows[rowIdx] = FP.hex((parseInt(sFlipped.rows[rowIdx], 16) ^ 1) >>> 0, 8);
+      const rFlip = FP.run(JSON.stringify(sFlipped), {
+        groups: extGroups({ nvdec: true }),
+        media_keep_off: { nvdec: 0 },
+        media_sweep: makeSweep({ nvdec_mask: 0 })
+      });
+      expectRefused('MS14c die_id mismatch when fuse row ' + rowIdx + ' differs', rFlip, 'media_sweep.die_id does not match');
+    });
+  }
+  [undefined, '', 'b'.repeat(63), 'b'.repeat(65), 'B'.repeat(64), 'g'.repeat(64), 123].forEach((badSnapSha, idx) => {
+    expectRefused('MS15 bad media_sweep.snapshot_sha256 #' + idx,
+      FP.run(JSON.stringify(sPost), { groups: extGroups({ nvdec: true }), media_keep_off: { nvdec: 0 }, media_sweep: makeSweep({ nvdec_mask: 0 }, { snapshot_sha256: badSnapSha }) }),
+      'media_sweep.snapshot_sha256');
+  });
+  [undefined, '', '   ', 'a\nb', 'a\rb', 'a\x00b', 'a\x7fb', 123].forEach((badTool, idx) => {
+    expectRefused('MS16 bad media_sweep.tool #' + idx,
+      FP.run(JSON.stringify(sPost), { groups: extGroups({ nvdec: true }), media_keep_off: { nvdec: 0 }, media_sweep: makeSweep({ nvdec_mask: 0 }, { tool: badTool }) }),
+      'media_sweep.tool');
+  });
+  [undefined, '', 'manual', 'waiver', 123].forEach((badMode, idx) => {
+    expectRefused('MS17 bad media_sweep.mode #' + idx,
+      FP.run(JSON.stringify(sPost), { groups: extGroups({ nvdec: true }), media_keep_off: { nvdec: 0 }, media_sweep: makeSweep({ nvdec_mask: 0 }, { mode: badMode }) }),
+      'media_sweep.mode');
+  });
+  [undefined, '', 'c'.repeat(63), 'c'.repeat(65), 'C'.repeat(64), 'g'.repeat(64), 123].forEach((badLogSha, idx) => {
+    expectRefused('MS18a mode=log bad log_sha256 #' + idx,
+      FP.run(JSON.stringify(sPost), { groups: extGroups({ nvdec: true }), media_keep_off: { nvdec: 0 }, media_sweep: makeSweep({ nvdec_mask: 0 }, { log_sha256: badLogSha }) }),
+      'media_sweep.log_sha256');
+  });
+  expectRefused('MS18b mode=log forbids attested_card',
+    FP.run(JSON.stringify(sPost), { groups: extGroups({ nvdec: true }), media_keep_off: { nvdec: 0 }, media_sweep: makeSweep({ nvdec_mask: 0 }, { attested_card: 'card-test-01' }) }),
+    'attested_card');
+  [undefined, '', '   ', ' card-test-01', 'card-test-01 ', 'card\n1', 'card\r1', 'card\x001', 123].forEach((badAttest, idx) => {
+    expectRefused('MS19a mode=owner_attestation bad attested_card #' + idx,
+      FP.run(JSON.stringify(sPost), { groups: extGroups({ nvdec: true }), media_keep_off: { nvdec: 0 }, media_sweep: makeAttestSweep({ nvdec_mask: 0 }, { attested_card: badAttest }) }),
+      'media_sweep.attested_card');
+  });
+  expectRefused('MS19b mode=owner_attestation forbids log_sha256',
+    FP.run(JSON.stringify(sPost), { groups: extGroups({ nvdec: true }), media_keep_off: { nvdec: 0 }, media_sweep: makeAttestSweep({ nvdec_mask: 0 }, { log_sha256: SWEEP_LOG_SHA }) }),
+    'log_sha256');
+
+  function extOptsFor(grp) {
+    const o = { groups: extGroups(grp) };
+    const mko = {};
+    const sw = {};
+    if (grp.nvdec) { mko.nvdec = 0; sw.nvdec_mask = 0; }
+    if (grp.nvjpg_ofa) { mko.nvjpg_ofa = 0; sw.nvjpg_ofa = 0; }
+    if (Object.keys(mko).length) {
+      o.media_keep_off = mko;
+      o.media_sweep = makeSweep(sw);
+    }
+    return o;
+  }
+
+  /* Extended group refusals: missing regs, row_read_watch, out-of-field, consistency, NVLink */
+  expectRefused('E01 old vfi_snap with sys_pipe', FP.run(JSON.stringify(oldSnap), extOptsFor({ sys_pipe: true })), 'OPT_SYS_PIPE_DISABLE');
+  expectRefused('E02 old vfi_snap with nvdec', FP.run(JSON.stringify(oldSnap), extOptsFor({ nvdec: true })), 'OPT_NVDEC_DISABLE');
+  expectRefused('E03 old vfi_snap with nvjpg_ofa', FP.run(JSON.stringify(oldSnap), extOptsFor({ nvjpg_ofa: true })), 'OPT_NVJPG_DISABLE');
+  expectRefused('E04 ffcalc dump with nvdec', FP.run(JSON.stringify(c.dump), extOptsFor({ nvdec: true })), 'OPT_NVDEC_DISABLE');
+  expectRefused('E05 ffcalc dump with nvjpg_ofa', FP.run(JSON.stringify(c.dump), extOptsFor({ nvjpg_ofa: true })), 'OPT_NVJPG_DISABLE');
+
+  const sNoWatch = makePostGreenExtSnap(); delete sNoWatch.row_read_watch;
+  expectRefused('E06 sys_pipe missing row_read_watch', FP.run(JSON.stringify(sNoWatch), extOptsFor({ sys_pipe: true })), 'row_read_watch');
+  expectRefused('E07 nvdec missing row_read_watch', FP.run(JSON.stringify(sNoWatch), extOptsFor({ nvdec: true })), 'row_read_watch');
+  expectRefused('E08 nvjpg_ofa missing row_read_watch', FP.run(JSON.stringify(sNoWatch), extOptsFor({ nvjpg_ofa: true })), 'row_read_watch');
+
+  /* mutants-03: dropping ANY of the 12 extended/NVLink registers from regs OR row_read_watch is refused naming it */
+  ALL_EXT_REGS.forEach((regName) => {
+    const grp = regName.indexOf('SYS_PIPE') >= 0 ? { sys_pipe: true }
+      : regName.indexOf('NVDEC') >= 0 ? { nvdec: true }
+        : regName.indexOf('NVLINK') >= 0 ? { sys_pipe: true }
+          : { nvjpg_ofa: true };
+    const sDropW = makePostGreenExtSnap();
+    sDropW.row_read_watch = sDropW.row_read_watch.filter((x) => x !== regName);
+    expectRefused('E09w unwatched ' + regName, FP.run(JSON.stringify(sDropW), extOptsFor(grp)), regName);
+    const sDropR = makePostGreenExtSnap();
+    delete sDropR.regs[regName];
+    expectRefused('E09r missing reg ' + regName, FP.run(JSON.stringify(sDropR), extOptsFor(grp)), regName);
+  });
+
+  /* mutants-04: out-of-field value for EVERY ONE of the 12 extended/NVLink registers is refused */
+  [
+    ['OPT_SYS_PIPE_DISABLE', { sysDis: 0x1fe }, { sys_pipe: true }, 'outside the 8-bit'],
+    ['OPT_SYS_PIPE_DEFECTIVE', { sysDef: 0x100 }, { sys_pipe: true }, 'wider than the 8-bit'],
+    ['OPT_SYS_PIPE_STATUS', { sysSt: 0x1fe }, { sys_pipe: true }, 'outside the 8-bit'],
+    ['OPT_NVDEC_DISABLE', { nvdecDis: 0x3f }, { nvdec: true }, 'outside the 5-bit'],
+    ['OPT_NVDEC_STATUS', { nvdecSt: 0x3f }, { nvdec: true }, 'outside the 5-bit'],
+    ['OPT_NVJPG_DISABLE', { nvjpgDis: 2, nvjpgSt: 2 }, { nvjpg_ofa: true }, 'outside the 1-bit'],
+    ['OPT_NVJPG_STATUS', { nvjpgSt: 3 }, { nvjpg_ofa: true }, 'outside the 1-bit'],
+    ['OPT_OFA_DISABLE', { ofaDis: 2, ofaSt: 2 }, { nvjpg_ofa: true }, 'outside the 1-bit'],
+    ['OPT_OFA_STATUS', { ofaSt: 3 }, { nvjpg_ofa: true }, 'outside the 1-bit'],
+    ['OPT_NVLINK_DISABLE', { nvlinkDis: 8 }, { sys_pipe: true }, 'outside the 3-bit'],
+    ['OPT_NVLINK_DEFECTIVE', { nvlinkDef: 8 }, { sys_pipe: true }, 'outside the 3-bit'],
+    ['OPT_NVLINK_STATUS', { nvlinkSt: 8 }, { nvjpg_ofa: true }, 'outside the 3-bit']
+  ].forEach(([regName, patch, grp, widthSub]) => {
+    const r = FP.run(JSON.stringify(makePostGreenExtSnap(patch)), extOptsFor(grp));
+    const wantReg = regName === 'OPT_SYS_PIPE_DEFECTIVE' ? 'sys_pipe_defective' : regName;
+    expectRefused('E10w out-of-field ' + regName, r, wantReg);
+    expectRefused('E10w width message ' + regName, r, widthSub);
+  });
+
+  expectRefused('E11 sys_pipe status != disable', FP.run(JSON.stringify(makePostGreenExtSnap({ sysSt: 0xff })), extOptsFor({ sys_pipe: true })), 'OPT_SYS_PIPE_STATUS');
+  expectRefused('E12 sys_pipe live != replay', FP.run(JSON.stringify(makePostGreenExtSnap({ sysDis: 0xfc, sysSt: 0xfc })), extOptsFor({ sys_pipe: true })), 'do not explain');
+
+  /* parity-02: OPT_SYS_PIPE_DEFECTIVE marks pipes defective that OPT_SYS_PIPE_DISABLE leaves enabled */
+  expectRefused('E12b parity-02 sys_pipe defective outside disable',
+    FP.run(JSON.stringify(makePostGreenExtSnap({ sysDef: 0x01, sysDis: 0xfe, sysSt: 0xfe })), extOptsFor({ sys_pipe: true })),
+    'marks pipes defective');
+
+  expectRefused('E14 nvdec status != disable (status < disable)',
+    FP.run(JSON.stringify(makePostGreenExtSnap({ nvdecSt: 0x1e })), extOptsFor({ nvdec: true })),
+    'OPT_NVDEC_STATUS');
+  expectRefused('E15 nvdec live != replay',
+    FP.run(JSON.stringify(makePostGreenExtSnap({ nvdecDis: 0x0f, nvdecSt: 0x0f })), extOptsFor({ nvdec: true })),
+    'do not explain');
+
+  /* mutants-06: NVDEC status has extra disabled bit beyond disable (DIS=0x0f, ST=0x1f, block 8 replay 0x0f) */
+  const sNvStBeyond = makePostGreenExtSnap({ nvdecDis: 0x0f, nvdecSt: 0x1f });
+  appendRow(sNvStBeyond, 1, 8, (0x0f << 11) | 0x0006);
+  expectRefused('E15b mutants-06 nvdec status beyond disable (0x1f vs 0x0f)',
+    FP.run(JSON.stringify(sNvStBeyond), extOptsFor({ nvdec: true })),
+    'OPT_NVDEC_STATUS');
+
+  expectRefused('E17 nvjpg status != disable',
+    FP.run(JSON.stringify(makePostGreenExtSnap({ nvjpgSt: 0 })), extOptsFor({ nvjpg_ofa: true })),
+    'OPT_NVJPG_STATUS');
+  expectRefused('E18 ofa status != disable',
+    FP.run(JSON.stringify(makePostGreenExtSnap({ ofaSt: 0 })), extOptsFor({ nvjpg_ofa: true })),
+    'OPT_OFA_STATUS');
+  expectRefused('E19 nvjpg_ofa pair live != replay',
+    FP.run(JSON.stringify(makePostGreenExtSnap({ withBlk9: false })), extOptsFor({ nvjpg_ofa: true })),
+    'does not match replayed FF bits');
+
+  /* snap-ext-nvlink-01 & hw-risk-4: OPT_NVLINK_DISABLE bits 368 (0x6), 369 (0x5) and 370 (0x3) all checked on block-23 writers */
+  [
+    ['bit368-0x6', 0x6],
+    ['bit369-0x5', 0x5],
+    ['bit370-0x3', 0x3]
+  ].forEach(([blabel, badNl]) => {
+    expectRefused('E20 nvlink live != replay (' + blabel + ') on sys_pipe',
+      FP.run(JSON.stringify(makePostGreenExtSnap({ nvlinkDis: badNl, nvlinkSt: badNl })), extOptsFor({ sys_pipe: true })),
+      'OPT_NVLINK_DISABLE');
+    expectRefused('E21 nvlink live != replay (' + blabel + ') on nvjpg_ofa',
+      FP.run(JSON.stringify(makePostGreenExtSnap({ nvlinkDis: badNl, nvlinkSt: badNl })), extOptsFor({ nvjpg_ofa: true })),
+      'OPT_NVLINK_DISABLE');
+  });
+
+  /* MED #3 (green-complete-syspipe-03 / snap-ext-nvlink-02): check ONLY registers required by ticked extended groups */
+  const sNoNvlink = makePostGreenExtSnap();
+  delete sNoNvlink.regs.OPT_NVLINK_DISABLE;
+  delete sNoNvlink.regs.OPT_NVLINK_DEFECTIVE;
+  delete sNoNvlink.regs.OPT_NVLINK_STATUS;
+  sNoNvlink.row_read_watch = sNoNvlink.row_read_watch.filter((x) => x.indexOf('OPT_NVLINK_') < 0);
+  const repNvNoNl = FP.run(JSON.stringify(sNoNvlink), extOptsFor({ nvdec: true }));
+  check('hw-risk-4: nvdec alone does not require OPT_NVLINK_*', repNvNoNl.planState === 'ok', repNvNoNl.refusals);
+
+  const sBadUntickedForNvdec = makePostGreenExtSnap({
+    nvlinkDis: 0x6, nvlinkSt: 0x9, nvlinkDef: 0x8,
+    sysDis: 0xfe, sysSt: 0x1ff, sysDef: 0x01,
+    nvjpgDis: 1, nvjpgSt: 0, ofaDis: 1, ofaSt: 0
+  });
+  const repNvIgnoresOthers = FP.run(JSON.stringify(sBadUntickedForNvdec), extOptsFor({ nvdec: true }));
+  check('green-complete-syspipe-03: nvdec-only ignores bad OPT_NVLINK_*, OPT_SYS_PIPE_*, OPT_NVJPG_*, OPT_OFA_*',
+    repNvIgnoresOthers.planState === 'ok' && repNvIgnoresOthers.plan.records.length === 1 &&
+    repNvIgnoresOthers.plan.records[0].block === 8, repNvIgnoresOthers.refusals);
+
+  const sBadUntickedForSysPipe = makePostGreenExtSnap({
+    nvdecDis: 0x1f, nvdecSt: 0x3f,
+    nvjpgDis: 1, nvjpgSt: 0, ofaDis: 1, ofaSt: 0
+  });
+  const repSpIgnoresOthers = FP.run(JSON.stringify(sBadUntickedForSysPipe), extOptsFor({ sys_pipe: true }));
+  check('green-complete-syspipe-03: sys_pipe-only ignores bad OPT_NVDEC_*, OPT_NVJPG_*, OPT_OFA_*',
+    repSpIgnoresOthers.planState === 'ok' && repSpIgnoresOthers.plan.records.length === 1 &&
+    repSpIgnoresOthers.plan.records[0].block === 23, repSpIgnoresOthers.refusals);
+
+  const sBadUntickedForNvjpg = makePostGreenExtSnap({
+    sysDis: 0xfe, sysSt: 0x1ff, sysDef: 0x01,
+    nvdecDis: 0x1f, nvdecSt: 0x3f
+  });
+  const repJoIgnoresOthers = FP.run(JSON.stringify(sBadUntickedForNvjpg), extOptsFor({ nvjpg_ofa: true }));
+  check('green-complete-syspipe-03: nvjpg_ofa-only ignores bad OPT_SYS_PIPE_* and OPT_NVDEC_*',
+    repJoIgnoresOthers.planState === 'ok' && repJoIgnoresOthers.plan.records.length === 2, repJoIgnoresOthers.refusals);
+})();
+
+/* ======================================================================= */
 sec('page rules');
 {
   const nonAscii = [...HTML].filter((ch) => ch.charCodeAt(0) > 127);
@@ -486,7 +1322,7 @@ sec('page rules');
   check('no AI or tool credit', !/\bclaude\b|anthropic|chatgpt|generated by|\bAI\b|copilot/i.test(HTML));
   check('light and dark mode via prefers-color-scheme', /@media \(prefers-color-scheme: dark\)/.test(HTML));
   check('viewport meta for phone width', /name="viewport" content="width=device-width, initial-scale=1"/.test(HTML));
-  check('MAGIC_D whole-word rewrite, device ID and Gen3 bit 1 are not targets', FP.FIELDS.every((f) => !/magic_d$|devid|bit1/.test(f.key)));
+  check('MAGIC_D whole-word rewrite, device ID and Gen3 bit 1 are not targets', FP.FIELDS.every((f) => !/magic_d$|devid|bit1$/.test(f.key)));
 }
 
 /* ======================================================================= */

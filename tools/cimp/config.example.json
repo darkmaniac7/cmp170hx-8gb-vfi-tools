@@ -8,7 +8,7 @@
    "ssh_auth": "key",
    "ssh_key": "~/.ssh/id_ed25519",
    "power": "wol",
-   "wol_mac": "aa:bb:cc:dd:ee:ff",
+   "wol_mac": "00:00:5e:dd:ee:ff",
    "wol_broadcast": "255.255.255.255",
    "bench_dir": "/opt/vfi",
    "bench_py": "/opt/vfi/venv/bin/python",

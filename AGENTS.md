@@ -8,8 +8,16 @@ everything physical (cards, wiring, probe, fan, power button) and every burn dec
 
 ## Rules you never break
 
-1. **Never sense, arm or burn fuses**, and never run a burn tool. This repository has none on purpose. When a
-   goldilocks is held, stop and hand over (see "On a hold").
+1. **Never sense, arm or burn fuses yourself**, and never attempt to run `cimp burn run` or `vfi_burn.py burn`
+   unattended. **Never send keys or typed confirmations to `cimp start`** (for example via `tmux`, `screen`, or a PTY
+   wrapper); the person drives Stages 4 to 7. The burner core is arm-checked and partial-burn verified on silicon; only
+   a person at an interactive terminal can run it (`cimp hunt` never burns, `NO_ON_HOLD=1`, and `cimp burn run` refuses
+   non-TTY stdin and has no `--yes` flag). You may inspect snapshots and compute/cross-check plans
+   (`./cimp plan ... --brief`), run read-only status checks (`./cimp burn status --card <label>`), and run offline
+   verification (`./cimp burn check --card <label>`, or `./cimp burn verify --card <label> --after <file>` on an
+   existing cold snapshot; note that `./cimp burn verify --card <label> --capture` is not offline because it reads 512
+   fuse rows on the bench under `/run/lock/vfi-pico.lock`). Always pass `--card <label>` explicitly. When a goldilocks
+   is held, stop and hand over to the person at the terminal (see "On a hold").
 2. **Never load a GPU driver** (`nvidia`, `nouveau`) on the bench while a card may be glitched, and never bind the
    card to anything but `pci-stub` (or nothing) during a campaign. A driver writes to the fuse block of a glitched card.
 3. **No hand-made BAR0 or fuse register writes.** Use the tools. Never write DEBUGCTRL (`0x820060`). If you write
@@ -24,6 +32,69 @@ everything physical (cards, wiring, probe, fan, power button) and every burn dec
 7. **Keep fuse dumps private** (mode 0600, on the person's machines). Never paste a dump, a serial number or a die ID
    into a chat, an issue, a wiki or a commit.
 8. **Report what happened, not what you hoped.** Only a cold boot verifies a burn; a held frame is not an unlock.
+9. **Post-burn rule: stop the hunt loop and tell the person to cold-verify.** After any burn or arm-check, whatever its
+   exit code, stop the hunt loop and tell the person the required post-burn steps: Stage 7 `[C]` (or `./cimp cycle`,
+   without Ctrl-C during `cycle.sh`), then Stage 7 `[V]` (or `./cimp burn verify --card <label> --capture`); then the
+   person decides what comes next. Never run `./cimp cycle` yourself after any burn or arm-check; `cimp cycle --yes` is
+   strictly owner-only and must never be run, scripted, or suggested by an agent. If a refusal after a fault (`rc=3`)
+   or a stop (`rc=2`) warns that a row may have half-taken, stop: do not cycle or verify; tell the person to keep the
+   window open and copy the journal, and leave the decision to the owner. Never reboot casually, start a new
+   hunt, press Stage 5 `[R]`, or delete `bench-burnstate.json` before cold verification.
+
+## Never suggest or run
+
+Never run, script, or suggest any of the following:
+
+- `--no-step`, `--complete-partial`, or `--test-row-only` (strictly owner-only flags; never run, script, or suggest
+  them as an agent, and never type human-only confirmations `BURN`, `GO`, `ACCEPT UNTESTED`, `I RAN THE SWEEP`, `MEDIA OK`,
+  `ABANDON`, `SUSPECT`, `REBIND`, `INIT BENCH`, `REANCHOR`, `FORCE CYCLE PARTIAL`, or Stage 2 opt-in words
+  `SYS_PIPE` / `NVDEC` / `NVJPG_OFA` for the person);
+- running `./cimp cycle` yourself after any burn or arm-check, or running, scripting, or suggesting
+  `cimp cycle --yes` (strictly owner-only; never run by an agent);
+- running, scripting, or suggesting `cimp burnstate clear-verify`, `cimp burn resolve`, `cimp burnstate ack-suspect`,
+  `cimp burnstate ack-media`, `cimp burnstate bind-replan`, or `cimp burnstate rebind` (strictly owner-only interactive
+  escapes; never type `ABANDON <label>`, `SUSPECT`, `MEDIA OK <card>`, `REPLAN <label>`, or `REBIND <profile>` for the
+  person; read-only `./cimp burnstate show` is allowed);
+- running, scripting, or suggesting `cimp config --init-bench-id` or `cimp config --reanchor-bench-id` (strictly
+  owner-only; they rewrite the bench's machine identity anchor; never type `INIT BENCH <id>`, `REANCHOR <profile>`, or
+  `REPLACE NICS <profile>` for the person, and never drive any typed owner token through a pseudo-terminal such as
+  `script`, `expect`, or tmux `send-keys`);
+- creating, editing, copying, fabricating, or choosing a media sweep file (`tools/burn/media_sweep.py`, including `media_sweep.py --owner-attest`) or media
+  keep-off mask (`--media-keep-off-nvdec`, `--media-keep-off-nvjpg-ofa`), or typing `ACCEPT UNTESTED <card>`,
+  `I RAN THE SWEEP <card>` or `MEDIA OK <card>`: all three are strictly human-only typed
+  confirmations; agents NEVER create, edit, copy, fabricate, or choose a media sweep file or media mask, and only the
+  owner runs the volatile functional media sweep at the bench and chooses or waives the mask in their own words;
+- abbreviated `--exec` hunt flags (owner-only / forbidden shorthand; always use explicit `--execute` when authorized to
+  run a hunt);
+- running `tools/burn/vfi_burn.py` or `tools/runner/*.sh` by hand (`vfi_burn.py`'s own `--yes` skips every prompt);
+- `--allow-group`, Yellow or Red fuse groups, editing `tools/` or plan JSON, or committing changes to bypass a check;
+- `on_hold` hooks (`cimp hunt` forces `NO_ON_HOLD=1` on purpose);
+- an SW-IFF test or GPU driver load at the hold, a canary/probe/test row, or a manual park before cold power-off;
+- setting or redirecting `CIMP_CONFIG`, `CIMP_BENCH_STATE_DIR`, or `XDG_CONFIG_HOME` to bypass burnstate, armed,
+  `verify_required`, `suspect`, `media_functional_owed`, or `partial_pending` gates (if `partial_pending` is set, do
+  NOT cold-boot on your own; keep the window and journal and stop for an owner decision);
+- deleting `bench-burnstate.json` or any `*-burnstate.json` file (the person clears the armed marker via Stage 7 `[C]`
+  or `./cimp cycle`, clears `verify_required` via cold capture verify Stage 7 `[V]` or
+  `./cimp burn verify --card <label> --capture`, and runs any owner-only `cimp burnstate` escape themselves).
+
+## Taking over a bench someone else set up
+
+Before running anything on an already-configured bench:
+
+1. `cd` to the repository root so relative `log_dir` paths resolve consistently.
+2. Run `./cimp config --show` to inspect the active profile and cards (secrets masked).
+3. Check that `env | grep '^CIMP_'` is empty (or confirm any `CIMP_*` override with the person).
+   Never create a second profile for a bench that already has one: CiMP allows one profile per physical bench and
+   refuses every live gate while two profiles name NICs of the same bench.
+4. Run `./cimp watch --once` and stop immediately if the phase is `HOLD` or `SHOOTING`.
+5. Run `./cimp config --test`. Both `PASS` and `SKIP` (for example ping skipped when the bench is off, a missing
+   local log dir, or `card values from first read` on a card that was never read) are normal; stop and explain any
+   `FAIL` (a `FAIL  bench identity matches profile` means `bench_mac`/`wol_mac` or the anchor does not match the bench).
+6. Ask the person for the card's hunt plan (or hunt history) and reviewed burn plan.
+7. For `./cimp start --card <label>` (stage-by-stage walkthrough in
+   [`docs/CIMP.md`](docs/CIMP.md#start-all-in-one-single-screen-terminal-ui)), use at least a `100x30` terminal
+   (`120x40` recommended; `80x24` minimum). Note that pressing Enter in Stage 2 saves a backup before updating the plan
+   and asks before changing card identity.
 
 ## First session: from nothing to the first hunt
 
@@ -66,13 +137,15 @@ Go one step at a time, and say what each step is for. Confirm each before moving
 
 1. `./cimp config --test`.
 2. Plan one phase: `./cimp hunt <phase> ... --out <plan.json>`. Read the notes it prints.
-3. Dry run: `./cimp hunt run <plan.json> --card <label>`. The first time, show the person the summary and get a yes.
+3. Dry run: `./cimp hunt run <plan.json> --card <label>` (always pass `--card <label>` explicitly). The first time,
+   show the person the summary and get a yes.
 4. Run it: the same with `--execute`, in a `tmux`/`screen` session or in the background, so it survives your turn.
 5. Follow it: `./cimp watch --log` (one line per change of phase, temperature, fan cue or shot). It runs until it
    is interrupted: start it in the background or its own `tmux`/`screen` window, or poll with `./cimp watch --once`.
 6. When it ends: read the last line and the exit code of `./cimp hunt run` (first table below), then
    `./cimp hunt tally <run dir>`. Read its "Next" block and plan the next phase.
-7. Write a journal entry (below). Then go round again.
+7. Write a journal entry (below). Then go round again. If a hold leads to an arm-check or burn, stop the loop and
+   follow Rule 9 (cold cycle, then cold verify; the person decides what comes next).
 
 Exit codes of `./cimp hunt run` (the hunter):
 
@@ -107,6 +180,18 @@ Exit codes of one boot (`tools/runner/bootrun.sh`):
 | 16 | temperature gate not reached | relay the fan cue; widen or move the band |
 | 124 | the run hit its time limit | plan smaller runs |
 
+Exit codes of `./cimp burn verify` (`vfi_burn.py verify`) and bench pre-exec guards:
+
+| Code | Meaning | You |
+|---|---|---|
+| 0 | COMPLETE: all records applied (non-media plan) | report verified cold result |
+| 6 | PARTIAL: prefix of records applied consistently (no done rows touched media bits) | stop and report; owner decides next step |
+| 7 | `REGISTERS AT TARGET; ENGINES NOT VERIFIED` (media plan records applied; media engines require functional check after cold boot) | stop and report; owner runs functional media check and acknowledges with `MEDIA OK <card>` (`./cimp burnstate ack-media --card <card>`) |
+| 8 | `PARTIAL, MEDIA ENGINES NOT VERIFIED` (done rows touched media bits; media engines require functional check after cold boot) | stop and report; owner runs functional media check and acknowledges with `MEDIA OK <card>` (`./cimp burnstate ack-media --card <card>`) |
+| 3 / 5 | MISMATCH (fault or wrong card) | stop and report; never retry or delete burnstate |
+| 73 | bench-side pre-exec SHA guard mismatch (staged burner or capture tool digest mismatch before execution; burnstate rolled back) | stop and report; inspect staged bench tools before any retry |
+| 75 | Pico lock busy (`/run/lock/vfi-pico.lock` held on the bench; burnstate rolled back) | inspect holder read-only; never kill `vfi_burn` |
+
 ## Talking to the person at the bench
 
 - They may have their hands in the bench. Keep messages short, one physical action each, with the reason: "Turn the
@@ -122,9 +207,10 @@ Exit codes of one boot (`tools/runner/bootrun.sh`):
 ## On a hold
 
 A held goldilocks is DSOV 0, CRC 0x55, PLM 0xffffffff, with the card left powered in that state. Tell the person
-plainly: a goldilocks is held on <card>, the bench is waiting, nothing has been burned, and the next step (an active
-sense, the write-window check and their own burn step) is theirs. Do not power-cycle, park or read anything more
-unless they ask; a power cycle throws the frame away. After any burn they do, only a cold boot verifies it.
+plainly: a goldilocks is held on <card>, the bench is waiting, nothing has been burned, and the next step (Stage 5
+verification, any arm-check, and the interactive step-by-step burn in Stage 6 of `./cimp start --card <label>` or
+`./cimp burn run --card <label>`) is theirs. Do not power-cycle, park or read anything more unless they ask; a power
+cycle throws the frame away. After any burn or arm-check, follow Rule 9: cold cycle first, then cold verify.
 
 ## What the lab learned (use it)
 
@@ -152,9 +238,14 @@ unless they ask; a power cycle throws the frame away. After any burn they do, on
 | preflight: wrong firmware marker | push3 not flashed | reflash (`docs/PUSH3.md`) |
 | preflight: a VRM profile register holds its fast value | an interrupted shot | power the card fully off |
 | `nvidia` loaded, or a driver bound | the bench booted the wrong entry | reboot into the glitch entry |
-| `IDENTITY MISMATCH`, `DIE ID MISMATCH` | another card is in the slot, or the card's settings are wrong | stop; ask the person which card is in |
+| `IDENTITY MISMATCH`, `DIE ID MISMATCH` | another card is in the slot, the card's settings are wrong, or a partial burn changed `SM now` (see row below) | stop; ask the person which card is in; never edit the plan by hand |
+| `IDENTITY MISMATCH` after a partial burn | expected after some rows burned (`SM now` increased compared to the pre-burn profile) | do not guess; tell the person to run the cold post-burn verification first (Stage 7 `[C]` then `[V]`, or `./cimp cycle` then `./cimp burn verify --card <label> --capture`) and confirm updating the profile identity (or use Stage 7 `[U]`) |
 | a poison (FUSECTRL `0xBADF`/`0xBAD0`) | the fuse controller is wedged | with `--poison-reset` the runner clears it in-boot once GFW is ready; otherwise the next boot does |
 | link lost and not back | normal on deep shots; on burned cards it latches | the launcher power-cycles; budget the time |
+| `FAIL  PCIe root port hotplug` in `cimp config --test` | the GPU's root port has `HotPlug+` while `mask_pciehp=0`; `pciehp` can tear down the slot on link loss | run `./cimp config --set mask_pciehp=1` and re-run `./cimp config --test` |
+| `STALE` temp in `cimp watch` | the run is idle or held so the log temperature is frozen | pass `./cimp watch --live-temp` to poll live `READ_TEMP1` over ssh under non-blocking `/run/lock/vfi-pico.lock`; never pass `--live-temp` while a hold is up or a TUI is open (it takes the Pico lock); it is refused while the bench is armed or owes a cold verify (Stage 7 `[C]`, then `[V]` after a burn) |
+| `controller bench lock busy` | a detached hunt (or another `cimp` hunt, burn, or cycle) is running | stop a detached hunt cleanly with `touch <run_dir>/STOP` and wait for the boot to finish; never delete the lock file |
+| `Pico lock busy` (exit 75) | another process holds `/run/lock/vfi-pico.lock` on the bench | inspect the holder with read-only `fuser -v /run/lock/vfi-pico.lock`; stop it only if it is `cimp watch --live-temp` or TUI `[O]`; if `vfi_burn` holds it, do not kill it and alert the person |
 | `TEMP GATE FAILED` | the card did not reach the band | relay the fan cue; move the band if the room cannot reach it |
 | exit 9, controller off | the regulator latched | power cycle; tell the person |
 
@@ -172,8 +263,10 @@ run log. Keep the journal on the person's machine; it can hold card identities.
 | `docs/GUIDE.md` | start-to-finish guide: candidate check, bench, plan, glitch, hand-off, cold verify, 80 GB and Gen4 |
 | `docs/FUSES.md` | every fuse field: register, chain, bit, how to compute its value, how sure each entry is |
 | `tools/fuseplan/` | offline fuse planner page; computes a plan for the person to review, burns nothing |
+| `tools/burn/` | safe fuse burner (`vfi_burn.py`, arm-checked and partial-burn verified on silicon; only a person at an interactive terminal can run it; wrapped by `./cimp burn` and `./cimp start`) |
+| `tools/mem/`, `docs/HBM_BAD_BLOCKS.md` | read-only HBM bad-block triage and 64 KiB / 256 KiB / 2 MiB page-retirement planner (`./cimp mem`) |
 | `docs/ALLSPARK.md` | Petri Krohn's community CMP 170HX to A100 conversion and fuse-burn reference |
-| `docs/CIMP.md` | every `cimp` command, setting, profile and the watch panel |
+| `docs/CIMP.md` | every `cimp` command (`start`, `config`, `watch`, `hunt`, `plan`, `burn`, `cycle`, `burnstate`, `mem`), settings, profiles, and the stage-by-stage `cimp start` walkthrough |
 | `docs/SWEET_SPOT.md` | the search strategy with worked examples (cards G and H) |
 | `docs/OVERLAP_EDGE.md`, `docs/PUSH3.md` | the push3 overlap shot (card E) and how to flash push3 |
 | `docs/RUNNER.md` | the runner and the launchers by hand |
@@ -188,7 +281,9 @@ run log. Keep the journal on the person's machine; it can hold card identities.
 - Run the tests before you propose a change: `GA100VFI_HOST=<pico-ga100vfi>/host python3 -I -m unittest discover -s
   tests`, where `<pico-ga100vfi>` is a checkout at `e1ebd97` with all of `firmware/*.patch` applied. The host package
   needs `pyserial` (`pip install pyserial`, or use the bench venv's python). The planner has its own suite:
-  `cd tools/planner && python3 -I -m unittest discover -s tests`. All must pass.
+  `cd tools/planner && python3 -I -m unittest discover -s tests`. Also run `python3 -I tests/burn_mutants.py` and
+  `bash tools/fuseplan/tests/run_all.sh <ffcalc>` (do not run `tools/fuseplan/tests/mutants.js` standalone without
+  `FFCALC`). All must pass.
 - Match the style around you: plain words, no em dashes, numbers with units.
 - Never commit settings with hosts, passwords or card identities (`bench.conf` is in `.gitignore`).
 - Do not push or open pull requests unless the person asks.

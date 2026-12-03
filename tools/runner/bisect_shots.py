@@ -77,11 +77,15 @@ Exit codes: 0 sequence done or goldilocks held, 2 usage, a step out of range, fi
 firmware refused, 7 park failed (before a step, or after the last one), 9 controller off or unsafe baseline (power
 cycle), 10 tipped, 11 nack or failed writes (the shot's state is unknown), 12 no dip (the controller dropped the
 shot), 13 partial held, 14 mistimed, 15 DSOV 0 during a GFW stall held (a goldilocks signature in a stall included)."""
-import re, sys, time, subprocess, json, shlex, tempfile
+import atexit, re, sys, time, subprocess, json, shlex, tempfile
 from ga100vfi.glitch import Attempt, Card
 from ga100vfi.bar0 import Bar0, restore
 import os
 HERE = os.path.dirname(os.path.abspath(__file__)); TMP = tempfile.gettempdir()
+for _d in (HERE, os.path.dirname(HERE)):
+    if _d not in sys.path:
+        sys.path.insert(0, _d)
+import cardlock
 if len(sys.argv) != 3: print(__doc__); sys.exit(2)
 BDF = os.environ.get("VFI_BDF") or sys.exit("set VFI_BDF to the card's PCI address (lspci -Dn -d 10de:20c2)")
 PORT = os.environ.get("VFI_PORT", "/dev/ttyACM0")
@@ -230,7 +234,7 @@ def park(c):
     failed park the root port's link and error state is logged, read-only: on one bench 4 of 5 failed parks had the GPU
     rail at ~695 mV and config 0xffffffff, and the root port tells a link that is down from a GPU that is stuck."""
     if c is not None: c.close()
-    pr = subprocess.run(PARK, cwd=TMP, capture_output=True, text=True)
+    pr = subprocess.run(PARK, cwd=TMP, capture_output=True, text=True, env=dict(os.environ, VFI_PICO_LOCK_HELD="1"))
     pl = ((pr.stdout or "").strip().splitlines() or ["(no output)"])[-1]
     if pr.returncode != 0:
         try:
@@ -319,6 +323,12 @@ if STALL_THROUGH:
     print("WARNING: SHOOT_THROUGH_STALLS=1: shots fire while GFW is still booting. This breaks rule 2 of upstream "
           "pico-ga100vfi (never g, r/j or FLR while GFW boot status is 0x01) and can wedge the GFW boot sequencer; a "
           "host power cycle recovered it on the lab's bench. STALLRUN=%d stalls in a row end the boot." % STALLRUN, flush=True)
+_PICO_LOCK_PATH = os.environ.get("VFI_PICO_LOCK", cardlock.PICO_LOCK_PATH)
+try:
+    _PICO_LOCK = cardlock.take_wait(_PICO_LOCK_PATH, wait_s=float(os.environ.get("VFI_PICO_LOCK_WAIT", "2.0")))
+except OSError as _e:
+    print("STOP: Pico lock %s: %s (another tool holds the Pico port)" % (_PICO_LOCK_PATH, _e)); sys.exit(2)
+atexit.register(os.close, _PICO_LOCK)
 card = Card(PORT)
 pico = card.status(); print("pico: %s" % " | ".join(pico.splitlines()), flush=True)
 if not re.search(r"fw=lab-psr1-push[123]\b", pico):

@@ -1,0 +1,10162 @@
+"""CiMP AIO single-screen terminal UI (`cimp start` / `cimp ui`). Standard library only (curses + ANSI).
+
+Guided 7-stage console built on top of the SHA-256 pinned burner core (Green core groups plus opt-in MIG/media):
+  1. Welcome & bench health check + live cold card read (`vfi_snap.py --rows`)
+  2. Card X-Ray & interactive checkbox fuse selector (Green core ON + opt-in MIG/media OFF; Red locked)
+  3. Plan lock, Python/Node cross-check, bench sync & Pre-Hunt verification brief (zero die IDs)
+  4. Live Goldilocks auto-hunt dashboard (0x55/0x57/0x44/0x00 & DSOV compass, opt-in live temp, fan cue)
+  5. Goldilocks HOLD re-verification, clean-tree/SHA check, dry-run arm-check & Pre-Burn verification brief
+  6. Pretty interactive terminal burn screen (direct TTY `cimp burn run --step`, human GO per row)
+  7. Cold power cycle (normal boot, boot_id-confirmed) & post-burn cold verification receipt
+
+Safety invariants:
+  - Never bypasses tools/burn/vfi_burn.py, ffcheck.py, fuseplan_export.js or vfi_snap.py.
+  - Extended green groups (sys_pipe, nvdec, nvjpg_ofa) start OFF by default and require live snapshot registers
+    plus explicit --allow-group opt-in; Red fuse groups are decoded read-only and cannot be burned here.
+  - Hunts always run with NO_ON_HOLD=1 in their own session (stdin=DEVNULL); hitting Goldilocks holds
+    and transitions to Stage 5, never auto-burns.
+  - arm-check consumes the held window (Stage 6 stays locked until a boot_id-confirmed cold cycle + fresh hold).
+  - Stage 6 hands the real TTY directly to `cimp burn run --step` (never pipes GO, never --yes).
+  - Never prints die IDs (rows 8-15) or passwords.
+"""
+from __future__ import annotations
+
+import argparse
+import calendar
+import curses
+import errno
+from datetime import datetime, timezone
+import getpass
+import glob
+import hashlib
+import inspect
+import io
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import termios
+import textwrap
+import time
+from contextlib import contextmanager, redirect_stdout
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+TOOLS = os.path.dirname(HERE)
+REPO = os.path.dirname(TOOLS)
+BURN_DIR = os.path.join(TOOLS, "burn")
+MEM_DIR = os.path.join(TOOLS, "mem")
+
+for _d in (HERE, TOOLS, BURN_DIR, MEM_DIR):
+    if _d not in sys.path:
+        sys.path.insert(0, _d)
+
+import badblk_plan as bp  # noqa: E402
+import cimp_a100 as ca  # noqa: E402
+import cimp_burn as cb  # noqa: E402
+import cimp_plan as cp  # noqa: E402
+import ffcheck as fc  # noqa: E402
+import vfi_burn as vb  # noqa: E402
+
+STAGES = (
+    (1, "Welcome"),
+    (2, "Fuses"),
+    (3, "Brief"),
+    (4, "Auto-Hunt"),
+    (5, "Hold Gate"),
+    (6, "Burn"),
+    (7, "Verify"),
+)
+
+HUNT_MODES = (
+    {
+        "key": "slow",
+        "label": "Slow Single-Dip Edge Scan (v=375 mV, s1=-47..-63, fast=0)",
+        "desc": "Single-dip slow-slew scan (fast=0); gentle on card and VRM.",
+        "shot_cap": 120,
+        "args": ["slow", "--v", "375", "--s1-from", "-47", "--s1-to", "-63", "--s1-step", "4", "--reps", "3",
+                 "--pw", "198", "--vr", "750"],
+    },
+    {
+        "key": "train",
+        "label": "Community Train Ladder (400..350 mV, 3x198 us, fast=1)",
+        "desc": "Phase 2 shallow-to-deep 3-pulse train scan (good first scan on stock card).",
+        "shot_cap": 120,
+        "args": ["train", "--from", "400", "--to", "350", "--reps", "4", "--pw", "198", "--vr", "750"],
+    },
+    {
+        "key": "init",
+        "label": "Init-Phase Release-Edge Scan (s1 -47..-97, fast=1)",
+        "desc": "Phase 4 init-disturbance scan (s1 -47..-97) looking for sentinel 0 with CRC 0x55.",
+        "shot_cap": 120,
+        "args": ["init", "--reps", "3"],
+    },
+    {
+        "key": "overlap",
+        "label": "Push3 Release-Edge Overlap Scan (v=381 mV, s1=-177)",
+        "desc": "Phase 6 push3 overlap scan with restore write crossing the release.",
+        "shot_cap": 120,
+        "args": ["overlap", "--v", "381", "--s1", "-177", "--rises=0,3,7,11,17", "--reps", "3"],
+    },
+    {
+        "key": "watch",
+        "label": "Attach / Watch Active Run (Read-Only Dashboard)",
+        "desc": "Monitor existing runner logs without launching a new hunt.",
+        "shot_cap": 0,
+        "args": [],
+    },
+)
+
+OFFWAIT_POSTBURN_FLOOR_S = 45
+OFFWAIT_CEILING_S = 600
+
+
+# ------------------------------------------------------------------ general UI & formatting helpers
+
+def _sanitize_single_line(text: str) -> str:
+    """Collapse newlines/tabs into single spaces so multi-line errors never bleed across curses panes."""
+    return re.sub(r"[\r\n\t]+", " ", str(text or "")).strip()
+
+
+def _effective_offwait(eff: dict | None) -> int:
+    """Return effective cycle.sh off-wait seconds (enforcing the 45s floor; >600s exceeds cycle.sh ceiling)."""
+    try:
+        raw = int((eff or {}).get("offwait") or OFFWAIT_POSTBURN_FLOOR_S)
+    except (TypeError, ValueError):
+        raw = OFFWAIT_POSTBURN_FLOOR_S
+    return max(OFFWAIT_POSTBURN_FLOOR_S, raw)
+
+
+def _offwait_info(eff: dict | None) -> tuple[int, bool, str]:
+    """Return (effective_seconds, exceeds_ceiling, display_note) matching cycle.sh 45..600s bounds."""
+    eff_off = _effective_offwait(eff)
+    if eff_off > OFFWAIT_CEILING_S:
+        return (
+            eff_off,
+            True,
+            "WARNING: offwait=%ds exceeds cycle.sh %ds ceiling (cycle.sh will exit 2; fix via cimp config)"
+            % (eff_off, OFFWAIT_CEILING_S),
+        )
+    return (
+        eff_off,
+        False,
+        "%ds (45..%ds; 45s post-burn floor)" % (eff_off, OFFWAIT_CEILING_S),
+    )
+
+
+def _is_clean_partial_burn_rc(rc: int | None) -> bool:
+    """True ONLY when the burn preceding PARTIAL exited cleanly (rc in 0, 2, 6)."""
+    return isinstance(rc, int) and not isinstance(rc, bool) and rc in (vb.RC_OK, vb.RC_ABORTED, vb.RC_PARTIAL)
+
+
+_CORRUPT_BURNSTATE_MSG = (
+    "REFUSED: burnstate file is unreadable/corrupt; Stage 7 [C] cold-cycles the bench and "
+    "salvages/sets verify_required (never delete bench-burnstate.json by hand)"
+)
+
+
+def _burn_rc_requires_verify(rc: int) -> bool:
+    return bool(cp.burn_rc_requires_verify(rc))
+
+
+def _call_with_supported_kwargs(fn, *args, **kwargs):
+    """Call fn(*args, **filtered_kwargs), dropping kwargs not accepted by fn when fn lacks **kwargs."""
+    if not kwargs:
+        return fn(*args)
+    target = getattr(fn, "side_effect", None)
+    check_fn = target if callable(target) else (None if getattr(fn, "_mock_name", None) else fn)
+    if check_fn is not None:
+        try:
+            sig = inspect.signature(check_fn)
+            has_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
+            if not has_kw:
+                kwargs = {k: v for k, v in kwargs.items() if k in sig.parameters}
+        except (TypeError, ValueError):
+            pass
+    return fn(*args, **kwargs)
+
+
+def _is_raw_corrupt_vr(vr: dict | None) -> bool:
+    """True only for raw unreadable burnstate sentinel {"corrupt": True} (NOT corrupt-recovered {"rc": "unknown", "corrupt": True})."""
+    return isinstance(vr, dict) and bool(vr.get("corrupt")) and "rc" not in vr
+
+
+class _NoConflictError(Exception):
+    """Sentinel fallback when cp.BenchIdentityConflictError is not defined."""
+
+
+def _conflict_exc_types(cimp_mod=None) -> tuple[type[BaseException], ...]:
+    types: list[type[BaseException]] = []
+    for mod in (cp, cimp_mod):
+        cls = getattr(mod, "BenchIdentityConflictError", None) if mod is not None else None
+        if isinstance(cls, type) and issubclass(cls, BaseException) and cls not in types:
+            types.append(cls)
+    return tuple(types) if types else (_NoConflictError,)
+
+
+def _conflict_info_from_obj(obj, profile: str = "") -> dict | None:
+    """Extract normalized bench identity conflict metadata from an exception or sentinel dict."""
+    if obj is None:
+        return None
+    if isinstance(obj, BaseException):
+        msg = str(getattr(obj, "message", "") or str(obj) or "conflicting bench profiles").strip()
+        raw_profs = getattr(obj, "profiles", None) or getattr(obj, "conflict_profiles", None) or []
+        raw_files = getattr(obj, "files", None) or getattr(obj, "conflict_files", None) or getattr(obj, "paths", None) or []
+        raw_confs = getattr(obj, "conflicts", None) or ([msg] if msg else [])
+        rebind = str(getattr(obj, "rebind_cmd", "") or "").strip()
+    elif isinstance(obj, dict) and (obj.get("conflict") or str(obj.get("armed_boot_id") or "").strip() == "__conflict__"):
+        raw_confs = list(obj.get("conflicts") or [])
+        msg = str(obj.get("conflict") or ("; ".join(str(x) for x in raw_confs) if raw_confs else "") or "conflicting bench profiles").strip()
+        raw_profs = obj.get("profiles") or obj.get("conflict_profiles") or []
+        raw_files = obj.get("files") or obj.get("conflict_files") or obj.get("paths") or []
+        rebind = str(obj.get("rebind_cmd") or "").strip()
+    else:
+        return None
+    profs: list[str] = []
+    for p in (raw_profs if isinstance(raw_profs, (list, tuple, set)) else [raw_profs]):
+        s = str(p or "").strip()
+        if s and s not in profs:
+            profs.append(s)
+    files: list[str] = []
+    for f in (raw_files if isinstance(raw_files, (list, tuple, set)) else [raw_files]):
+        s = str(f or "").strip()
+        if s and s not in files:
+            files.append(s)
+    # Also extract profile/file hints mentioned in conflict text when structured lists are sparse
+    for ctxt in (raw_confs if isinstance(raw_confs, (list, tuple)) else [msg]):
+        cs = str(ctxt or "")
+        # Quoted names only ("profile 'spare'"): an unquoted match would read prose such as "one profile per bench".
+        for m in re.finditer(r"profile\s+['\"]([A-Za-z0-9._-]+)['\"]", cs):
+            pn = m.group(1).strip()
+            if pn and pn not in profs:
+                profs.append(pn)
+        for m in re.finditer(r"(/[^\s,;'\")]+(?:bench-burnstate\.json|config\.json|-burnstate\.json))", cs):
+            fp = m.group(1).strip()
+            if fp and fp not in files:
+                files.append(fp)
+    if profile and profile not in profs:
+        profs.insert(0, profile)
+    if not rebind:
+        rebind = "./cimp burnstate rebind --profile %s" % (profile or "default")
+    return {
+        "msg": msg,
+        "profiles": profs,
+        "files": files,
+        "conflicts": [str(x) for x in raw_confs if str(x or "").strip()] or ([msg] if msg else []),
+        "rebind_cmd": rebind,
+    }
+
+
+def _one_profile_exit_cmds(msg: str) -> list[str]:
+    """Owner commands printed in a one-profile-per-bench conflict (rebind cannot merge two profiles of one bench)."""
+    txt = str(msg or "")
+    if "one profile per physical bench" not in txt:
+        return []
+    out: list[str] = []
+    for m in re.finditer(r"`(\./cimp --profile [^`]+ config [^`]+)`", txt):
+        if m.group(1) not in out:
+            out.append(m.group(1))
+    return out
+
+
+def _is_conflict_sentinel(obj: dict | None) -> bool:
+    """True when burnstate returned a bench identity conflict sentinel."""
+    return isinstance(obj, dict) and (bool(obj.get("conflict")) or str(obj.get("armed_boot_id") or "").strip() == "__conflict__")
+
+
+def _is_bad_sentinel_bid(bid: str) -> bool:
+    return (bid or "").strip() in ("__corrupt__", "__conflict__", "__unsupported_format__")
+
+
+def _profile_plans_dir(cimp_mod, profile: str) -> str:
+    """Unified snapshot/plan save directory matching CLI (<profile_dir>/plans/)."""
+    pbase = ""
+    if hasattr(cimp_mod, "profile_dir"):
+        pbase = cimp_mod.profile_dir(profile) or ""
+    if not pbase and hasattr(cimp_mod, "work_dir"):
+        pbase = cimp_mod.work_dir(profile) or ""
+    if not pbase:
+        pbase = os.path.dirname(cimp_mod.config_path())
+    return os.path.join(pbase, "plans")
+
+
+def _canonical_snapshot_sha256(snap_path: str) -> str:
+    """Compute canonical JSON SHA-256 of a snapshot file so whitespace edits cannot spoof a fresh capture."""
+    if not snap_path or not os.path.isfile(snap_path):
+        return ""
+    if hasattr(cp, "canonical_snapshot_sha256"):
+        try:
+            res = cp.canonical_snapshot_sha256(snap_path)
+            if isinstance(res, str) and res.strip():
+                return res.strip().lower()
+        except (OSError, ValueError):
+            pass
+    try:
+        with open(snap_path, encoding="utf-8") as fh:
+            obj = json.load(fh)
+        canon = json.dumps(obj, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        return hashlib.sha256(canon).hexdigest().lower()
+    except (OSError, ValueError, TypeError):
+        return ""
+
+
+def _snapshot_die_id_sha256(snap_path: str, info: dict | None = None) -> str:
+    """Return lowercase SHA-256 of snapshot die-ID rows (rows 8..15), never exposing raw die IDs."""
+    if isinstance(info, dict):
+        v = str(info.get("die_id_sha256") or "").strip().lower()
+        if v:
+            return v
+        summ = info.get("summary")
+        if isinstance(summ, dict):
+            v = str(summ.get("die_id_sha256") or "").strip().lower()
+            if v:
+                return v
+    if snap_path and hasattr(cp, "snapshot_die_id_sha256"):
+        try:
+            v = str(cp.snapshot_die_id_sha256(snap_path) or "").strip().lower()
+            if v:
+                return v
+        except (OSError, ValueError, TypeError):
+            pass
+    if snap_path and os.path.isfile(snap_path):
+        try:
+            with open(snap_path, encoding="utf-8") as fh:
+                obj = json.load(fh)
+            rows = obj.get("rows")
+            if isinstance(rows, list) and len(rows) >= 16:
+                die_words = [int(str(x), 0) & 0xFFFFFFFF for x in rows[8:16]]
+                if any(die_words):
+                    raw = ",".join("%08x" % w for w in die_words).encode("ascii")
+                    return hashlib.sha256(raw).hexdigest().lower()
+        except (OSError, ValueError, TypeError):
+            pass
+    return ""
+
+
+def _vr_verify_meta(bs: dict | None, vr: dict | None) -> tuple[int | None, str, int | None]:
+    """Return per-entry (last_verify_rc, last_verify_boot_id, last_verify_dsov) without cross-entry bleed."""
+    if not isinstance(vr, dict):
+        return None, "", None
+    bs_d = bs if isinstance(bs, dict) else {}
+    if hasattr(cp, "_resolve_vr_verify_meta"):
+        lvr, lv_bid, lv_dsov = cp._resolve_vr_verify_meta(bs_d, vr)
+        return (
+            lvr if (isinstance(lvr, int) and not isinstance(lvr, bool)) else None,
+            str(lv_bid or "").strip(),
+            lv_dsov if (isinstance(lv_dsov, int) and not isinstance(lv_dsov, bool)) else None,
+        )
+    if "last_verify_rc" in vr or "last_verify_boot_id" in vr or "last_verify_dsov" in vr:
+        ent_rc = vr.get("last_verify_rc")
+        ent_bid = str(vr.get("last_verify_boot_id") or "").strip()
+        ent_dsov = vr.get("last_verify_dsov")
+        return (
+            ent_rc if (isinstance(ent_rc, int) and not isinstance(ent_rc, bool)) else None,
+            ent_bid,
+            ent_dsov if (isinstance(ent_dsov, int) and not isinstance(ent_dsov, bool)) else None,
+        )
+    vr_list = cp._extract_vr_list(bs_d) if hasattr(cp, "_extract_vr_list") else []
+    if len(vr_list) != 1:
+        return None, "", None
+    vr_card = str(vr.get("card") or "").strip()
+    top_card = str(bs_d.get("last_verify_card") or "").strip()
+    if top_card and vr_card != top_card:
+        return None, "", None
+    top_psha = str(bs_d.get("last_verify_plan_sha256") or "").strip().lower()
+    vr_psha = str(vr.get("plan_sha256") or "").strip().lower()
+    if top_psha and vr_psha and top_psha != vr_psha:
+        return None, "", None
+    top_ssha = str(bs_d.get("last_verify_snapshot_sha256") or "").strip().lower()
+    vr_ssha = str(vr.get("snapshot_sha256") or "").strip().lower()
+    if top_ssha and vr_ssha and top_ssha != vr_ssha:
+        return None, "", None
+    top_rc = bs_d.get("last_verify_rc")
+    top_bid = str(bs_d.get("last_verify_boot_id") or "").strip()
+    top_dsov = bs_d.get("last_verify_dsov")
+    return (
+        top_rc if (isinstance(top_rc, int) and not isinstance(top_rc, bool)) else None,
+        top_bid,
+        top_dsov if (isinstance(top_dsov, int) and not isinstance(top_dsov, bool)) else None,
+    )
+
+
+@contextmanager
+def _bench_locked(
+    cimp_mod, profile: str, cfg: dict | None = None, *, non_blocking: bool = True, live_macs=None,
+):
+    """Hold cp.bench_locked() (or controller lock fallback) across every burnstate RMW (non-blocking by default in TUI)."""
+    if hasattr(cp, "bench_locked"):
+        kw = {"cfg": cfg, "non_blocking": non_blocking}
+        if live_macs:
+            kw["live_macs"] = live_macs
+        try:
+            with _call_with_supported_kwargs(cp.bench_locked, cimp_mod, profile, **kw):
+                yield
+        except (BlockingIOError, OSError) as e:
+            if isinstance(e, BlockingIOError) or getattr(e, "errno", None) in (errno.EWOULDBLOCK, errno.EAGAIN):
+                raise SystemExit("REFUSED: controller bench lock busy (another cimp hunt or burn is active).") from e
+            raise
+        return
+    lock_fd = cimp_mod.acquire_controller_lock(profile)
+    try:
+        yield
+    finally:
+        os.close(lock_fd)
+
+
+def _parse_utc_ts(raw) -> float:
+    """Parse numeric epoch or UTC ISO-8601 timestamp (Z or offset) to epoch seconds; 0.0 if invalid."""
+    if raw is None or raw == "":
+        return 0.0
+    if isinstance(raw, (int, float)) and not isinstance(raw, bool):
+        val = float(raw)
+        return val if val > 0.0 else 0.0
+    s = str(raw).strip()
+    if not s:
+        return 0.0
+    try:
+        iso = s[:-1] + "+00:00" if s.endswith(("Z", "z")) else s
+        dt = datetime.fromisoformat(iso)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return max(0.0, float(dt.timestamp()))
+    except (ValueError, TypeError, OverflowError):
+        pass
+    try:
+        return max(0.0, float(calendar.timegm(time.strptime(s, "%Y-%m-%dT%H:%M:%SZ"))))
+    except (ValueError, TypeError):
+        return 0.0
+
+
+def _summarize_capture_error(err_txt: str, max_len: int = 96) -> str:
+    """Pick the meaningful error line from a multi-line capture/verify error without ending in a dangling colon."""
+    lines = [_sanitize_single_line(ln) for ln in str(err_txt or "").splitlines()]
+    lines = [ln for ln in lines if ln]
+    if not lines:
+        return ""
+    for ln in lines:
+        if "REFUSED:" in ln:
+            return ln[:max_len].rstrip(" :")
+    for ln in lines:
+        low = ln.lower()
+        if "dsov=" in low or "dsov!=" in low or "mismatch:" in low or "error:" in low:
+            return ln[:max_len].rstrip(" :")
+    first = lines[0]
+    if first.endswith(":") and len(lines) > 1:
+        combined = "%s %s" % (first, lines[1])
+        return combined[:max_len].rstrip(" :")
+    return first[:max_len].rstrip(" :")
+
+
+def _load_burnstate_safe(
+    cimp_mod, profile: str, card_label: str = "", cfg: dict | None = None, *, live_macs=None,
+) -> dict:
+    kw = {"cfg": cfg} if cfg is not None else {}
+    if live_macs:
+        kw["live_macs"] = live_macs
+    try:
+        return _call_with_supported_kwargs(cb.load_burnstate, cimp_mod, profile, card_label, **kw)
+    except _conflict_exc_types(cimp_mod) as e:
+        info = _conflict_info_from_obj(e, profile=profile) or {"msg": str(e), "profiles": [profile], "files": [], "conflicts": [str(e)], "rebind_cmd": "./cimp burnstate rebind --profile %s" % profile}
+        return {
+            "armed_boot_id": "__conflict__",
+            "reason": "bench identity conflict",
+            "conflict": info["msg"],
+            "conflicts": info["conflicts"],
+            "profiles": info["profiles"],
+            "files": info["files"],
+            "rebind_cmd": info["rebind_cmd"],
+        }
+
+
+def _record_cold_cycle_safe(
+    cimp_mod, profile: str, cycled_boot_id: str, card_label: str = "", cfg: dict | None = None, *,
+    cycled_live_macs=None,
+    clear_partial_pending_entries: bool = False,
+) -> str:
+    kw = {}
+    if card_label:
+        kw["card_label"] = card_label
+    if cfg is not None:
+        kw["cfg"] = cfg
+    if cycled_live_macs:
+        kw["cycled_live_macs"] = cycled_live_macs
+    if clear_partial_pending_entries:
+        kw["clear_partial_pending_entries"] = True
+    return _call_with_supported_kwargs(cb.record_cold_cycle, cimp_mod, profile, cycled_boot_id, **kw)
+
+
+def _clear_verify_required_safe(
+    cimp_mod, profile: str, card_label: str, verify_rc: int,
+    plan_sha256: str = "", snapshot_sha256: str = "", after_boot_id: str = "",
+    cfg: dict | None = None, *, live_macs=None,
+    die_id_sha256: str = "", snapshot_path: str = "", after_snapshot_path: str = "",
+) -> bool:
+    kw = {
+        "plan_sha256": plan_sha256,
+        "snapshot_sha256": snapshot_sha256,
+        "after_boot_id": after_boot_id,
+        "cfg": cfg,
+    }
+    if live_macs:
+        kw["live_macs"] = live_macs
+    if die_id_sha256:
+        kw["die_id_sha256"] = die_id_sha256
+    if snapshot_path:
+        kw["snapshot_path"] = snapshot_path
+    if after_snapshot_path:
+        kw["after_snapshot_path"] = after_snapshot_path
+    return bool(_call_with_supported_kwargs(
+        cp.clear_verify_required, cimp_mod, profile, card_label, verify_rc, **kw,
+    ))
+
+
+def _wrap_text(text: str, width: int, max_lines: int = 2) -> list[str]:
+    """Wrap text cleanly at word boundaries to at most max_lines lines of width chars."""
+    w = max(12, int(width))
+    s = _sanitize_single_line(text)
+    if not s:
+        return []
+    lines = textwrap.wrap(s, width=w, break_long_words=True, break_on_hyphens=False)
+    if not lines:
+        return [s[:w]]
+    if len(lines) <= max_lines:
+        return lines
+    out = lines[:max_lines]
+    if len(out[-1]) > w - 3:
+        out[-1] = out[-1][: max(1, w - 3)] + "..."
+    else:
+        out[-1] = out[-1] + "..."
+    return out
+
+
+def _display_path(path: str) -> str:
+    """Display full path clearly for the local operator, shortening $HOME prefix to ~."""
+    if not path:
+        return "-"
+    home = os.path.expanduser("~")
+    if home and path == home:
+        return "~"
+    if home and path.startswith(home + os.sep):
+        return "~" + path[len(home):]
+    return path
+
+
+def _last_burn_path(cimp_mod, profile: str) -> str:
+    return os.path.join(cimp_mod.profile_dir(profile), "ui-last-burn.json")
+
+
+def _parse_partial_counts(lines: list[str]) -> tuple[int, int] | None:
+    for ln in lines or ():
+        m = re.search(r"\bPARTIAL:\s*(\d+)\s+of\s+(\d+)\b", str(ln))
+        if m:
+            return int(m.group(1)), int(m.group(2))
+    return None
+
+
+def _first_verify_reason(lines: list[str]) -> str:
+    for prefix in ("REFUSED:", "MISMATCH:", "FAULT:", "ERROR:", "PARTIAL:"):
+        for ln in lines or ():
+            s = _sanitize_single_line(ln)
+            if prefix in s:
+                return s
+    for ln in reversed(lines or ()):
+        s = _sanitize_single_line(ln)
+        if s:
+            return s
+    return ""
+
+
+def _explain_hunt_exit(rc: int, detail: str) -> str:
+    low = (detail or "").lower()
+    if rc == 0:
+        return "Plan done, no hold -> try [2] Train or adjust band/plan."
+    if rc == 4:
+        return "Hold reached -> check compass / Stage 5 Hold Gate."
+    if rc == 16 or "temp gate" in low or "tmin" in low or "gate timeout" in low:
+        return "Temp gate timeout (rc=16) -> adjust fan or temp band."
+    if rc == 5 or "identity" in low or "mismatch" in low:
+        return "Identity mismatch (card fuses changed) -> run Stage 1 [R] Re-read cold snapshot, then Stage 2/3."
+    if "stop file" in low or "stopped by" in low:
+        return "Stopped cleanly via STOP file."
+    if "poison" in low or "latch" in low:
+        return "Safety stop (poison/latch) -> review shots & try shallower depth."
+    if rc == 2:
+        return "Plan/config refused (rc=2) -> check --hunt-plan, card config & Stage 3 [S]."
+    if rc == 3:
+        return "Hunt stopped (rc=3) -> inspect shots & run.log."
+    return "Hunt exited rc=%d -> inspect cimp-ui-launcher.out / run.log." % rc
+
+
+def _diff_card_identity_safe(card_cfg: dict, info: dict | None, snap_path: str) -> list[str]:
+    """Return plain-English change lines for profile card identity fields (gpc, smc, die_dump)."""
+    if hasattr(cp, "diff_card_identity"):
+        try:
+            raw = cp.diff_card_identity(card_cfg, info, snap_path)
+            if isinstance(raw, dict):
+                return ["%s: %s -> %s" % (k, v[0], v[1]) for k, v in raw.items()
+                        if isinstance(v, (list, tuple)) and len(v) >= 2]
+            if isinstance(raw, (list, tuple)):
+                out: list[str] = []
+                for item in raw:
+                    if isinstance(item, str) and item.strip():
+                        out.append(item.strip())
+                    elif isinstance(item, (list, tuple)) and len(item) >= 3:
+                        out.append("%s: %s -> %s" % (item[0], item[1], item[2]))
+                return out
+        except Exception:
+            pass
+    if not card_cfg or not info:
+        return []
+    s = info.get("summary") or {}
+    new_vals = {
+        "gpc": str(s.get("gpc_disable") or ""),
+        "smc": "SM now=%d ceiling=%d" % (s.get("snap_sm_now", s.get("sm_now", 0)),
+                                         s.get("snap_sm_ceiling", s.get("sm_ceiling", 0))),
+        "die_dump": os.path.basename(os.path.abspath(snap_path)) if snap_path else "",
+    }
+    diffs: list[str] = []
+    for key in ("gpc", "smc", "die_dump"):
+        old_v = str(card_cfg.get(key) or "").strip()
+        new_v = new_vals[key].strip()
+        if old_v and new_v and old_v.lower() != new_v.lower():
+            diffs.append("%s: %s -> %s" % (key, old_v, new_v))
+    return diffs
+
+
+def _backup_existing_plan_safe(plan_path: str, new_bytes: bytes) -> str:
+    """Back up an existing plan file (mode 0600) before overwriting it with different bytes."""
+    if not plan_path or not os.path.isfile(plan_path):
+        return ""
+    try:
+        with open(plan_path, "rb") as fh:
+            if fh.read() == new_bytes:
+                return ""
+    except OSError:
+        return ""
+    if hasattr(cp, "backup_existing_plan"):
+        try:
+            res = cp.backup_existing_plan(plan_path)
+            if isinstance(res, str):
+                return res
+        except Exception:
+            pass
+    bak = "%s.bak-%s" % (plan_path, time.strftime("%Y%m%dT%H%M%S"))
+    try:
+        with open(plan_path, "rb") as fh:
+            old_data = fh.read()
+        cp._write_private_bytes(bak, old_data, mode=0o600)
+        return bak
+    except OSError:
+        return ""
+
+
+def _is_real_curses_window(scr) -> bool:
+    """True for real ncurses windows (live TTY/PTY); False for lightweight test stub screens."""
+    return getattr(type(scr), "__module__", "") == "_curses" or hasattr(scr, "subwin")
+
+
+def _read_proc_starttime(pid: int) -> int | None:
+    """Read /proc/<pid>/stat field 22 (starttime in clock ticks after closing ')' of comm)."""
+    if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 1:
+        return None
+    try:
+        with open("/proc/%d/stat" % pid, encoding="utf-8", errors="replace") as fh:
+            raw = fh.read()
+    except OSError:
+        return None
+    rp = raw.rfind(")")
+    if rp < 0:
+        return None
+    fields = raw[rp + 1:].split()
+    if len(fields) <= 19:
+        return None
+    if fields[0] in ("Z", "X"):
+        return None
+    try:
+        return int(fields[19])
+    except ValueError:
+        return None
+
+
+def _read_local_boot_id() -> str:
+    """Read local /proc/sys/kernel/random/boot_id. Returns empty string on failure."""
+    try:
+        with open("/proc/sys/kernel/random/boot_id", encoding="utf-8", errors="replace") as fh:
+            return fh.read().strip()
+    except OSError:
+        return ""
+
+
+# ------------------------------------------------------------------ bench probe helpers
+
+def _bench_ssh_env(cimp_mod, profile: str, eff: dict, cards: dict, session_sshpass: str = ""):
+    if session_sshpass:
+        cimp_mod.set_session_ssh_password(profile, session_sshpass)
+    return cimp_mod.bench_env(profile, eff, cards)
+
+
+def read_bench_boot_id(cimp_mod, profile: str, eff: dict, cards: dict, session_sshpass: str = "") -> str:
+    """Read /proc/sys/kernel/random/boot_id from the bench over strict ssh. Returns empty string on failure."""
+    try:
+        _gen, env, batch = _bench_ssh_env(cimp_mod, profile, eff, cards, session_sshpass)
+    except SystemExit:
+        return ""
+    return cb.read_bench_boot_id(env, batch)
+
+
+def probe_bench_locks_free(cimp_mod, profile: str, eff: dict, cards: dict, session_sshpass: str = "") -> tuple[bool, str]:
+    """Verify SSH reachability and that neither /run/lock/vfi-burn.lock nor /run/lock/vfi-pico.lock is held."""
+    try:
+        _gen, env, batch = _bench_ssh_env(cimp_mod, profile, eff, cards, session_sshpass)
+    except SystemExit as e:
+        return False, str(e)
+    cmd = (
+        "flock -n -E 10 /run/lock/vfi-burn.lock true || exit 10; "
+        "flock -n -E 11 /run/lock/vfi-pico.lock true || exit 11"
+    )
+    try:
+        p = subprocess.run(
+            ["ssh", "-o", "ConnectTimeout=6"] + batch + ["cimp-bench", cmd],
+            env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=12,
+        )
+    except (subprocess.TimeoutExpired, OSError) as e:
+        return False, "bench SSH probe failed: %s" % e
+    if p.returncode == 0:
+        return True, "bench locks free"
+    if p.returncode == 10:
+        return False, "bench burn lock busy (/run/lock/vfi-burn.lock held; rc=10)"
+    if p.returncode == 11:
+        return False, "bench Pico lock busy (/run/lock/vfi-pico.lock held; rc=11)"
+    if p.returncode == 255:
+        err_ln = ((p.stderr or "").strip().splitlines() or ["connection failed"])[-1][:60]
+        return False, "bench SSH unreachable (rc=255: %s)" % err_ln
+    return False, "bench lock probe error (rc=%d)" % p.returncode
+
+
+def check_remote_plan_shas(cimp_mod, profile: str, eff: dict, cards: dict, card_cfg: dict,
+                           plan_path: str, snap_path: str, plan_sha: str, snap_sha: str,
+                           session_sshpass: str = "") -> tuple[bool, str]:
+    """Check remote plan_remote/plan_files match local plan and snapshot SHA-256 sums."""
+    rdir = card_cfg.get("plan_remote", "")
+    if not rdir or not plan_path or not snap_path or not plan_sha or not snap_sha:
+        return True, "no remote plan files configured"
+    pname = os.path.basename(plan_path)
+    sname = os.path.basename(snap_path)
+    q = cimp_mod.shell_q
+    try:
+        _gen, env, batch = _bench_ssh_env(cimp_mod, profile, eff, cards, session_sshpass)
+        p = subprocess.run(
+            ["ssh", "-o", "ConnectTimeout=6"] + batch + ["cimp-bench", "cd %s && sha256sum %s %s" % (q(rdir), q(pname), q(sname))],
+            env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=15,
+        )
+    except (SystemExit, subprocess.TimeoutExpired, OSError) as e:
+        return False, "remote plan SHA check failed: %s" % e
+    if p.returncode != 0:
+        return False, "remote plan files missing in %s (press [Backspace] to Stage 3, then press [S] to sync plan to bench)" % rdir
+    got = cb._parse_sha256sum(p.stdout)
+    if got.get(pname) != plan_sha or got.get(sname) != snap_sha:
+        return False, "remote plan/snapshot SHA mismatch in %s (press [Backspace] to Stage 3, then press [S] to sync plan to bench)" % rdir
+    return True, "remote plan SHAs match"
+
+
+# ------------------------------------------------------------------ compass & hold detection helpers
+
+def _latest_boot_log_text(run_dir: str) -> tuple[str, float]:
+    """Return (text, mtime) of the newest boot-NN.log inside run_dir, or ('', 0.0)."""
+    if not run_dir or not os.path.isdir(run_dir):
+        return "", 0.0
+    boots = sorted(glob.glob(os.path.join(run_dir, "boot-[0-9][0-9].log")))
+    if not boots:
+        return "", 0.0
+    p = boots[-1]
+    try:
+        st = os.stat(p)
+        with open(p, errors="replace") as fh:
+            return fh.read(), st.st_mtime
+    except OSError:
+        return "", 0.0
+
+
+def _resolve_boot_log_for_snap(watch_snap: dict, run_dir: str = "") -> tuple[str, float]:
+    """Return (boot_text, mtime) from run_dir or from on-disk watch_snap boot paths."""
+    if run_dir:
+        return _latest_boot_log_text(run_dir)
+    boots = (watch_snap or {}).get("boots") or []
+    for b in reversed(boots):
+        bp = str(b.get("path") or "")
+        if bp and os.path.isfile(bp):
+            try:
+                st_info = os.stat(bp)
+                with open(bp, errors="replace") as fh:
+                    return fh.read(), st_info.st_mtime
+            except OSError:
+                pass
+    return "", 0.0
+
+
+def _is_stall_hold_shot(shot: dict | None, boot_text: str = "") -> bool:
+    if boot_text and re.search(r"^>>> STALL DSOV0 HELD\b", boot_text, re.M):
+        return True
+    if not shot:
+        return False
+    if shot.get("stall"):
+        return True
+    if "STALL" in str(shot.get("hold") or "").upper():
+        return True
+    return False
+
+
+def classify_compass_bucket(
+    watch_snap: dict, run_dir: str = "", session_start_t: float = 0.0
+) -> tuple[str, str, str]:
+    """Return (bucket_key, badge_text, frame_summary) for the 0x55/0x57/0x44/0x00 + DSOV compass."""
+    phase_name, _phase_words = watch_snap.get("phase", ("IDLE", ""))
+    shots = watch_snap.get("shots") or []
+    last = shots[-1] if shots else None
+    frame_s = "DSOV=-  CRC=-  PLM=-"
+    if last and last.get("frame"):
+        fr = (list(last["frame"]) + ["-"] * 3)[:3]
+        frame_s = "DSOV=%s  CRC=%s  PLM=%s" % tuple(fr)
+    boot_text, _boot_mtime = _resolve_boot_log_for_snap(watch_snap, run_dir)
+    if phase_name == "HOLD":
+        if _is_stall_hold_shot(last, boot_text):
+            return "stall_hold", "STALL HOLD (GFW stalled; read-only, do not burn)", frame_s
+        if is_goldilocks_hold(watch_snap, run_dir=run_dir, session_start_t=session_start_t):
+            return "goldilocks", "GOLDILOCKS HIT (DSOV=0 + CRC=0x55 + PLM=0xffffffff)", frame_s
+        crc_is_44 = False
+        if last:
+            if last.get("key") == "CRC44":
+                crc_is_44 = True
+            elif last.get("frame") and len(last["frame"]) >= 2 and str(last["frame"][1]).lower() == "0x44":
+                crc_is_44 = True
+            elif "crc=0x44" in str(last.get("step") or "").lower():
+                crc_is_44 = True
+        if crc_is_44:
+            return "crc44", "HOLD: CRC 0x44 (NOT A WRITE WINDOW)", frame_s
+        if is_goldilocks_hold(watch_snap, run_dir=run_dir, session_start_t=0.0):
+            return "stale_hold", "HOLD (earlier/other run, not verified)", frame_s
+        words = (last.get("words") if last else "") or _phase_words or "unknown hold"
+        return "hold", "HOLD: %s (not a write window)" % words[:34], frame_s
+    if not last:
+        return "idle", "WAITING FOR FIRST SHOT", frame_s
+    k = last.get("key") or "other"
+    if k == "GOLDILOCKS" and not _is_stall_hold_shot(last, boot_text):
+        if is_goldilocks_hold(watch_snap, run_dir=run_dir, session_start_t=session_start_t):
+            return "goldilocks", "GOLDILOCKS HIT (DSOV=0 + CRC=0x55 + PLM=0xffffffff)", frame_s
+        return "other", "GOLDILOCKS SHOT (NOT HELD)", frame_s
+    if k in ("light", "lightPLM"):
+        return "init", "0x55 INIT DISTURBANCE (SENT=0)", frame_s
+    if k == "crcfault":
+        return "crc57", "0x57/0x75 BLOCK CRC FAULT (NEAR EDGE)", frame_s
+    if k == "CRC44":
+        return "crc44", "0x44 BLOCKS SKIPPED (NOT WRITEABLE)", frame_s
+    if k == "dsov0":
+        return "dsov0", "DSOV=0 PARTIAL FRAME", frame_s
+    if k in ("lost", "poison", "over"):
+        return "over", "0x00 / LINK LOSS OR POISON (TOO DEEP)", frame_s
+    if k == "under":
+        return "under", "0x55 UNDER (NO EFFECT)", frame_s
+    return "other", (last.get("words") or k).upper()[:46], frame_s
+
+
+def format_compass_strip(bucket: str) -> str:
+    """One-line visual compass strip highlighting the current 0x55/0x57/0x44/0x00/DSOV zone."""
+    nodes = (
+        ("under", "0x55:UNDER"),
+        ("init", "0x55/S0:INIT"),
+        ("crc57", "0x57:BLK"),
+        ("crc44", "0x44:SKIP"),
+        ("over", "0x00:OVER"),
+        ("goldilocks", "DSOV=0:GOLDILOCKS"),
+    )
+    parts = []
+    for key, lbl in nodes:
+        parts.append((">>%s<<" % lbl) if key == bucket else ("[%s]" % lbl))
+    return " -> ".join(parts)
+
+
+def is_goldilocks_hold(watch_snap: dict, run_dir: str = "", session_start_t: float = 0.0) -> bool:
+    """True ONLY for a real bootrun rc-0 Goldilocks hold in this session (never STALL DSOV0, CRC 0x44, or stale runs)."""
+    if watch_snap.get("phase", ("", ""))[0] != "HOLD":
+        return False
+    if run_dir:
+        boot_text, mtime = _latest_boot_log_text(run_dir)
+        if not boot_text:
+            return False
+        if session_start_t and mtime < session_start_t:
+            return False
+        if re.search(r"^>>> STALL DSOV0 HELD\b", boot_text, re.M):
+            return False
+        return re.search(r"^>>> GOLDILOCKS HELD\b", boot_text, re.M) is not None
+    boot_text, mtime = _resolve_boot_log_for_snap(watch_snap, "")
+    if boot_text:
+        if session_start_t and mtime < session_start_t:
+            return False
+        if re.search(r"^>>> STALL DSOV0 HELD\b", boot_text, re.M):
+            return False
+        return re.search(r"^>>> GOLDILOCKS HELD\b", boot_text, re.M) is not None
+    if session_start_t:
+        return False
+    # Pure in-memory Watch snapshot check (no run_dir/boot log on disk and no session_start_t gate):
+    shots = watch_snap.get("shots") or []
+    if shots:
+        last = shots[-1]
+        if _is_stall_hold_shot(last):
+            return False
+        return last.get("key") == "GOLDILOCKS"
+    ta = watch_snap.get("tally") or {}
+    return bool(ta.get("GOLDILOCKS", 0))
+
+
+def _brief_title(stage: str, card: str = "", brief: dict | None = None) -> str:
+    safe_stage = re.sub(r"[^A-Za-z0-9._-]+", "-", stage or "preburn").strip("-") or "preburn"
+    safe_card = re.sub(r"[^A-Za-z0-9_]+", "", card or ((brief or {}).get("card") or ""))
+    return "CIMP %s%s VERIFICATION BRIEF" % ((safe_card.upper() + " ") if safe_card else "", safe_stage.upper())
+
+
+def _brief_hash(brief: dict | None, card: str = "", eff: dict | None = None) -> str:
+    if not brief:
+        return ""
+    title = _brief_title("preburn", card=card, brief=brief)
+    txt = cp.format_brief_text(brief, title=title, eff=eff)
+    return hashlib.sha256(txt.encode("utf-8")).hexdigest()
+
+
+# ------------------------------------------------------------------ UI state model
+
+class UIState:
+    """Testable state container for all 7 stages of the single-screen CiMP AIO console."""
+
+    def __init__(self, cimp_mod, profile: str, card_label: str = "", snap_path: str = "",
+                 plan_path: str = "", hunt_plan: str = "", start_stage: int = 1,
+                 session_sshpass: str = ""):
+        self.cimp = cimp_mod
+        self.profile = profile
+        self.session_sshpass = session_sshpass or ""
+        if self.session_sshpass:
+            cimp_mod.set_session_ssh_password(profile, self.session_sshpass)
+        self.session_start_t = time.time()
+        self._last_cycle_t: float = 0.0
+        self._cleared_runs: set[str] = set()
+        self._last_known_boot_id: str = ""
+        self.eff, self.src, self.cards = cimp_mod.resolve(profile)
+        self.card_label = (card_label or self.eff.get("card") or "a1").strip()
+        self.card_cfg = dict(self.cards.get(self.card_label, {}))
+
+        self.stage = max(1, min(7, int(start_stage or 1)))
+        self.done_stages: set[int] = set()
+        self.status_msg = "Welcome to CiMP AIO. Press [T] to test bench or [R]/[L] to load your card snapshot."
+        self.activity: list[str] = []
+
+        # Stage 1: bench checks + snapshot
+        self._explicit_snap_init: bool = bool(snap_path)
+        self.bench_checks: list[tuple[str, str]] = []
+        self.bench_ok: bool | None = None
+        self.snap_path: str = snap_path or self._default_snap_path()
+        self.info: dict | None = None
+        self.ext_fuses: list[dict] = []
+
+        # Stage 2: checkboxes (core green ON by default; opt-in extended green OFF by default; red locked until ENABLE RED)
+        self.groups: dict[str, bool] = {g: (g in cp.PROVEN_GROUPS) for g in cp.ALL_BURNABLE_GROUPS}
+        self.red_unlocked: bool = False
+        self.preburn_fail_detail: str = ""
+        self.a100_recovery_state: dict | None = None
+        self.devid_target: int | None = None
+        self.include_devidb: bool = True
+        self.media_keep_off: dict[str, int] = {}
+        self.media_sweep_path: str = ""
+        self.fuse_cursor: int = 0
+        self.preview: dict | None = None
+
+        # Stage 3: locked plan + pre-hunt verification brief
+        self.plan_path: str = plan_path or self._default_plan_path()
+        self.plan_sha: str = self.card_cfg.get("plan_sha256", "")
+        self.snap_sha: str = self.card_cfg.get("snapshot_sha256", "")
+        self.plan_synced: bool = False
+        self.prehunt_brief: dict | None = None
+        self.prehunt_paths: tuple[str, str] | None = None
+        self.brief_scroll: int = 0
+
+        # Stage 4: hunt launcher & live dashboard
+        self.hunt_mode_idx: int = 0
+        self.hunt_plan_custom: str = hunt_plan or ""
+        self.hunt_plan_error: str = ""
+        self.hunt_plan_shot_cap: int = 120
+        # Probe lead off by default during hunts: it shifts crash thresholds 30-70 mV
+        self.trace_probe_on: bool = False
+        self.live_temp_enabled: bool = False  # opt-in like `cimp watch --live-temp`
+        self.live_temp_hold_optin: bool = False
+        self.hunt_proc: subprocess.Popen | None = None
+        self.hunt_log_dir: str = ""
+        self.hunt_stop_file: str = ""
+        self.last_hunt_rc: int | None = None
+        self.last_hunt_summary: str = ""
+        self._hunt_exit_reported: bool = False
+        self.detached_hunt_run_dir: str = ""
+        self.detached_hunt_pid: int | None = None
+        self._detached_hunt_starttime: int | None = None
+        self._detached_hunt_boot_id: str = ""
+        self._adopted_hunt_run_dir: str = ""
+        self._adopted_hunt_t: float = 0.0
+        self.detached_stop_hint: str = ""
+        self.watch = None
+        self.watch_snap: dict = {}
+        self._last_watched_run: str = ""
+        self.goldilocks_seen: bool = False
+        self._auto_advanced_hold: bool = False
+
+        # Stage 5: pre-burn gates + verification brief
+        self.ctrl_status: dict | None = None
+        self.tree_clean: bool | None = None
+        self.preburn_local_ok: bool = False
+        self.repo_head: str = cb._git_head(REPO)
+        self.tool_shas: dict[str, str] = {}
+        self.arm_check_ok: bool | None = None
+        self.window_consumed: bool = False
+        self.window_consumed_by: str = ""   # "arm-check" or "burn": names the cause in refusals
+        self.require_cold_cycle: bool = False
+        self.preburn_brief: dict | None = None
+        self.preburn_paths: tuple[str, str] | None = None
+        self.ai_confirmed: bool = False
+        self.ai_confirmed_sha: str = ""
+
+        # Stage 6 & 7: burn & cold verify receipts
+        self.burn_rc: int | None = None
+        self.burn_note: str = ""
+        self.burn_boot_id: str = ""
+        self.verify_required: dict | None = None
+        self.suspect: dict | None = None
+        self.verify_persist_failed: bool = False
+        self.verify_clear_refused: bool = False
+        self.verify_clear_refused_reason: str = ""
+        self.last_burn_rc_for_verify: int | None = None
+        self.last_burn_is_legacy_unknown: bool = False
+        self.last_verify_rc: int | None = None
+        self.last_verified_burn_boot_id: str = ""
+        self._acked_suspect_boot_ids: set[str] = set()
+        self.suspect_acked: bool = False
+        self.last_clean_refusal_rc: int | None = None
+        self.pending_burn_lock_hint: str = ""
+        self.bench_conflict_kind: str = ""
+        self.bench_conflict_msg: str = ""
+        self.bench_conflict_profiles: list[str] = []
+        self.bench_conflict_files: list[str] = []
+        self.bench_conflict_rebind_cmd: str = ""
+        self._bench_conflict_live: bool = False
+        self._last_live_macs: list[str] = []
+        self.snap_fresh_capture: bool = False
+        self.snap_captured_boot_id: str = ""
+        self.snap_captured_ts: str = ""
+        self.retired_snapshot_reason: str = ""
+        self.plan_already_completed: bool = False
+        self.last_cycle_cleared_arm_check: bool = False
+        self._used_direct_tty: bool = False
+        self.persisted_burn_rc: int | None = None
+        self.persisted_verify_rc: int | None = None
+        self.persisted_burn_note: str = ""
+        self.persisted_burn_card: str = ""
+        self.media_functional_owed: dict | None = None
+        self.cold_cycled: bool = False
+        self.cycle_boot_id: str = ""
+        self.verify_rc: int | None = None
+        self.verify_output: list[str] = []
+        self.after_snap_path: str = ""
+        self.after_info: dict | None = None
+
+        # Interactive HBM Memory Repair & Triage overlay (read-only until explicit kit export; never touches bench)
+        self.hbm_log_files: list[str] = []
+        self.hbm_diag_files: list[str] = []
+        self.hbm_addrs: list[str] = []
+        self.hbm_vram_gib: float = 64.0
+        self._hbm_vram_manual: bool = False
+        self._hbm_vram_source: str = "default 64 GiB"
+        self.hbm_is_physical: bool = False
+        self.hbm_report: dict | None = None
+        self.hbm_report_lines: list[str] = []
+        self.hbm_error: str = ""
+        self.hbm_export_info: dict | None = None
+        self.hbm_show_snippet: bool = False
+        self.hbm_scroll: int = 0
+
+        # Restore persisted burnstate gate across restarts (fail closed on conflict/corrupt/armed/verify_required markers)
+        bs = _load_burnstate_safe(self.cimp, self.profile, self.card_label, cfg=self.eff)
+        if _is_conflict_sentinel(bs):
+            self._record_bench_conflict(bs)
+            armed_init = ""
+            vr_init = None
+            sp_init = None
+            cycled_init = ""
+        else:
+            self._clear_bench_conflict()
+            armed_init = str(bs.get("armed_boot_id") or "").strip()
+            vr_init = self._get_verify_required()
+            if isinstance(vr_init, dict) and not _is_raw_corrupt_vr(vr_init):
+                vr_rc = vr_init.get("rc")
+                if isinstance(vr_rc, int) and not isinstance(vr_rc, bool):
+                    self.last_burn_rc_for_verify = vr_rc
+                elif vr_rc == "unknown" and not vr_init.get("corrupt"):
+                    self.last_burn_is_legacy_unknown = True
+                vr_bid_init = str(vr_init.get("burn_boot_id") or "").strip()
+                if vr_bid_init:
+                    self.last_verified_burn_boot_id = vr_bid_init
+            bs_lvr = bs.get("last_verify_rc")
+            if isinstance(bs_lvr, int) and not isinstance(bs_lvr, bool):
+                self.last_verify_rc = bs_lvr
+            sp_init = self._get_suspect()
+            if isinstance(sp_init, dict) and not sp_init.get("corrupt"):
+                sp_rc = sp_init.get("burn_rc") if sp_init.get("burn_rc") is not None else sp_init.get("rc")
+                if self.last_burn_rc_for_verify is None and isinstance(sp_rc, int) and not isinstance(sp_rc, bool):
+                    self.last_burn_rc_for_verify = sp_rc
+                elif sp_rc == "unknown" and not sp_init.get("corrupt"):
+                    self.last_burn_is_legacy_unknown = True
+                sp_bid_init = str(sp_init.get("burn_boot_id") or "").strip()
+                if sp_bid_init and not self.last_verified_burn_boot_id:
+                    self.last_verified_burn_boot_id = sp_bid_init
+            cycled_init = str(bs.get("cycled_boot_id") or bs.get("last_cold_cycle_boot_id") or "").strip()
+        if armed_init:
+            self.burn_boot_id = armed_init
+            self.require_cold_cycle = True
+            if bs.get("reason") == "arm-check":
+                self.window_consumed = True
+                self.window_consumed_by = "arm-check"
+        else:
+            cyc_ts = bs.get("last_cold_cycle_ts") or (bs.get("ts") if cycled_init else "")
+            parsed_cyc_t = _parse_utc_ts(cyc_ts)
+            if parsed_cyc_t > 0.0:
+                self._last_cycle_t = parsed_cyc_t
+            if (
+                cycled_init
+                and isinstance(vr_init, dict)
+                and not _is_raw_corrupt_vr(vr_init)
+                and not _is_conflict_sentinel(vr_init)
+                and cycled_init != str(vr_init.get("burn_boot_id") or "").strip()
+            ):
+                self.cold_cycled = True
+                self.cycle_boot_id = cycled_init
+
+        # Restore persisted last burn summary (display reminder only; separate from burnstate safety gate)
+        self._load_last_burn()
+        sc_warn = cp.sidecar_sync_warning(bs)
+        if sc_warn:
+            self.log("WARNING: %s" % sc_warn)
+
+        # Validate custom --hunt-plan upfront so typos fail visibly instead of silently in launcher .out
+        if self.hunt_plan_custom:
+            ok_hp, err_hp = self.validate_hunt_plan()
+            if not ok_hp:
+                self.log("ERROR: %s" % err_hp)
+
+        # Sync Stage 2 core fuse groups ONLY from an existing plan (never auto-enable extended opt-in groups)
+        if self.plan_path:
+            _exp_plan = os.path.abspath(os.path.expanduser(self.plan_path))
+            if os.path.isfile(_exp_plan):
+                self.plan_path = _exp_plan
+                try:
+                    _pobj, _psha, _ = fc.load_json_sha(self.plan_path)
+                    _pl = fc.load_plan(_pobj)
+                    _pl_groups = _pl.get("groups") or []
+                    if _pl_groups:
+                        self.groups = {
+                            g: ((g in _pl_groups) if g in cp.PROVEN_GROUPS else False)
+                            for g in cp.ALL_BURNABLE_GROUPS
+                        }
+                        if any(g in cp.EXTENDED_GROUPS for g in _pl_groups):
+                            self.log(
+                                "NOTE: existing plan includes opt-in extended group(s); extended checkboxes start OFF "
+                                "and require explicit Stage 2 opt-in."
+                            )
+                    if not self.plan_sha:
+                        self.plan_sha = _psha
+                    elif self.plan_sha != _psha:
+                        self.log("WARNING: plan file SHA differs from profile plan_sha256; re-lock in Stage 3.")
+                except (OSError, ValueError):
+                    pass
+
+        self._init_watch()
+        self.detect_detached_hunt()
+        self._refresh_bench_conflict()
+
+        plan_done_pre = self._is_burnstate_plan_completed(bs)
+        if plan_done_pre and not self._explicit_snap_init and self.snap_path and os.path.isfile(self.snap_path):
+            # Only auto-load if this default snapshot is a proven fresh cold capture taken AFTER verification completed
+            last_ver_t = _parse_utc_ts(bs.get("last_verified_at") or "") if isinstance(bs, dict) else 0.0
+            try:
+                cand_ssha = fc.sha256_file(self.snap_path)
+            except OSError:
+                cand_ssha = ""
+            ok_fc, _fc_bid, fc_ts = self._match_fresh_cold_capture(self.snap_path, cand_ssha) if cand_ssha else (False, "", "")
+            if ok_fc and last_ver_t > 0.0 and _parse_utc_ts(fc_ts) > last_ver_t:
+                plan_done_pre = False
+
+        if plan_done_pre and not self._explicit_snap_init:
+            self.plan_already_completed = True
+            self.snap_path = ""
+            self.snap_sha = ""
+            self.info = None
+            self.ext_fuses = []
+            self.done_stages.discard(1)
+            self.done_stages.discard(2)
+            self.done_stages.discard(3)
+            self._clear_last_burn_record()
+            self.log("Plan already verified COMPLETE on silicon; run Stage 1 [R] for a fresh cold capture before any new hunt.")
+        else:
+            self._in_init = True
+            try:
+                if self.snap_path and os.path.isfile(self.snap_path):
+                    self.load_snapshot(self.snap_path)
+            finally:
+                self._in_init = False
+
+            if self._is_burnstate_plan_completed(bs):
+                self.plan_already_completed = True
+                self.done_stages.discard(3)
+                self._clear_last_burn_record()
+                self.log("Plan already verified COMPLETE on silicon; run Stage 1 [R] for a fresh cold capture before any new hunt.")
+
+    @property
+    def cfg(self) -> dict:
+        return self.eff
+
+    @property
+    def snapshot_path(self) -> str:
+        return self.snap_path
+
+    def profile_unconfigured(self) -> bool:
+        """True when no bench host is configured in profile or environment."""
+        return not str(self.eff.get("bench_host") or "").strip()
+
+    def _load_last_burn(self) -> None:
+        self.persisted_burn_note = ""
+        self.persisted_burn_rc = None
+        self.persisted_verify_rc = None
+        self.persisted_burn_card = ""
+        p = _last_burn_path(self.cimp, self.profile)
+        if not os.path.isfile(p):
+            return
+        try:
+            with open(p, encoding="utf-8") as fh:
+                obj = json.load(fh)
+            if not isinstance(obj, dict):
+                return
+            if obj.get("kind") != "burn":
+                return
+            card = str(obj.get("card") or "").strip()
+            if not card or card != self.card_label:
+                return
+            note = str(obj.get("note") or "").strip()
+            if not note:
+                return
+            rc_raw = obj.get("rc")
+            vrc_raw = obj.get("verify_rc")
+            self.persisted_burn_note = note
+            self.persisted_burn_rc = int(rc_raw) if isinstance(rc_raw, int) and not isinstance(rc_raw, bool) else None
+            self.persisted_verify_rc = int(vrc_raw) if isinstance(vrc_raw, int) and not isinstance(vrc_raw, bool) else None
+            self.persisted_burn_card = card
+        except (OSError, ValueError, TypeError):
+            pass
+
+    def _save_last_burn(self, note: str = "", rc: int | None = None, kind: str = "burn",
+                        verify_rc: int | None = None) -> None:
+        if kind != "burn":
+            return
+        use_note = (note or self.burn_note or "").strip()
+        if rc is None:
+            use_rc = self._effective_last_burn_rc() if verify_rc is not None else self.burn_rc
+        else:
+            use_rc = rc
+        if not use_note:
+            return
+        self.persisted_burn_note = use_note
+        self.persisted_burn_rc = use_rc
+        if verify_rc is not None:
+            self.persisted_verify_rc = int(verify_rc)
+        self.persisted_burn_card = self.card_label
+        payload = {
+            "card": self.card_label,
+            "kind": "burn",
+            "rc": use_rc,
+            "note": use_note,
+            "ts": int(time.time()),
+        }
+        if verify_rc is not None:
+            payload["verify_rc"] = int(verify_rc)
+        try:
+            p = _last_burn_path(self.cimp, self.profile)
+            cp._write_private_bytes(p, (json.dumps(payload, indent=2, sort_keys=True) + "\n").encode("utf-8"), mode=0o600)
+        except OSError:
+            pass
+
+    def _clear_last_burn_record(self) -> None:
+        """Clear stale burn_note and persisted ui-last-burn.json entry for the current card."""
+        self.burn_note = ""
+        self.persisted_burn_note = ""
+        self.persisted_burn_rc = None
+        self.persisted_verify_rc = None
+        self.persisted_burn_card = ""
+        p = _last_burn_path(self.cimp, self.profile)
+        if not os.path.isfile(p):
+            return
+        try:
+            with open(p, encoding="utf-8") as fh:
+                obj = json.load(fh)
+            card = str((obj or {}).get("card") or "").strip() if isinstance(obj, dict) else ""
+            note = str((obj or {}).get("note") or "") if isinstance(obj, dict) else ""
+            if not card or card == self.card_label or "STILL ARMED" in note or "CONSERVATIVE ARMED HOLD" in note:
+                os.unlink(p)
+        except (OSError, ValueError):
+            try:
+                os.unlink(p)
+            except OSError:
+                pass
+
+    def validate_hunt_plan(self) -> tuple[bool, str]:
+        """Validate custom --hunt-plan path, JSON structure, shot cap, and optional card match."""
+        self.hunt_plan_error = ""
+        if not self.hunt_plan_custom:
+            self.hunt_plan_shot_cap = int(HUNT_MODES[self.hunt_mode_idx].get("shot_cap") or 120)
+            return True, ""
+        exp = os.path.abspath(os.path.expanduser(self.hunt_plan_custom))
+        if not os.path.isfile(exp):
+            self.hunt_plan_error = "custom --hunt-plan not found: %s" % exp
+            return False, self.hunt_plan_error
+        try:
+            with open(exp, encoding="utf-8") as fh:
+                pl = json.load(fh)
+        except (OSError, ValueError) as e:
+            self.hunt_plan_error = "custom --hunt-plan invalid JSON (%s): %s" % (os.path.basename(exp), e)
+            return False, self.hunt_plan_error
+        if not isinstance(pl, dict) or not any(k in pl for k in ("columns", "steps", "boots")):
+            self.hunt_plan_error = "custom --hunt-plan missing columns/steps (%s)" % os.path.basename(exp)
+            return False, self.hunt_plan_error
+        pl_card = str(pl.get("card") or "").strip()
+        if pl_card and self.card_label and pl_card != self.card_label:
+            self.hunt_plan_error = "custom --hunt-plan card=%r does not match active card=%r" % (pl_card, self.card_label)
+            return False, self.hunt_plan_error
+        try:
+            self.hunt_plan_shot_cap = int(pl.get("max_shots_per_boot") or 120)
+        except (TypeError, ValueError):
+            self.hunt_plan_shot_cap = 120
+        self.hunt_plan_custom = exp
+        return True, ""
+
+    def _default_snap_path(self) -> str:
+        pl = self.card_cfg.get("plan_local", "")
+        dd = self.card_cfg.get("die_dump", "")
+        if pl and dd:
+            return os.path.join(pl, dd)
+        return ""
+
+    def _default_plan_path(self) -> str:
+        pl = self.card_cfg.get("plan_local", "")
+        dd = self.card_cfg.get("die_dump", "")
+        pf = (self.card_cfg.get("plan_files", "") or "").split()
+        others = [f for f in pf if f != dd]
+        if pl and len(others) == 1:
+            return os.path.join(pl, others[0])
+        return ""
+
+    def log(self, msg: str) -> None:
+        ts = time.strftime("%H:%M:%S")
+        self.status_msg = msg
+        self.activity.append("%s  %s" % (ts, msg))
+        del self.activity[:-80]
+
+    def _read_last_hunt_detail(self, run_dir: str) -> str:
+        """Read the last meaningful non-empty line from run.log or cimp-ui-launcher.out."""
+        if not run_dir or not os.path.isdir(run_dir):
+            return ""
+        for fname in ("run.log", "cimp-ui-launcher.out"):
+            p = os.path.join(run_dir, fname)
+            if not os.path.isfile(p):
+                continue
+            try:
+                with open(p, errors="replace") as fh:
+                    lines = [ln.strip() for ln in fh.read().splitlines() if ln.strip()]
+            except OSError:
+                continue
+            for ln in reversed(lines):
+                if not ln.startswith("----"):
+                    return ln[:140]
+        return ""
+
+    def _record_hunt_exit(self, rc: int) -> None:
+        self.last_hunt_rc = rc
+        if self._hunt_exit_reported:
+            return
+        self._hunt_exit_reported = True
+        detail = self._read_last_hunt_detail(self.hunt_log_dir)
+        hint = _explain_hunt_exit(rc, detail)
+        if detail:
+            self.last_hunt_summary = "rc=%d (%s) | %s" % (rc, detail[:56], hint)
+            self.log("Hunt exited rc=%d: %s" % (rc, detail[:85]))
+        else:
+            self.last_hunt_summary = "rc=%d | %s" % (rc, hint)
+            self.log("Hunt exited rc=%d: %s" % (rc, hint))
+
+    def hunt_alive(self) -> bool:
+        if self.hunt_proc is None:
+            return False
+        rc = self.hunt_proc.poll()
+        if rc is None:
+            return True
+        self._record_hunt_exit(rc)
+        self.hunt_proc = None
+        return False
+
+    def detect_detached_hunt(self) -> bool:
+        """Detect a still-running hunt started outside this UI instance (after detach, restart, or CLI)."""
+        if self.hunt_alive():
+            self.detached_hunt_run_dir = ""
+            self.detached_hunt_pid = None
+            self._detached_hunt_starttime = None
+            self._detached_hunt_boot_id = ""
+            return False
+        lock_busy = self._controller_lock_busy()
+        base_log = self.cimp.abs_log_dir(self.eff)
+        cand_dir = ""
+        cand_mtime = 0.0
+        if os.path.isdir(base_log):
+            for pat in ("aio-*", "*"):
+                for p in glob.glob(os.path.join(base_log, pat)):
+                    if not os.path.isdir(p):
+                        continue
+                    bn = os.path.basename(p)
+                    if bn in self._cleared_runs:
+                        continue
+                    rl = os.path.join(p, "run.log")
+                    boots = glob.glob(os.path.join(p, "boot-[0-9][0-9].log"))
+                    pidf = os.path.join(p, "cimp-ui-launcher.pid")
+                    files = [f for f in ([rl, pidf] + boots) if os.path.isfile(f)]
+                    if not files:
+                        continue
+                    mt = max(os.path.getmtime(f) for f in files)
+                    if mt > cand_mtime:
+                        cand_mtime = mt
+                        cand_dir = p
+                if cand_dir:
+                    break
+
+        if not cand_dir:
+            self.detached_hunt_run_dir = ""
+            self.detached_hunt_pid = None
+            self._detached_hunt_starttime = None
+            self._detached_hunt_boot_id = ""
+            return False
+
+        # Never adopt a run whose run.log or watch snapshot reports run_ended / FINISHED / STOP file exit
+        rl_path = os.path.join(cand_dir, "run.log")
+        run_ended = False
+        if os.path.isfile(rl_path):
+            try:
+                with open(rl_path, errors="replace") as fh:
+                    rl_lines = fh.read().splitlines()
+                hend = getattr(self.cimp, "R_HEND", re.compile(r"^######## RUN (done|stopped: .*) after (\d+) boots"))
+                if any(hend.match(ln) or "stop file" in ln.lower() for ln in rl_lines):
+                    run_ended = True
+            except OSError:
+                pass
+
+        ws = self.watch_snap or {}
+        ws_run = str(ws.get("run") or "").strip()
+        cand_name = os.path.basename(cand_dir.rstrip("/"))
+        if ws and (not ws_run or ws_run == cand_name):
+            ws_phase = ws.get("phase") or ("", "")
+            ws_pname = str(ws_phase[0] or "").upper()
+            ws_pwords = str(ws_phase[1] or "").lower()
+            if ws.get("run_ended") or ws_pname in ("FINISHED", "STOPPED") or "stop file" in ws_pwords:
+                run_ended = True
+
+        if run_ended:
+            if self._adopted_hunt_run_dir == cand_dir:
+                bt_end, mt_end = _latest_boot_log_text(cand_dir)
+                keep_adopted_hold = bool(
+                    bt_end
+                    and re.search(r"^>>> GOLDILOCKS HELD\b", bt_end, re.M)
+                    and not re.search(r"^>>> STALL DSOV0 HELD\b", bt_end, re.M)
+                    and (not self._adopted_hunt_t or mt_end >= self._adopted_hunt_t)
+                )
+                if not keep_adopted_hold:
+                    self._adopted_hunt_run_dir = ""
+                    self._adopted_hunt_t = 0.0
+            self.detached_hunt_run_dir = ""
+            self.detached_hunt_pid = None
+            self._detached_hunt_starttime = None
+            self._detached_hunt_boot_id = ""
+            return False
+
+        # Verify JSON launcher PID metadata: require matching local boot_id AND live /proc/<pid>/stat starttime
+        alive_pid: int | None = None
+        alive_starttime: int | None = None
+        alive_boot_id: str = ""
+        pidf = os.path.join(cand_dir, "cimp-ui-launcher.pid")
+        if os.path.isfile(pidf):
+            try:
+                with open(pidf, encoding="utf-8") as fh:
+                    meta = json.load(fh)
+                if isinstance(meta, dict):
+                    pid_val = meta.get("pid")
+                    rec_st_raw = meta.get("starttime")
+                    rec_bid = str(meta.get("boot_id") or "").strip()
+                    local_bid = _read_local_boot_id()
+                    if (
+                        isinstance(pid_val, int)
+                        and not isinstance(pid_val, bool)
+                        and pid_val > 1
+                        and rec_st_raw is not None
+                        and not isinstance(rec_st_raw, bool)
+                        and rec_bid
+                        and local_bid
+                        and rec_bid == local_bid
+                    ):
+                        rec_st = int(rec_st_raw)
+                        os.kill(pid_val, 0)
+                        live_st = _read_proc_starttime(pid_val)
+                        if live_st is not None and live_st == rec_st:
+                            alive_pid = pid_val
+                            alive_starttime = live_st
+                            alive_boot_id = local_bid
+            except (OverflowError, OSError, ValueError, TypeError):
+                alive_pid = None
+
+        if alive_pid is not None:
+            if self._adopted_hunt_run_dir != cand_dir:
+                self._adopted_hunt_run_dir = cand_dir
+                bt_adopt, mt_adopt = _latest_boot_log_text(cand_dir)
+                if bt_adopt and "HELD" in bt_adopt:
+                    self._adopted_hunt_t = max(time.time(), mt_adopt + 1.0)
+                else:
+                    self._adopted_hunt_t = time.time() - 0.05
+            self.detached_hunt_pid = alive_pid
+            self._detached_hunt_starttime = alive_starttime
+            self._detached_hunt_boot_id = alive_boot_id
+            self.detached_hunt_run_dir = cand_dir
+            if not self.hunt_stop_file:
+                self.hunt_stop_file = os.path.join(cand_dir, "STOP")
+            return True
+
+        now = time.time()
+        fresh = (now - cand_mtime) < 150.0 and (not self._last_cycle_t or cand_mtime > self._last_cycle_t)
+        if lock_busy and not run_ended and fresh:
+            if self._adopted_hunt_run_dir != cand_dir:
+                self._adopted_hunt_run_dir = cand_dir
+                bt_adopt, mt_adopt = _latest_boot_log_text(cand_dir)
+                if bt_adopt and "HELD" in bt_adopt:
+                    self._adopted_hunt_t = max(now, mt_adopt + 1.0)
+                else:
+                    self._adopted_hunt_t = now - 0.05
+            self.detached_hunt_pid = None
+            self._detached_hunt_starttime = None
+            self._detached_hunt_boot_id = ""
+            self.detached_hunt_run_dir = cand_dir
+            if not self.hunt_stop_file:
+                self.hunt_stop_file = os.path.join(cand_dir, "STOP")
+            return True
+
+        self.detached_hunt_run_dir = ""
+        self.detached_hunt_pid = None
+        self._detached_hunt_starttime = None
+        self._detached_hunt_boot_id = ""
+        return False
+
+    def detached_hunt_active(self) -> bool:
+        """True if an adopted detached hunt is active (verified live PID or active lock with open run dir)."""
+        if self.hunt_alive():
+            return False
+        if self.detached_hunt_pid is not None:
+            try:
+                os.kill(self.detached_hunt_pid, 0)
+            except (OverflowError, OSError, ValueError, TypeError):
+                self.detached_hunt_pid = None
+                self.detached_hunt_run_dir = ""
+                self._detached_hunt_starttime = None
+                self._detached_hunt_boot_id = ""
+                return False
+            local_bid = _read_local_boot_id()
+            live_st = _read_proc_starttime(self.detached_hunt_pid)
+            if (
+                not local_bid
+                or not self._detached_hunt_boot_id
+                or self._detached_hunt_boot_id != local_bid
+                or live_st is None
+                or self._detached_hunt_starttime is None
+                or live_st != self._detached_hunt_starttime
+            ):
+                self.detached_hunt_pid = None
+                self.detached_hunt_run_dir = ""
+                self._detached_hunt_starttime = None
+                self._detached_hunt_boot_id = ""
+                return False
+            return True
+        return bool(self.detached_hunt_run_dir and self._controller_lock_busy())
+
+    def _active_session_run_dir(self) -> tuple[str, float]:
+        """Return (run_dir, min_hold_mtime) for a run launched or adopted live during this UI session."""
+        if self.hunt_log_dir:
+            return self.hunt_log_dir, self.session_start_t
+        if self.detached_hunt_run_dir:
+            return self.detached_hunt_run_dir, (self._adopted_hunt_t or self.session_start_t)
+        if self._adopted_hunt_run_dir:
+            bn = os.path.basename(self._adopted_hunt_run_dir.rstrip("/"))
+            if bn not in self._cleared_runs and os.path.isdir(self._adopted_hunt_run_dir):
+                return self._adopted_hunt_run_dir, (self._adopted_hunt_t or self.session_start_t)
+        return "", self.session_start_t
+
+    def _note_boot_id(self, bid: str) -> None:
+        """Reset per-window hold/arm-check results whenever the bench boot_id changes."""
+        bid = (bid or "").strip()
+        if not bid:
+            return
+        if self._last_known_boot_id and bid != self._last_known_boot_id:
+            self.arm_check_ok = None
+            self.goldilocks_seen = False
+            self._auto_advanced_hold = False
+            self.live_temp_hold_optin = False
+        self._last_known_boot_id = bid
+
+    def _invalidate_preburn(self) -> None:
+        """Clear all Stage 5/6 verification state whenever plan, snapshot, hunt, arm-check, burn or cycle changes."""
+        self.ctrl_status = None
+        self.tree_clean = None
+        self.preburn_local_ok = False
+        self.tool_shas = {}
+        self.preburn_brief = None
+        self.preburn_paths = None
+        self.ai_confirmed = False
+        self.ai_confirmed_sha = ""
+
+    def clear_verify_receipt(self) -> None:
+        """Clear Stage 7 verification receipt so stale [COMPLETE]/[PARTIAL] never lingers across later burns/plans."""
+        self.verify_rc = None
+        self.verify_output = []
+        self.after_snap_path = ""
+        self.after_info = None
+        self.verify_clear_refused = False
+        self.verify_clear_refused_reason = ""
+        self.verify_clear_recovery_loc = ""
+        self.media_acked_card = ""
+        self.done_stages.discard(7)
+
+    def _record_bench_conflict(self, obj, *, kind: str = "conflict", live: bool = False) -> None:
+        info = _conflict_info_from_obj(obj, profile=self.profile)
+        if not info:
+            return
+        self.bench_conflict_kind = kind
+        self.bench_conflict_msg = info["msg"]
+        self.bench_conflict_profiles = list(info["profiles"])
+        self.bench_conflict_files = list(info["files"])
+        self.bench_conflict_rebind_cmd = info["rebind_cmd"]
+        if live:
+            self._bench_conflict_live = True
+
+    def _clear_bench_conflict(self) -> None:
+        self.bench_conflict_kind = ""
+        self.bench_conflict_msg = ""
+        self.bench_conflict_profiles = []
+        self.bench_conflict_files = []
+        self.bench_conflict_rebind_cmd = ""
+        self._bench_conflict_live = False
+
+    def _has_bench_conflict(self) -> bool:
+        return bool(self.bench_conflict_msg)
+
+    def _missing_bench_identity(self) -> tuple[bool, str]:
+        if hasattr(cp, "require_bench_identity"):
+            ok, msg = cp.require_bench_identity(self.cimp, self.profile, cfg=self.eff)
+            return (not ok), msg
+        return False, ""
+
+    def _refresh_bench_conflict(self, for_cycle: bool = False) -> bool:
+        lm = self._last_live_macs or None
+        bs = _load_burnstate_safe(self.cimp, self.profile, self.card_label, cfg=self.eff, live_macs=lm)
+        if _is_conflict_sentinel(bs):
+            c_kind = "unidentified_owed" if bs.get("_unidentified_owed") else "conflict"
+            self._record_bench_conflict(bs, kind=c_kind)
+            self.suspect = None
+            self.verify_required = None
+            return True
+        if hasattr(cp, "check_unidentified_owed_records"):
+            try:
+                ok_unid, unid_msg = cp.check_unidentified_owed_records(self.cimp, profile=self.profile)
+            except _conflict_exc_types(self.cimp) as e:
+                self._record_bench_conflict(e, kind="conflict")
+                self.suspect = None
+                self.verify_required = None
+                return True
+            if not ok_unid:
+                self.bench_conflict_kind = "unidentified_owed"
+                self.bench_conflict_msg = unid_msg
+                self.bench_conflict_profiles = []
+                self.bench_conflict_files = []
+                self.bench_conflict_rebind_cmd = "./cimp burnstate rebind --profile %s" % self.profile
+                self._bench_conflict_live = False
+                self.suspect = None
+                self.verify_required = None
+                return True
+        if hasattr(cp, "check_no_extended_state"):
+            try:
+                ok_ext, ext_msg = _call_with_supported_kwargs(
+                    cp.check_no_extended_state,
+                    self.cimp, self.profile, self.card_label, cfg=self.eff, live_macs=lm, bs=bs,
+                    for_cycle=for_cycle,
+                )
+            except _conflict_exc_types(self.cimp) as e:
+                self._record_bench_conflict(e, kind="conflict")
+                self.suspect = None
+                self.verify_required = None
+                return True
+            if not ok_ext:
+                self.bench_conflict_kind = "extended_state"
+                self.bench_conflict_msg = ext_msg
+                self.bench_conflict_profiles = []
+                self.bench_conflict_files = []
+                self.bench_conflict_rebind_cmd = ""
+                self._bench_conflict_live = False
+                self.suspect = None
+                self.verify_required = None
+                return True
+        if self._bench_conflict_live and self.bench_conflict_msg:
+            return True
+        self._clear_bench_conflict()
+        return False
+
+    def _bench_conflict_refusal(self) -> str:
+        if self.bench_conflict_kind in ("unidentified_owed", "extended_state") and self.bench_conflict_msg:
+            msg = self.bench_conflict_msg.strip()
+            return msg if msg.startswith("REFUSED:") else ("REFUSED: %s" % msg)
+        if _one_profile_exit_cmds(self.bench_conflict_msg):
+            msg = self.bench_conflict_msg.strip()
+            return msg if msg.startswith("REFUSED:") else ("REFUSED: BENCH IDENTITY CONFLICT (%s)." % msg)
+        cmd = self.bench_conflict_rebind_cmd or ("./cimp burnstate rebind --profile %s" % self.profile)
+        return "REFUSED: BENCH IDENTITY CONFLICT (%s). Run '%s' (type REBIND %s on a TTY)." % (
+            self.bench_conflict_msg or "conflicting bench profiles", cmd, self.profile,
+        )
+
+    def _check_local_bench_preflight(self, *, check_extended: bool = True, for_cycle: bool = False) -> tuple[bool, str]:
+        if self._refresh_bench_conflict(for_cycle=for_cycle):
+            if check_extended or self.bench_conflict_kind != "extended_state":
+                return False, self._bench_conflict_refusal()
+        missing_id, id_msg = self._missing_bench_identity()
+        if missing_id:
+            return False, id_msg
+        return True, ""
+
+    def _controller_lock_busy(self) -> bool:
+        """Check controller bench lock without ever confusing a BenchIdentityConflictError for lock-busy."""
+        try:
+            return bool(self.cimp.controller_lock_busy(self.profile))
+        except _conflict_exc_types(self.cimp) as e:
+            self._record_bench_conflict(e)
+            return False
+
+    def _get_verify_required(self) -> dict | None:
+        try:
+            vr = cp.get_verify_required(self.cimp, self.profile, self.card_label, cfg=self.eff)
+        except _conflict_exc_types(self.cimp) as e:
+            self._record_bench_conflict(e)
+            self.verify_required = None
+            return None
+        if _is_conflict_sentinel(vr):
+            self._record_bench_conflict(vr)
+            self.verify_required = None
+            return None
+        self.verify_required = vr
+        if isinstance(vr, dict) and not _is_raw_corrupt_vr(vr):
+            vr_card = str(vr.get("card") or "").strip()
+            if not vr_card or not self.card_label or vr_card == self.card_label:
+                vrc = vr.get("rc")
+                if isinstance(vrc, int) and not isinstance(vrc, bool):
+                    self.last_burn_rc_for_verify = vrc
+                    self.last_burn_is_legacy_unknown = False
+                elif vrc == "unknown" and not vr.get("corrupt"):
+                    self.last_burn_rc_for_verify = None
+                    self.last_burn_is_legacy_unknown = True
+        return vr
+
+    def _abandon_card_label(self, vr: dict | None = None) -> str:
+        """Return the required card label for ABANDON <card> (vr['card'] when non-empty, else active card_label)."""
+        vr = vr if vr is not None else self.verify_required
+        if isinstance(vr, dict) and not _is_raw_corrupt_vr(vr) and not _is_conflict_sentinel(vr):
+            vr_card = str(vr.get("card") or "").strip()
+            if vr_card:
+                return vr_card
+        return (self.card_label or "").strip() or "default"
+
+    def _effective_last_verify_rc(self, bs: dict | None = None, vr: dict | None = None) -> int | None:
+        if bs is None:
+            bs = _load_burnstate_safe(self.cimp, self.profile, self.card_label, cfg=self.eff)
+        if isinstance(bs, dict) and not _is_bad_sentinel_bid(str(bs.get("armed_boot_id") or "")):
+            cur_vr = vr if vr is not None else self.verify_required
+            if isinstance(cur_vr, dict) and not _is_raw_corrupt_vr(cur_vr) and not _is_conflict_sentinel(cur_vr):
+                lvr, _lv_bid, _lv_dsov = _vr_verify_meta(bs, cur_vr)
+                if isinstance(lvr, int) and not isinstance(lvr, bool):
+                    self.last_verify_rc = lvr
+                    return lvr
+                return None
+            lvr = bs.get("last_verify_rc")
+            if isinstance(lvr, int) and not isinstance(lvr, bool):
+                self.last_verify_rc = lvr
+                return lvr
+        if isinstance(self.last_verify_rc, int) and not isinstance(self.last_verify_rc, bool):
+            return self.last_verify_rc
+        if isinstance(self.verify_rc, int) and not isinstance(self.verify_rc, bool):
+            return self.verify_rc
+        return None
+
+    def _has_cold_verify_fail_for_abandon(self, vr: dict | None = None, bs: dict | None = None) -> bool:
+        """True when a cold DSOV=1 verify on a new boot recorded rc in (1, 3, 5) for THIS verify_required entry."""
+        vr = vr if vr is not None else self._get_verify_required()
+        if not isinstance(vr, dict) or _is_raw_corrupt_vr(vr) or _is_conflict_sentinel(vr):
+            return False
+        if bs is None:
+            bs = _load_burnstate_safe(self.cimp, self.profile, self.card_label, cfg=self.eff)
+        if not isinstance(bs, dict) or _is_bad_sentinel_bid(str(bs.get("armed_boot_id") or "")):
+            return False
+        burn_bid = str(vr.get("burn_boot_id") or self.burn_boot_id or "").strip()
+        lvr, lv_bid, lv_dsov = _vr_verify_meta(bs, vr)
+        return bool(
+            isinstance(lvr, int)
+            and not isinstance(lvr, bool)
+            and lvr in (vb.RC_REFUSED, vb.RC_FAULT, vb.RC_WRONG_CARD)
+            and lv_dsov == 1
+            and bool(lv_bid)
+            and (not burn_bid or lv_bid != burn_bid)
+        )
+
+    def _verify_failed_needs_abandon(self) -> bool:
+        """True when verify_required is owed and a cold DSOV=1 verify already returned rc in (1, 3, 5)."""
+        if not self._verify_owed():
+            return False
+        return self._has_cold_verify_fail_for_abandon()
+
+    def _partial_pending_refusal(self) -> str:
+        """The do-NOT-cold-boot refusal while a half-taken row is pending, else ''."""
+        pp = self._get_partial_pending()
+        return ("REFUSED: " + cp.format_partial_pending_warning(pp[0])) if pp else ""
+
+    def _no_cold_advice(self, msg: str) -> str:
+        """Cold-cycle advice, replaced by the partial-row warning while a half-taken row is pending."""
+        return self._partial_pending_refusal() or msg
+
+    def _window_consumed_refusal(self, tail: str) -> str:
+        by = self.window_consumed_by if self.window_consumed_by in ("arm-check", "burn") else "arm-check or burn"
+        return self._no_cold_advice("REFUSED: held window was consumed by %s; %s" % (by, tail))
+
+    def _verify_owed_replace_refusal(self) -> str:
+        return self._no_cold_advice(self._verify_owed_replace_refusal_raw())
+
+    def _verify_owed_replace_refusal_raw(self) -> str:
+        ok_ab, _why_ab = self.can_abandon_verify_required()
+        if ok_ab:
+            ab_card = self._abandon_card_label()
+            lvr = self._effective_last_verify_rc()
+            if lvr in (vb.RC_REFUSED, vb.RC_FAULT, vb.RC_WRONG_CARD):
+                return (
+                    "REFUSED: cold verify is owed on the last burn (last verify rc=%d): "
+                    "press Stage 7 [A] ABANDON %s or run ./cimp burn resolve --card %s"
+                    % (lvr, ab_card, ab_card)
+                )
+            return (
+                "REFUSED: cold verify is owed on the last burn: "
+                "finish Stage 7 [V] or press Stage 7 [A] ABANDON %s / ./cimp burn resolve --card %s"
+                % (ab_card, ab_card)
+            )
+        return "REFUSED: cold verify is owed on the last burn: finish Stage 7 [C] -> [V] first."
+
+    def _verify_owed(self) -> bool:
+        return bool(self.verify_persist_failed or (self._get_verify_required() is not None))
+
+    def _check_verify_not_owed(self) -> tuple[bool, str]:
+        ok, why = self._check_verify_not_owed_raw()
+        if ok or self._has_bench_conflict():
+            return ok, why
+        return False, self._no_cold_advice(why)
+
+    def _check_verify_not_owed_raw(self) -> tuple[bool, str]:
+        if self._refresh_bench_conflict():
+            return False, self._bench_conflict_refusal()
+        if self.verify_persist_failed:
+            return (
+                False,
+                "REFUSED: cold verify owed (could not persist verify-owed state); "
+                "run Stage 7 [C] then [V] before continuing.",
+            )
+        vr = self._get_verify_required()
+        if self._has_bench_conflict():
+            return False, self._bench_conflict_refusal()
+        if vr is None:
+            return True, ""
+        try:
+            ok, msg = cp.check_verify_not_owed(self.cimp, self.profile, self.card_label, cfg=self.eff)
+        except _conflict_exc_types(self.cimp) as e:
+            self._record_bench_conflict(e)
+            return False, self._bench_conflict_refusal()
+        if not ok and msg:
+            return False, msg
+        if _is_raw_corrupt_vr(vr):
+            return False, _CORRUPT_BURNSTATE_MSG
+        return False, "REFUSED: cold verify owed: run Stage 7 [V]"
+
+    def _get_suspect(self) -> dict | None:
+        try:
+            sp = cp.get_suspect(self.cimp, self.profile, self.card_label, cfg=self.eff)
+        except _conflict_exc_types(self.cimp) as e:
+            self._record_bench_conflict(e)
+            self.suspect = None
+            return None
+        if _is_conflict_sentinel(sp):
+            self._record_bench_conflict(sp)
+            self.suspect = None
+            return None
+        self.suspect = sp
+        if isinstance(sp, dict) and not sp.get("corrupt"):
+            sp_card = str(sp.get("card") or "").strip()
+            if not sp_card or not self.card_label or sp_card == self.card_label:
+                src_rc = sp.get("burn_rc") if sp.get("burn_rc") is not None else sp.get("rc")
+                if self.last_burn_rc_for_verify is None and isinstance(src_rc, int) and not isinstance(src_rc, bool):
+                    self.last_burn_rc_for_verify = src_rc
+                elif src_rc == "unknown" and not sp.get("corrupt"):
+                    self.last_burn_is_legacy_unknown = True
+        return sp
+
+    def _get_suspect_list(self) -> list[dict]:
+        """Return ALL active persisted suspect entries (empty on bench identity conflict)."""
+        bs = _load_burnstate_safe(self.cimp, self.profile, self.card_label, cfg=self.eff)
+        if _is_conflict_sentinel(bs):
+            self._record_bench_conflict(bs)
+            self.suspect = None
+            return []
+        out: list[dict] = []
+        if isinstance(bs, dict):
+            if str(bs.get("armed_boot_id") or "").strip() == "__corrupt__":
+                return [{"corrupt": True, "reason": "corrupt_burnstate", "card": self.card_label}]
+            if hasattr(cp, "_extract_susp_list"):
+                try:
+                    raw = cp._extract_susp_list(bs)
+                    if isinstance(raw, list):
+                        out = [dict(x) for x in raw if isinstance(x, dict) and x]
+                except (TypeError, ValueError, AttributeError):
+                    out = []
+            if not out:
+                raw_list = bs.get("suspect_list")
+                if isinstance(raw_list, list):
+                    out = [dict(x) for x in raw_list if isinstance(x, dict) and x]
+                elif isinstance(bs.get("suspect"), dict) and bs.get("suspect"):
+                    out = [dict(bs["suspect"])]
+        if not out:
+            sp_one = self._get_suspect()
+            if isinstance(sp_one, dict) and not _is_conflict_sentinel(sp_one):
+                out = [dict(sp_one)]
+        return out
+
+    def _suspect_scope(self) -> tuple[bool, list[str]]:
+        """Return (active_card_is_suspect, other_suspect_cards) from persisted suspect list."""
+        if self._has_bench_conflict():
+            return False, []
+        slist = self._get_suspect_list()
+        if not slist:
+            return False, []
+        want_card = (self.card_label or "").strip()
+        active_hit = False
+        other_cards: list[str] = []
+        for sp in slist:
+            if not isinstance(sp, dict):
+                continue
+            if sp.get("corrupt"):
+                active_hit = True
+                continue
+            sc = str(sp.get("card") or "").strip()
+            if not sc or not want_card or sc == want_card:
+                active_hit = True
+            elif sc not in other_cards:
+                other_cards.append(sc)
+        return active_hit, other_cards
+
+    def _suspect_banner_prefix(self) -> str:
+        active_hit, other_cards = self._suspect_scope()
+        if active_hit:
+            return "CARD SUSPECT"
+        if other_cards:
+            return "OTHER CARD SUSPECT (%s)" % ", ".join(other_cards)
+        return "CARD SUSPECT"
+
+    def _is_suspect(self) -> bool:
+        """Never returns True on a bench identity conflict (conflict has its own dedicated panel)."""
+        sp = self._get_suspect()
+        return sp is not None and not self._has_bench_conflict()
+
+    def _check_not_suspect(self) -> tuple[bool, str]:
+        if self._refresh_bench_conflict():
+            return False, self._bench_conflict_refusal()
+        sp = self._get_suspect()
+        if self._has_bench_conflict():
+            return False, self._bench_conflict_refusal()
+        if sp is None:
+            return True, ""
+        try:
+            ok, msg = cp.check_not_suspect(self.cimp, self.profile, self.card_label, cfg=self.eff)
+        except _conflict_exc_types(self.cimp) as e:
+            self._record_bench_conflict(e)
+            return False, self._bench_conflict_refusal()
+        if not ok and msg:
+            return False, msg
+        if isinstance(sp, dict) and sp.get("corrupt"):
+            return False, _CORRUPT_BURNSTATE_MSG
+        return False, "REFUSED: card marked SUSPECT; review journal and clear via Stage 7 [S] or [U]"
+
+    def _get_media_functional_owed(self, die_id_sha256: str = "") -> dict | None:
+        want_die = (die_id_sha256 or _snapshot_die_id_sha256(self.snap_path, self.info)).strip().lower()
+        lm = self._last_live_macs or None
+        try:
+            mf = _call_with_supported_kwargs(
+                cp.get_media_functional_owed,
+                self.cimp, self.profile, self.card_label,
+                cfg=self.eff, die_id_sha256=want_die, snapshot_path=self.snap_path, live_macs=lm,
+            )
+        except _conflict_exc_types(self.cimp) as e:
+            self._record_bench_conflict(e)
+            self.media_functional_owed = None
+            return None
+        if _is_conflict_sentinel(mf):
+            self._record_bench_conflict(mf)
+            self.media_functional_owed = None
+            return None
+        self.media_functional_owed = mf
+        return mf
+
+    def _is_media_functional_owed(self) -> bool:
+        mf = self._get_media_functional_owed()
+        return mf is not None and not self._has_bench_conflict()
+
+    def _check_media_functional_not_owed(self, die_id_sha256: str = "") -> tuple[bool, str]:
+        if self._refresh_bench_conflict():
+            return False, self._bench_conflict_refusal()
+        want_die = (die_id_sha256 or _snapshot_die_id_sha256(self.snap_path, self.info)).strip().lower()
+        mf = self._get_media_functional_owed(die_id_sha256=want_die)
+        if self._has_bench_conflict():
+            return False, self._bench_conflict_refusal()
+        if mf is None:
+            return True, ""
+        lm = self._last_live_macs or None
+        try:
+            ok, msg = _call_with_supported_kwargs(
+                cp.check_media_functional_not_owed,
+                self.cimp, self.profile, self.card_label,
+                cfg=self.eff, die_id_sha256=want_die, snapshot_path=self.snap_path, live_macs=lm,
+            )
+        except _conflict_exc_types(self.cimp) as e:
+            self._record_bench_conflict(e)
+            return False, self._bench_conflict_refusal()
+        if not ok and msg:
+            return False, msg
+        if isinstance(mf, dict) and mf.get("corrupt"):
+            return False, _CORRUPT_BURNSTATE_MSG
+        c_lbl = str((mf or {}).get("card") or self.card_label or "<card>").strip() or "<card>"
+        return (
+            False,
+            "REFUSED: media engines unverified (media_functional_owed); run functional tests and clear via Stage 7 [K] (MEDIA OK %s)"
+            % c_lbl,
+        )
+
+    def _get_partial_pending(self) -> list[dict]:
+        if not hasattr(cp, "get_partial_pending"):
+            return []
+        lm = self._last_live_macs or None
+        try:
+            pp = _call_with_supported_kwargs(
+                cp.get_partial_pending,
+                self.cimp, self.profile, self.card_label, cfg=self.eff, live_macs=lm,
+            )
+        except _conflict_exc_types(self.cimp) as e:
+            self._record_bench_conflict(e)
+            return []
+        if not isinstance(pp, list) or not pp:
+            return []
+        if isinstance(pp[0], dict) and (pp[0].get("conflict") or pp[0].get("corrupt")):
+            if pp[0].get("conflict"):
+                self._record_bench_conflict(pp[0])
+            return []
+        return [dict(x) for x in pp if isinstance(x, dict)]
+
+    def _is_partial_pending(self) -> bool:
+        return bool(self._get_partial_pending()) and not self._has_bench_conflict()
+
+    def _check_partial_pending_not_owed(self) -> tuple[bool, str]:
+        if self._refresh_bench_conflict():
+            return False, self._bench_conflict_refusal()
+        pp = self._get_partial_pending()
+        if pp:
+            return False, "REFUSED: " + cp.format_partial_pending_warning(pp[0])
+        return True, ""
+
+    def _get_replan_required(self, die_id_sha256: str = "") -> list[dict]:
+        """Return active replan_required entries matching active die_id (legacy die-less entries fail closed bench-wide)."""
+        want_die = (die_id_sha256 or _snapshot_die_id_sha256(self.snap_path, self.info)).strip().lower()
+        lm = self._last_live_macs or None
+        if hasattr(cp, "get_replan_required"):
+            try:
+                kw = {"cfg": self.eff, "die_id_sha256": want_die}
+                if lm:
+                    kw["live_macs"] = lm
+                res = _call_with_supported_kwargs(
+                    cp.get_replan_required, self.cimp, self.profile, self.card_label, **kw,
+                )
+                if isinstance(res, list):
+                    return [dict(x) for x in res if isinstance(x, dict)]
+                if isinstance(res, dict) and not _is_conflict_sentinel(res) and not res.get("corrupt"):
+                    return [dict(res)]
+                return []
+            except _conflict_exc_types(self.cimp) as e:
+                self._record_bench_conflict(e)
+                return []
+        bs = _load_burnstate_safe(self.cimp, self.profile, self.card_label, cfg=self.eff, live_macs=lm)
+        if _is_conflict_sentinel(bs):
+            self._record_bench_conflict(bs)
+            return []
+        if str(bs.get("armed_boot_id") or "").strip() in ("__corrupt__", "__unsupported_format__"):
+            return []
+        raw_rp = bs.get("replan_required")
+        raw_list = bs.get("replan_required_list")
+        out: list[dict] = []
+        if isinstance(raw_rp, list):
+            out = [dict(x) for x in raw_rp if isinstance(x, dict) and x]
+        elif isinstance(raw_rp, dict) and raw_rp:
+            out = [dict(raw_rp)]
+        elif isinstance(raw_list, list):
+            out = [dict(x) for x in raw_list if isinstance(x, dict) and x]
+        filtered: list[dict] = []
+        for rp in out:
+            rp_die = str(rp.get("die_id_sha256") or "").strip().lower()
+            if not rp_die or not want_die or rp_die == want_die:
+                filtered.append(rp)
+        return filtered
+
+    def _format_replan_block_msg(self, replans: list[dict], *, want_die: str = "") -> str:
+        rp0 = replans[0] if replans else None
+        if hasattr(cp, "_format_replan_refusal"):
+            return cp._format_replan_refusal(self.card_label, blocking_rp=rp0, want_die=want_die)
+        rp_card = str((rp0 or {}).get("card") or "").strip() if isinstance(rp0, dict) else ""
+        if rp_card and rp_card != self.card_label:
+            return (
+                "REFUSED: replan required for card %r (active session %r); "
+                "capture a fresh cold snapshot for %s via Stage 1 [R] -> Stage 2 -> Stage 3."
+                % (rp_card, self.card_label, rp_card)
+            )
+        return (
+            "REFUSED: replan required after abandoned burn; "
+            "capture a fresh cold snapshot (Stage 1 [R]) -> Stage 2 -> Stage 3 before continuing."
+        )
+
+    def _replan_required_active(self) -> bool:
+        return bool(self._get_replan_required())
+
+    def _match_fresh_cold_capture(self, snap_path: str, snap_sha: str) -> tuple[bool, str, str]:
+        """True only if snap_path's exact + canonical SHA is already recorded in fresh_cold_captures after abandon_ts on a new boot."""
+        ssha = (snap_sha or "").strip().lower()
+        csha = _canonical_snapshot_sha256(snap_path)
+        if not ssha:
+            return False, "", ""
+        bs = _load_burnstate_safe(self.cimp, self.profile, self.card_label, cfg=self.eff)
+        if _is_conflict_sentinel(bs) or str(bs.get("armed_boot_id") or "").strip() == "__corrupt__":
+            return False, "", ""
+        entries = bs.get("fresh_cold_captures")
+        if not isinstance(entries, list) or not entries:
+            return False, "", ""
+        replans = self._get_replan_required()
+        abandon_bids = {str(rp.get("burn_boot_id") or "").strip() for rp in replans if str(rp.get("burn_boot_id") or "").strip()}
+        min_ts = 0.0
+        for rp in replans:
+            t_ab = _parse_utc_ts(rp.get("abandon_ts") or rp.get("ts") or "")
+            if t_ab > min_ts:
+                min_ts = t_ab
+        for ent in reversed(entries):
+            if not isinstance(ent, dict):
+                continue
+            ent_sha = str(ent.get("snapshot_sha256") or ent.get("sha256") or "").strip().lower()
+            ent_csha = str(ent.get("canonical_sha256") or ent.get("snapshot_canonical_sha256") or "").strip().lower()
+            if ent_sha != ssha:
+                continue
+            if ent_csha and csha and ent_csha != csha:
+                continue
+            ent_bid = str(ent.get("boot_id") or ent.get("captured_boot_id") or "").strip()
+            ent_ts = str(ent.get("ts") or ent.get("captured_ts") or "").strip()
+            if abandon_bids and (not ent_bid or ent_bid in abandon_bids):
+                continue
+            if min_ts > 0.0:
+                t_cap = _parse_utc_ts(ent_ts)
+                if t_cap <= 0.0 or t_cap < min_ts:
+                    continue
+            return True, ent_bid, ent_ts
+        return False, "", ""
+
+    def _entry_matches_active_card(self, ent: dict | None) -> bool:
+        if not isinstance(ent, dict):
+            return False
+        ec = str(ent.get("card") or "").strip()
+        return (not ec) or (not self.card_label) or (ec == self.card_label)
+
+    def _format_fault_burn_tag(self) -> str:
+        """Return 'rc=3' or 'legacy burn, exit code not recorded' for PARTIAL AFTER FAULT labels."""
+        eff_rc = self._effective_last_burn_rc()
+        if eff_rc is not None:
+            return "rc=%s" % eff_rc
+        if self.last_burn_is_legacy_unknown:
+            return "legacy burn, exit code not recorded"
+        vr = self.verify_required
+        if isinstance(vr, dict) and self._entry_matches_active_card(vr) and vr.get("rc") == "unknown" and not vr.get("corrupt"):
+            return "legacy burn, exit code not recorded"
+        sp = self.suspect
+        if isinstance(sp, dict) and self._entry_matches_active_card(sp) and sp.get("burn_rc") == "unknown" and not sp.get("corrupt"):
+            return "legacy burn, exit code not recorded"
+        return "rc=unknown"
+
+    def _effective_last_burn_rc(self) -> int | None:
+        """Return the tracked/persisted burn exit code that led to the current Stage 7 verification."""
+        if self.last_burn_rc_for_verify is not None:
+            return self.last_burn_rc_for_verify
+        if self.last_burn_is_legacy_unknown:
+            return None
+        vr = self.verify_required
+        if isinstance(vr, dict) and not _is_raw_corrupt_vr(vr) and self._entry_matches_active_card(vr):
+            vrc = vr.get("rc")
+            if isinstance(vrc, int) and not isinstance(vrc, bool):
+                return vrc
+        sp = self.suspect
+        if isinstance(sp, dict) and not sp.get("corrupt") and self._entry_matches_active_card(sp):
+            src_rc = sp.get("burn_rc") if sp.get("burn_rc") is not None else sp.get("rc")
+            if isinstance(src_rc, int) and not isinstance(src_rc, bool):
+                return src_rc
+        if self.burn_rc is not None:
+            return self.burn_rc
+        if self.persisted_burn_rc is not None and self.persisted_burn_card == self.card_label:
+            return self.persisted_burn_rc
+        return None
+
+    def _check_plan_not_abandoned(
+        self,
+        plan_sha: str = "",
+        snap_sha: str = "",
+        snap_path: str = "",
+        require_cleared_replan: bool = True,
+    ) -> tuple[bool, str]:
+        """Refuse reusing an abandoned/retired plan or snapshot (including whitespace-reformatted copies) or proceeding while replan_required is active."""
+        if self._refresh_bench_conflict():
+            return False, self._bench_conflict_refusal()
+        psha = (plan_sha or self.plan_sha or "").strip().lower()
+        ssha = (snap_sha or self.snap_sha or "").strip().lower()
+        use_sp = snap_path or self.snap_path
+        if not psha and self.plan_path and os.path.isfile(self.plan_path):
+            try:
+                psha = fc.sha256_file(self.plan_path).strip().lower()
+            except OSError:
+                psha = ""
+        if not ssha and use_sp and os.path.isfile(use_sp):
+            try:
+                ssha = fc.sha256_file(use_sp).strip().lower()
+            except OSError:
+                ssha = ""
+        csha = _canonical_snapshot_sha256(use_sp) if use_sp else ""
+        dsha = _snapshot_die_id_sha256(use_sp, self.info if use_sp == self.snap_path else None)
+        if psha or ssha or csha or dsha:
+            try:
+                ok, msg = _call_with_supported_kwargs(
+                    cp.check_plan_not_abandoned,
+                    self.cimp, self.profile,
+                    plan_sha256=psha, snapshot_sha256=ssha,
+                    cfg=self.eff,
+                    snapshot_canonical_sha256=csha,
+                    snapshot_path=use_sp,
+                    card_label=self.card_label,
+                    die_id_sha256=dsha,
+                    allow_fresh_replan=(not require_cleared_replan),
+                    fresh_capture=bool(self.snap_fresh_capture),
+                    captured_boot_id=self.snap_captured_boot_id,
+                    captured_ts=self.snap_captured_ts,
+                )
+            except _conflict_exc_types(self.cimp) as e:
+                self._record_bench_conflict(e)
+                return False, self._bench_conflict_refusal()
+            except (OSError, ValueError) as e:
+                return False, "REFUSED: could not check abandoned-plan journal: %s" % e
+            if not ok:
+                if "Stage 1 [R]" not in (msg or ""):
+                    base = (msg or "REFUSED: this plan/snapshot pair was abandoned after an unverified burn").rstrip(".")
+                    msg = "%s; capture a fresh cold snapshot (Stage 1 [R]) and re-plan in Stage 2 -> Stage 3." % base
+                return False, msg
+        replans = self._get_replan_required(die_id_sha256=dsha)
+        if replans:
+            ab_bids = {
+                str(rp.get("burn_boot_id") or "").strip()
+                for rp in replans if str(rp.get("burn_boot_id") or "").strip()
+            }
+            proven_fresh_new_boot = (
+                (not require_cleared_replan)
+                and bool(self.snap_fresh_capture)
+                and (not ab_bids or (bool(self.snap_captured_boot_id) and self.snap_captured_boot_id not in ab_bids))
+            )
+            # Block canonical-identical copies loaded from disk ([L]), while allowing a proven post-abandon fresh [R]
+            # capture on a new boot (e.g. 0 rows programmed before abandon -> identical silicon content).
+            if csha and not proven_fresh_new_boot:
+                for rp in replans:
+                    ab_c = str(rp.get("abandoned_snapshot_canonical_sha256") or rp.get("canonical_snapshot_sha256") or "").strip().lower()
+                    if ab_c and csha == ab_c:
+                        return False, self._format_replan_block_msg([rp], want_die=dsha)
+                    ab_sp = str(rp.get("abandoned_snapshot_path") or "").strip()
+                    if ab_sp and os.path.isfile(ab_sp) and _canonical_snapshot_sha256(ab_sp) == csha:
+                        return False, self._format_replan_block_msg([rp], want_die=dsha)
+            if require_cleared_replan:
+                return False, self._format_replan_block_msg(replans, want_die=dsha)
+        return True, ""
+
+    def _replan_capture_same_boot(self) -> bool:
+        """True when the loaded fresh capture was read on a boot an active replan entry blocks (burn/abandon boot)."""
+        if not self.info or not self.snap_fresh_capture or not self.snap_captured_boot_id:
+            return False
+        blocked = set()
+        for rp in self._get_replan_required():
+            for b in [rp.get("burn_boot_id"), rp.get("abandon_boot_id")] + list(rp.get("seen_boot_ids") or []):
+                if isinstance(b, str) and b.strip():
+                    blocked.add(b.strip())
+        return self.snap_captured_boot_id in blocked
+
+    def _fresh_replan_ready(self) -> bool:
+        """True ONLY when a fresh Stage 1 [R] capture would actually pass lock_plan_and_brief."""
+        if not self.info or not self.snap_fresh_capture or self.retired_snapshot_reason:
+            return False
+        replans = self._get_replan_required()
+        if replans:
+            ab_bids = {
+                str(rp.get("burn_boot_id") or "").strip()
+                for rp in replans if str(rp.get("burn_boot_id") or "").strip()
+            }
+            if ab_bids and (not self.snap_captured_boot_id or self.snap_captured_boot_id in ab_bids):
+                return False
+            if self._replan_capture_same_boot():
+                return False
+        cand_psha = ""
+        prev = self.preview or {}
+        if prev.get("state") == "ok" and prev.get("plan_bytes"):
+            cand_psha = hashlib.sha256(prev["plan_bytes"]).hexdigest().lower()
+        cand_ssha = (self.info.get("snap_sha") or self.snap_sha or "").strip().lower()
+        ok_abp, _why = self._check_plan_not_abandoned(
+            plan_sha=cand_psha, snap_sha=cand_ssha, snap_path=self.snap_path,
+            require_cleared_replan=False,
+        )
+        return bool(ok_abp)
+
+    def _is_burnstate_plan_completed(self, bs: dict | None) -> bool:
+        """True when persisted burnstate marks the auto-loaded card plan already verified COMPLETE (rc=0)."""
+        if not isinstance(bs, dict) or _is_conflict_sentinel(bs):
+            return False
+        if self._armed_or_cold_cycle_required() or self._verify_owed() or self._is_suspect() or self._replan_required_active():
+            return False
+        want_card = (self.card_label or "").strip()
+        cur_psha = (self.plan_sha or "").strip().lower()
+        last_ver_t = _parse_utc_ts(bs.get("last_verified_at") or "")
+        if self.snap_fresh_capture and last_ver_t > 0.0:
+            cap_t = _parse_utc_ts(self.snap_captured_ts or "")
+            if cap_t > last_ver_t and (self.preview or {}).get("state") != "noop":
+                return False
+        vc = bs.get("verify_complete")
+        if isinstance(vc, bool):
+            if vc:
+                return True
+        elif isinstance(vc, dict):
+            vc_card = str(vc.get("card") or "").strip()
+            vc_psha = str(vc.get("plan_sha256") or "").strip().lower()
+            if ((not want_card) or (not vc_card) or (vc_card == want_card)) and (
+                (not vc_psha) or (not cur_psha) or (vc_psha == cur_psha)
+            ):
+                return True
+        elif isinstance(vc, list):
+            for ent in vc:
+                if not isinstance(ent, dict):
+                    continue
+                vc_card = str(ent.get("card") or "").strip()
+                vc_psha = str(ent.get("plan_sha256") or "").strip().lower()
+                if ((not want_card) or (not vc_card) or (vc_card == want_card)) and (
+                    (not vc_psha) or (not cur_psha) or (vc_psha == cur_psha)
+                ):
+                    return True
+        lvr = bs.get("last_verified_rc")
+        if lvr == 0 and not isinstance(lvr, bool):
+            lv_card = str(bs.get("last_verified_card") or bs.get("card") or "").strip()
+            lv_psha = str(bs.get("last_verified_plan_sha256") or "").strip().lower()
+            card_ok = (not want_card) or (not lv_card) or (lv_card == want_card)
+            plan_ok = (not lv_psha) or (not cur_psha) or (lv_psha == cur_psha)
+            has_loaded_plan = bool(cur_psha) or bool(self.plan_path and os.path.isfile(self.plan_path)) or ((self.preview or {}).get("state") == "noop")
+            if card_ok and plan_ok and has_loaded_plan:
+                return True
+        return False
+
+    def _enforce_bench_gate(
+        self,
+        *,
+        action: str = "bench",
+        allow_cached: bool = False,
+        require_reach: bool = True,
+        check_owed: bool = True,
+        check_armed: bool = True,
+        check_verify: bool = True,
+        check_suspect: bool = True,
+        check_replan: bool = True,
+        check_extended: bool = True,
+        check_media_owed: bool = True,
+        plan_sha: str = "",
+        snap_sha: str = "",
+        snap_path: str = "",
+        allow_fresh_replan: bool = False,
+    ) -> tuple[bool, str, dict]:
+        """Unified fail-closed physical-NIC identity, anchor, anti-split, extended-state, and owed-state gate."""
+        missing_id, id_msg = self._missing_bench_identity()
+        if missing_id:
+            return False, id_msg, {}
+        if hasattr(cp, "check_unidentified_owed_records"):
+            try:
+                ok_unid, unid_msg = cp.check_unidentified_owed_records(self.cimp, profile=self.profile)
+            except _conflict_exc_types(self.cimp) as e:
+                self._record_bench_conflict(e, kind="conflict", live=True)
+                return False, self._bench_conflict_refusal(), {}
+            if not ok_unid:
+                self.bench_conflict_kind = "unidentified_owed"
+                self.bench_conflict_msg = unid_msg
+                self.bench_conflict_profiles = []
+                self.bench_conflict_files = []
+                self.bench_conflict_rebind_cmd = "./cimp burnstate rebind --profile %s" % self.profile
+                self._bench_conflict_live = False
+                return False, unid_msg, {}
+        try:
+            _gen, env, batch = _bench_ssh_env(self.cimp, self.profile, self.eff, self.cards, self.session_sshpass)
+        except SystemExit as e:
+            msg = str(e).strip()
+            return False, (msg if msg.startswith("REFUSED:") else ("REFUSED: %s" % (msg or "bench SSH environment invalid"))), {}
+        except (OSError, ValueError) as e:
+            return False, "REFUSED: remote bench identity check failed: %s" % e, {}
+
+        psha = (plan_sha or self.plan_sha or "").strip().lower()
+        ssha = (snap_sha or self.snap_sha or "").strip().lower()
+        sp = snap_path or self.snap_path or ""
+        try:
+            res = cp.enforce_bench_gate(
+                self.cimp, self.profile, self.eff,
+                allow_cached=allow_cached,
+                require_reach=require_reach,
+                action=action,
+                card_label=self.card_label,
+                env=env,
+                batch=batch,
+                cards=self.cards,
+                check_owed=check_owed,
+                check_armed=check_armed,
+                check_verify=check_verify,
+                check_suspect=check_suspect,
+                check_replan=check_replan,
+                check_extended=check_extended,
+                check_media_owed=check_media_owed,
+                plan_sha256=psha,
+                snapshot_sha256=ssha,
+                snapshot_path=sp,
+                die_id_sha256=_snapshot_die_id_sha256(sp, self.info),
+                allow_fresh_replan=allow_fresh_replan,
+            )
+        except _conflict_exc_types(self.cimp) as e:
+            self._record_bench_conflict(e, kind="conflict", live=True)
+            return False, self._bench_conflict_refusal(), {}
+        except (SystemExit, subprocess.TimeoutExpired, OSError, ValueError) as e:
+            msg = str(e).strip()
+            return False, (msg if msg.startswith("REFUSED:") else ("REFUSED: remote bench identity check failed: %s" % (msg or type(e).__name__))), {}
+
+        if not isinstance(res, dict) or not res.get("ok"):
+            err = str((res or {}).get("error") or "remote bench identity gate refused").strip()
+            if not err.startswith("REFUSED:"):
+                err = "REFUSED: %s" % err
+            return False, err, (res if isinstance(res, dict) else {})
+
+        lm = list(res.get("live_macs") or [])
+        if lm:
+            self._last_live_macs = lm
+        self._bench_conflict_live = False
+        return True, "", res
+
+    def _check_remote_bench_id_gate(
+        self,
+        *,
+        plan_sha: str = "",
+        snap_sha: str = "",
+        snap_path: str = "",
+        action: str = "bench",
+        allow_cached: bool = False,
+        require_reach: bool = True,
+        check_owed: bool = True,
+        check_armed: bool = True,
+        check_verify: bool = True,
+        check_suspect: bool = True,
+        check_replan: bool = True,
+        check_extended: bool = True,
+        allow_fresh_replan: bool = False,
+    ) -> tuple[bool, str]:
+        """Fail-closed remote physical-NIC identity and anchor check via cp.enforce_bench_gate."""
+        ok, msg, _gate = self._enforce_bench_gate(
+            action=action,
+            allow_cached=allow_cached,
+            require_reach=require_reach,
+            check_owed=check_owed,
+            check_armed=check_armed,
+            check_verify=check_verify,
+            check_suspect=check_suspect,
+            check_replan=check_replan,
+            check_extended=check_extended,
+            plan_sha=plan_sha,
+            snap_sha=snap_sha,
+            snap_path=snap_path,
+            allow_fresh_replan=allow_fresh_replan,
+        )
+        return ok, msg
+
+    def _is_burn_suspect_acked(self) -> bool:
+        """True when a journaled SUSPECT acknowledgment already exists for the verified burn_boot_id."""
+        if self._is_suspect():
+            return False
+        bid = (self.last_verified_burn_boot_id or self.burn_boot_id or "").strip()
+        if not bid or _is_bad_sentinel_bid(bid):
+            return False
+        if bid in self._acked_suspect_boot_ids:
+            return True
+        try:
+            if cp.is_burn_suspect_acked(self.cimp, self.profile, bid, cfg=self.eff):
+                self._acked_suspect_boot_ids.add(bid)
+                return True
+        except (OSError, ValueError):
+            pass
+        return False
+
+    def partial_requires_suspect_confirm(self) -> bool:
+        """True when the burn leading to PARTIAL exited with fault/signal/unknown rc or persisted suspect is set."""
+        if self._is_suspect():
+            return True
+        if self._is_burn_suspect_acked():
+            return False
+        return not _is_clean_partial_burn_rc(self._effective_last_burn_rc())
+
+    def reload_profile(self) -> None:
+        # the live NIC gate ran against the old profile: live temp needs a fresh [O] after any reload
+        if self.live_temp_enabled:
+            self.log("Live temp turned OFF (profile reloaded); press [O] to re-check and re-enable")
+        self._disable_live_temp()
+        self.eff, self.src, self.cards = self.cimp.resolve(self.profile)
+        self.card_cfg = dict(self.cards.get(self.card_label, {}))
+        self._bench_conflict_live = False
+        self._init_watch()
+
+    def _init_watch(self) -> None:
+        gen = self.cimp.generate(self.profile, self.eff, self.cards)
+        cred = (self.session_sshpass or self.cimp.ssh_password(self.profile)) if self.eff.get("ssh_auth") == "password" else None
+        pin_dir, _hold_since = self._active_session_run_dir()
+        live_phases = ("IDLE", "FINISHED", "STOPPED")
+        wopts = {
+            "log_dir": pin_dir or self.cimp.abs_log_dir(self.eff),
+            "pinned_run_dir": pin_dir,
+            "run_screens": self.eff.get("run_screens", ""),
+            "bench_addr": self.eff.get("bench_addr") or self.eff.get("bench_host", ""),
+            "bench_host": self.eff.get("bench_host", ""),
+            "bench_py": self.eff.get("bench_py", "/opt/vfi/venv/bin/python"),
+            "pico_port": self.eff.get("pico_port", "/dev/ttyACM0"),
+            "ssh_bin": gen["bin"],
+            "ssh_auth": self.eff.get("ssh_auth", "key"),
+            "ssh_cred": cred,
+            "tmin_c": self.eff.get("tmin_c", 39.5),
+            "tstart_c": self.eff.get("tstart_c", 40.6),
+            "tmax_c": self.eff.get("tmax_c", 41.8),
+            "live_temp": False,
+            "live_temp_interval": 6.0,
+            "live_temp_phases": live_phases,
+        }
+        try:
+            self.watch = self.cimp.Watch(wopts, live_temp_phases=live_phases)
+        except TypeError:
+            self.watch = self.cimp.Watch(wopts)
+        # Never allow Watch to poll Pico on HOLD even on the very first IDLE -> HOLD transition
+        self.watch.IDLE_POLL_PHASES = live_phases
+
+    def _persisted_armed_boot_id(self) -> str:
+        bs = _load_burnstate_safe(self.cimp, self.profile, self.card_label, cfg=self.eff)
+        return str(bs.get("armed_boot_id") or "").strip()
+
+    def reload_cold_cycle_from_burnstate(self) -> bool:
+        """Pick up a cold cycle recorded outside this TUI (`./cimp cycle`); [V] still checks the live boot_id."""
+        bs = _load_burnstate_safe(self.cimp, self.profile, self.card_label, cfg=self.eff)
+        if not isinstance(bs, dict) or _is_conflict_sentinel(bs) or str(bs.get("armed_boot_id") or "").strip():
+            return False
+        cyc = str(bs.get("cycled_boot_id") or bs.get("last_cold_cycle_boot_id") or "").strip()
+        if not cyc or (self.cold_cycled and self.cycle_boot_id == cyc):
+            return False
+        if self.burn_boot_id and cyc == self.burn_boot_id:
+            return False
+        vr = self._get_verify_required()
+        if isinstance(vr, dict) and (_is_raw_corrupt_vr(vr) or cyc == str(vr.get("burn_boot_id") or "").strip()):
+            return False
+        was_armed = bool(self.burn_boot_id or self.require_cold_cycle or self.window_consumed)
+        if not was_armed and not isinstance(vr, dict):
+            return False
+        self.burn_boot_id = ""
+        self.require_cold_cycle = False
+        self.window_consumed = False
+        if isinstance(vr, dict):
+            self.cold_cycled = True
+            self.cycle_boot_id = cyc
+        parsed = _parse_utc_ts(bs.get("last_cold_cycle_ts") or bs.get("ts") or "")
+        if parsed > float(self._last_cycle_t or 0.0):
+            self._last_cycle_t = parsed
+        self.log("Cold cycle recorded outside this TUI picked up from burnstate (boot_id %s...)" % cyc[:12])
+        return True
+
+    def _armed_or_cold_cycle_required(self) -> bool:
+        armed_bid = self._persisted_armed_boot_id()
+        if armed_bid == "__conflict__":
+            return False
+        return bool(self.require_cold_cycle or self.window_consumed or armed_bid)
+
+    def _live_temp_blocked_by_arm(self) -> bool:
+        return bool(
+            self.window_consumed
+            or self.require_cold_cycle
+            or self.burn_boot_id
+            or self._persisted_armed_boot_id()
+        )
+
+    def _effective_last_cycle_t(self) -> float:
+        """Return the latest verified cold-cycle timestamp from session state or persisted burnstate."""
+        t_val = float(self._last_cycle_t or 0.0)
+        bs = _load_burnstate_safe(self.cimp, self.profile, self.card_label, cfg=self.eff)
+        if isinstance(bs, dict) and not str(bs.get("armed_boot_id") or "").strip():
+            cyc_bid = str(bs.get("cycled_boot_id") or bs.get("last_cold_cycle_boot_id") or "").strip()
+            raw_ts = bs.get("last_cold_cycle_ts") or (bs.get("ts") if cyc_bid else "")
+            parsed = _parse_utc_ts(raw_ts)
+            if parsed > t_val:
+                self._last_cycle_t = parsed
+                t_val = parsed
+        return t_val
+
+    def _disk_logs_have_live_hold(self, active_dir: str = "") -> bool:
+        """Fast read-only check whether the latest non-cleared boot log already reports HELD before polling live temp."""
+        last_cyc_t = self._effective_last_cycle_t()
+        cand_dirs: list[str] = []
+        if active_dir and os.path.isdir(active_dir):
+            cand_dirs.append(active_dir)
+        else:
+            log_dir = (self.watch.o.get("log_dir") if self.watch is not None else "") or self.cimp.abs_log_dir(self.eff)
+            if log_dir and os.path.isdir(log_dir):
+                if glob.glob(os.path.join(log_dir, "boot-[0-9][0-9].log")):
+                    cand_dirs.append(log_dir)
+                else:
+                    newest_dir = ""
+                    newest_mt = 0.0
+                    for p in glob.glob(os.path.join(log_dir, "*")):
+                        if not os.path.isdir(p):
+                            continue
+                        if os.path.basename(p.rstrip("/")) in self._cleared_runs:
+                            continue
+                        boots = sorted(glob.glob(os.path.join(p, "boot-[0-9][0-9].log")))
+                        if not boots:
+                            continue
+                        try:
+                            mt = os.path.getmtime(boots[-1])
+                        except OSError:
+                            continue
+                        if mt > newest_mt:
+                            newest_mt = mt
+                            newest_dir = p
+                    if newest_dir:
+                        cand_dirs.append(newest_dir)
+        for d in cand_dirs:
+            if os.path.basename(d.rstrip("/")) in self._cleared_runs:
+                continue
+            bt, mt = _latest_boot_log_text(d)
+            if not bt:
+                continue
+            if last_cyc_t and mt <= last_cyc_t:
+                continue
+            if re.search(r"^>>> .*\bHELD\b", bt, re.M):
+                return True
+        return False
+
+    def _live_temp_blocked_by_hold(self) -> bool:
+        if self.has_active_hold():
+            return True
+        cur_phase = (self.watch_snap.get("phase") or ("", ""))[0]
+        return cur_phase == "HOLD" and not self._watch_snap_is_stale_pre_cycle()
+
+    def _live_temp_refusal(self) -> str:
+        """Local (no SSH) recheck before every live-temp poll: identity, conflicts, armed and owed state ('' when clear)."""
+        ok_pf, why_pf = self._check_local_bench_preflight(check_extended=True)
+        if not ok_pf:
+            return why_pf
+        if self._live_temp_blocked_by_arm():
+            return "REFUSED: live temp opens the Pico, and the controller was armed/burned this session. %s" % (
+                cp.LIVE_TEMP_ARMED_NEXT)
+        return cp.live_temp_local_refusal(
+            self.cimp, self.profile, self.card_label, cfg=self.eff, live_macs=self._last_live_macs or None,
+        )
+
+    def _live_temp_gate_on(self) -> str:
+        """Full gate before [O] turns live temp ON: local recheck, then the live physical-NIC + armed/owed gate."""
+        why = self._live_temp_refusal()
+        if why:
+            return why
+        ok_g, why_g, _gate = self._enforce_bench_gate(
+            action="live-temp",
+            allow_cached=False,
+            require_reach=True,
+            check_owed=True,
+            check_armed=True,
+            check_verify=True,
+            check_suspect=False,
+            check_replan=False,
+            check_extended=True,
+        )
+        return "" if ok_g else why_g
+
+    def _disable_live_temp(self) -> None:
+        self.live_temp_enabled = False
+        self.live_temp_hold_optin = False
+        if self.watch is not None:
+            self.watch.o["live_temp"] = False
+
+    def refresh_watch(self, poll_live: bool | None = None) -> dict:
+        if self.hunt_proc is None:
+            self.detect_detached_hunt()
+        else:
+            # Ensure hunt_alive() polls and surfaces exit summary promptly
+            self.hunt_alive()
+        if self.watch is None:
+            self._init_watch()
+        active_dir, hold_since = self._active_session_run_dir()
+        if active_dir:
+            self.watch.o["log_dir"] = active_dir
+            self.watch.o["pinned_run_dir"] = active_dir
+        self.watch.o["live_temp_phases"] = ("IDLE", "FINISHED", "STOPPED")
+        self.watch.IDLE_POLL_PHASES = ("IDLE", "FINISHED", "STOPPED")
+
+        # Never poll Pico while a hunt/lock is active, while a hold is up, after arm-check/burn, or while armed
+        want_live = self.live_temp_enabled if poll_live is None else bool(poll_live and self.live_temp_enabled)
+        hold_blocked = self._live_temp_blocked_by_hold() or self._disk_logs_have_live_hold(active_dir)
+        arm_blocked = self._live_temp_blocked_by_arm()
+        if hold_blocked:
+            was_on = bool(self.live_temp_enabled)
+            self._disable_live_temp()
+            want_live = False
+            if was_on:
+                self.log("Live temp turned OFF on HOLD (avoids Pico lock contention).")
+        if (
+            self.hunt_alive()
+            or self.detached_hunt_active()
+            or self._controller_lock_busy()
+            or arm_blocked
+        ):
+            want_live = False
+        if arm_blocked and self.live_temp_enabled:
+            # Fully OFF, not paused: after the cold cycle, live temp comes back only through a fresh [O] and its gate
+            self._disable_live_temp()
+            want_live = False
+            self.log("Live temp turned OFF: armed. %s" % cp.LIVE_TEMP_ARMED_NEXT)
+        if arm_blocked:
+            self.live_temp_hold_optin = False
+        if want_live:
+            why_lt = self._live_temp_refusal()
+            if why_lt:
+                self._disable_live_temp()
+                want_live = False
+                self.log("Live temp turned OFF: %s" % why_lt)
+        self.watch.o["live_temp"] = want_live
+        self.watch_snap = self.watch.snapshot()
+        snap_phase = (self.watch_snap.get("phase") or ("IDLE", ""))[0]
+        snap_stale_cycle = self._watch_snap_is_stale_pre_cycle()
+        if snap_phase == "HOLD" and not snap_stale_cycle:
+            was_on = bool(self.live_temp_enabled)
+            self._disable_live_temp()
+            if was_on:
+                self.log("Live temp turned OFF on HOLD (avoids Pico lock contention).")
+        elif want_live and snap_stale_cycle and self.watch_snap.get("temp_source") != "live":
+            # Stale pre-cycle logs may still say HOLD; poll Pico directly once user explicitly re-enabled [O]
+            if self.watch.o.get("bench_host") and hasattr(self.watch, "poll_live_temp"):
+                self.watch.poll_live_temp()
+                now_t = float(self.watch_snap.get("now") or time.time())
+                max_age = max(20.0, float(self.watch.o.get("live_temp_interval", 5.0)) * 3.0)
+                lval = getattr(self.watch, "_live_val", None)
+                lts = getattr(self.watch, "_live_ts", None)
+                if lval is not None and lts is not None and (now_t - lts) <= max_age:
+                    self.watch_snap["temp"] = lval
+                    self.watch_snap["temp_age"] = now_t - lts
+                    self.watch_snap["temp_source"] = "live"
+                    self.watch_snap["temp_stale"] = False
+                    self.watch_snap["live_temp_on"] = True
+                    self.watch_snap["live_temp_note"] = getattr(self.watch, "_live_note", None)
+                    thist = getattr(self.watch, "temp_hist", None) or []
+                    pts = [(t0, v) for t0, v in thist if now_t - t0 <= 120]
+                    if len(pts) >= 2 and pts[-1][0] - pts[0][0] >= 15:
+                        self.watch_snap["trend"] = ((pts[-1][1] - pts[0][1]) / 10.0) / ((pts[-1][0] - pts[0][0]) / 60.0)
+
+        run_id = str(self.watch_snap.get("run") or "")
+        if run_id != self._last_watched_run:
+            self._last_watched_run = run_id
+            self.goldilocks_seen = False
+            self._auto_advanced_hold = False
+            self.live_temp_hold_optin = False
+
+        if active_dir and is_goldilocks_hold(
+            self.watch_snap, run_dir=active_dir, session_start_t=hold_since
+        ):
+            self.goldilocks_seen = True
+        return self.watch_snap
+
+    def effective_hunt_plan_info(self) -> tuple[bool, str]:
+        """Inspect effective TRACE and summary for the selected hunt mode or custom plan."""
+        if self.hunt_plan_custom:
+            if not os.path.isfile(self.hunt_plan_custom):
+                return False, "custom plan missing: %s" % os.path.basename(self.hunt_plan_custom)
+            try:
+                with open(self.hunt_plan_custom) as fh:
+                    pl = json.load(fh)
+                env_m = pl.get("env") or {}
+                has_trace = str(env_m.get("TRACE", "0")) == "1"
+                return has_trace, "custom=%s FLOOR=%s TRACE=%s" % (
+                    os.path.basename(self.hunt_plan_custom), env_m.get("FLOOR", "?"), "1" if has_trace else "0")
+            except (OSError, ValueError) as e:
+                return False, "custom plan unreadable: %s" % e
+        mode = HUNT_MODES[self.hunt_mode_idx]
+        return self.trace_probe_on, "%s TRACE=%s" % (mode["key"], "1" if self.trace_probe_on else "0")
+
+    def _watch_snap_is_stale_pre_cycle(self) -> bool:
+        """True if watch_snap reflects logs older than a verified cold cycle (session or burnstate last_cold_cycle_ts)."""
+        last_cyc_t = self._effective_last_cycle_t()
+        if not last_cyc_t:
+            return False
+        boots = self.watch_snap.get("boots") or []
+        newest = 0.0
+        for b in boots:
+            p = b.get("path") or ""
+            if p:
+                try:
+                    newest = max(newest, os.path.getmtime(p))
+                except OSError:
+                    pass
+        if newest <= 0.0:
+            active_dir, _ = self._active_session_run_dir()
+            fallback_dir = active_dir or (self.watch.o.get("log_dir") if self.watch is not None else "") or self.cimp.abs_log_dir(self.eff)
+            _bt, resolved_mt = _resolve_boot_log_for_snap(self.watch_snap or {}, fallback_dir)
+            if resolved_mt > 0.0:
+                newest = resolved_mt
+        run_id = str(self.watch_snap.get("run") or "")
+        if run_id and run_id in self._cleared_runs and newest <= last_cyc_t:
+            return True
+        return newest > 0.0 and newest <= last_cyc_t
+
+    def _hold_refusal(self, tail: str) -> str:
+        """Refusal text for has_active_hold(): name the armed controller when that is the real state."""
+        if self.burn_boot_id or self.require_cold_cycle or self._verify_owed():
+            rc = self.last_burn_rc_for_verify
+            return self._no_cold_advice(
+                "REFUSED: controller armed: the card is still armed from the last burn or arm-check%s; "
+                "press Stage 7 [C] to cold-cycle first." % (" (rc=%s)" % rc if rc is not None else "")
+            )
+        return self._no_cold_advice("REFUSED: a hold is active; " + tail)
+
+    def has_active_hold(self) -> bool:
+        if self.goldilocks_seen:
+            return True
+        if (self.watch_snap.get("phase") or ("", ""))[0] == "HOLD":
+            if not self._watch_snap_is_stale_pre_cycle():
+                return True
+        active_dir, _hold_since = self._active_session_run_dir()
+        if self.last_hunt_rc in (3, 4) and active_dir:
+            bt, _ = _latest_boot_log_text(active_dir)
+            if "HELD" in bt:
+                return True
+        return False
+
+    def persisted_boot_blocked(self, *, cfg: dict | None = None, live_macs=None) -> tuple[bool, str]:
+        """Fail-closed check against persisted burnstate: never auto-clears on an unverified boot_id change."""
+        use_cfg = cfg if cfg is not None else self.eff
+        lm = live_macs if live_macs is not None else (self._last_live_macs or None)
+        bs = _load_burnstate_safe(self.cimp, self.profile, self.card_label, cfg=use_cfg, live_macs=lm)
+        armed_bid = str(bs.get("armed_boot_id") or "").strip()
+        cycled_bid = str(bs.get("cycled_boot_id") or "").strip()
+        if not armed_bid:
+            return False, ""
+        if armed_bid == "__corrupt__":
+            self.burn_boot_id = armed_bid
+            self.require_cold_cycle = True
+            return True, _CORRUPT_BURNSTATE_MSG
+        if armed_bid == "__unsupported_format__":
+            self.burn_boot_id = armed_bid
+            self.require_cold_cycle = True
+            return True, (
+                "REFUSED: burnstate file uses an unsupported format (%s); upgrade cimp before continuing."
+                % (bs.get("unsupported_format") or "newer")
+            )
+        if armed_bid == "__conflict__":
+            self._record_bench_conflict(bs)
+            return True, self._bench_conflict_refusal()
+        cur_bid = read_bench_boot_id(self.cimp, self.profile, use_cfg, self.cards, self.session_sshpass)
+        self._note_boot_id(cur_bid)
+        if not cur_bid:
+            self.burn_boot_id = armed_bid
+            self.require_cold_cycle = True
+            if bs.get("reason") == "arm-check":
+                self.window_consumed = True
+                self.window_consumed_by = "arm-check"
+            return True, self._no_cold_advice((
+                "REFUSED: persisted burnstate marks boot %s consumed (%s) and bench boot_id could not be read; "
+                "cold-cycle via Stage 7 [C] first."
+            ) % (armed_bid[:12], bs.get("reason") or "session"))
+        if cycled_bid and cur_bid == cycled_bid and cur_bid != armed_bid:
+            try:
+                with _bench_locked(self.cimp, self.profile, cfg=use_cfg, live_macs=lm):
+                    _record_cold_cycle_safe(
+                        self.cimp, self.profile, cur_bid, card_label=self.card_label,
+                        cfg=use_cfg, cycled_live_macs=lm,
+                    )
+            except _conflict_exc_types(self.cimp) as e:
+                self._record_bench_conflict(e, live=True)
+                return True, self._bench_conflict_refusal()
+            except (SystemExit, OSError, ValueError):
+                pass
+            if not self.burn_boot_id or self.burn_boot_id == armed_bid:
+                self.burn_boot_id = ""
+                self.require_cold_cycle = False
+                self.window_consumed = False
+            return False, ""
+        self.burn_boot_id = armed_bid
+        self.require_cold_cycle = True
+        if bs.get("reason") == "arm-check":
+            self.window_consumed = True
+            self.window_consumed_by = "arm-check"
+        return True, self._no_cold_advice(
+            "REFUSED: bench was armed/burned on boot %s; run Stage 7 [C] verified cold power cycle first." % armed_bid[:12]
+        )
+
+    def _check_persisted_boot_unconsumed(self, *, cfg: dict | None = None, live_macs=None) -> tuple[bool, str]:
+        """Return (True, '') if bench boot is not blocked by persisted burnstate, else (False, reason)."""
+        blocked, why = self.persisted_boot_blocked(cfg=cfg, live_macs=live_macs)
+        return (not blocked), why
+
+    # -- Stage 1 actions
+
+    def run_bench_checks(self) -> bool:
+        if self.hunt_alive():
+            self.log("REFUSED: hunt is active (pid %d); wait or pause before testing bench." % self.hunt_proc.pid)
+            return False
+        if self._controller_lock_busy():
+            self.log("REFUSED: controller bench lock busy (another cimp hunt or burn is active).")
+            return False
+        # Pick up a profile edited in another terminal (bench_mac set there) before checking it.
+        try:
+            self.reload_profile()
+        except (SystemExit, OSError, ValueError) as e:
+            self.bench_ok = False
+            detail = (str(e).splitlines() or [type(e).__name__])[0][:80]
+            self.log("Bench check error: could not reload profile %r (%s)" % (self.profile, detail))
+            return False
+        if self._refresh_bench_conflict():
+            self.log(self._bench_conflict_refusal())
+            return False
+        buf = io.StringIO()
+        try:
+            with redirect_stdout(buf):
+                fails = self.cimp.run_checks(self.profile, self.eff, self.cards)
+        except (SystemExit, subprocess.TimeoutExpired, OSError) as e:
+            self.bench_ok = False
+            self.log("Bench check error: %s" % str(e).splitlines()[0][:90])
+            return False
+        parsed = []
+        for ln in buf.getvalue().splitlines():
+            parts = ln.split(None, 1)
+            if len(parts) == 2 and parts[0] in ("PASS", "FAIL", "SKIP"):
+                parsed.append((parts[0], parts[1].strip()))
+        self.bench_checks = parsed
+        self.bench_ok = (fails == 0)
+        if fails == 0:
+            self.log("Bench checks: ALL PASS (0 failed)")
+        else:
+            first_fail = next((d for t, d in parsed if t == "FAIL"), "")
+            if first_fail:
+                self.log("Bench checks: %d failed - FAIL: %s" % (fails, first_fail[:85]))
+            else:
+                self.log("Bench checks: ISSUES FOUND (%d failed)" % fails)
+        return self.bench_ok
+
+    def find_bench_mac(self) -> dict:
+        if self._refresh_bench_conflict():
+            msg = self._bench_conflict_refusal()
+            self.log(msg)
+            return {"ok": False, "detail": msg}
+        if self.hunt_alive():
+            msg = "REFUSED: hunt is active; cannot change bench IP mid-hunt."
+            self.log(msg)
+            return {"ok": False, "detail": msg}
+        if self._controller_lock_busy():
+            msg = "REFUSED: controller bench lock busy (another cimp hunt or burn is active)."
+            self.log(msg)
+            return {"ok": False, "detail": msg}
+        r = self.cimp.find_bench_by_mac(self.profile, self.eff, self.cards, update_config=True)
+        if r["ok"]:
+            self.reload_profile()
+            if r["changed"]:
+                self.log("MAC %s moved: %s -> %s (strict host key verified)" % (r["mac"], r["previous"], r["ip"]))
+            else:
+                self.log("MAC %s confirmed at %s (strict host key verified)" % (r["mac"], r["ip"]))
+        else:
+            self.log("MAC lookup: %s" % r["detail"])
+        return r
+
+    def power_on_bench(self, discard_hold: bool = False) -> bool:
+        ok_pf, why_pf = self._check_local_bench_preflight(check_extended=True)
+        if not ok_pf:
+            self.log(why_pf)
+            return False
+        if self.hunt_alive():
+            self.log("REFUSED: hunt is running; cannot power on bench.")
+            return False
+        if self._controller_lock_busy():
+            self.log("REFUSED: controller bench lock busy (another cimp hunt or burn is active).")
+            return False
+        if self._armed_or_cold_cycle_required():
+            self.log(self._no_cold_advice(
+                "REFUSED: controller was armed/burned; run Stage 7 [C] cold power cycle before powering on."))
+            return False
+        if self.has_active_hold() and not discard_hold:
+            self.log("REFUSED: a hold is active; confirm DISCARD HOLD to power cycle/on.")
+            return False
+        if self.eff.get("power") != "ipmi":
+            self.log("Power control is '%s'; use power=ipmi for remote power-on." % self.eff.get("power"))
+            return False
+        pf = os.path.expanduser(self.eff.get("ipmi_passfile") or "")
+        if not (self.eff.get("ipmi_host") and self.eff.get("ipmi_user") and pf and os.path.isfile(pf)):
+            self.log("IPMI settings incomplete (check ipmi_host, ipmi_user, ipmi_passfile).")
+            return False
+        cmd = ["ipmitool"] + (self.eff.get("ipmi_opts") or "-I lanplus").split() + [
+            "-H", self.eff["ipmi_host"], "-U", self.eff["ipmi_user"], "-f", pf, "chassis", "power", "on"
+        ]
+        try:
+            p = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=20)
+        except (OSError, subprocess.TimeoutExpired) as e:
+            self.log("IPMI power on failed: %s" % e)
+            return False
+        if p.returncode == 0:
+            self.cold_cycled = False
+            self.cycle_boot_id = ""
+            self.log("IPMI chassis power ON sent to %s." % self.eff["ipmi_host"])
+            return True
+        self.log("IPMI error: %s" % (p.stderr or p.stdout).strip()[:80])
+        return False
+
+    def load_snapshot(
+        self,
+        path: str,
+        *,
+        _from_live_capture: bool = False,
+        _captured_boot_id: str = "",
+        _captured_ts: str = "",
+    ) -> bool:
+        if not getattr(self, "_in_init", False) and self._verify_owed():
+            self.log(self._verify_owed_replace_refusal())
+            return False
+        path = os.path.abspath(os.path.expanduser(path))
+        try:
+            info = cp.inspect_snapshot(path)
+        except (OSError, ValueError) as e:
+            self.log("Snapshot refused: %s" % e)
+            return False
+        self.snap_path = path
+        self.info = info
+        self.snap_sha = info["snap_sha"]
+        self.retired_snapshot_reason = ""
+        if _from_live_capture:
+            self.snap_fresh_capture = True
+            self.snap_captured_boot_id = (_captured_boot_id or "").strip()
+            self.snap_captured_ts = (_captured_ts or "").strip()
+            self.plan_already_completed = False
+        else:
+            ok_fc, fc_bid, fc_ts = self._match_fresh_cold_capture(path, self.snap_sha)
+            self.snap_fresh_capture = ok_fc
+            self.snap_captured_boot_id = fc_bid
+            self.snap_captured_ts = fc_ts
+        if self.red_unlocked:
+            ok_g_snap, _ = cp.check_green_complete_for_ext(info)
+            if not ok_g_snap:
+                self.red_unlocked = False
+                for g in cp.RED_GROUPS:
+                    self.groups.pop(g, None)
+        self.ext_fuses = cp.inspect_extended_fuses(info, include_red=self.red_unlocked)
+        if self.ext_fuses:
+            self.fuse_cursor = min(self.fuse_cursor, len(self.ext_fuses) - 1)
+        prev_gib = self.hbm_vram_gib
+        gib_updated = False
+        if not self._hbm_vram_manual:
+            gib_now = info["summary"].get("gib_now")
+            if gib_now in (64, 80):
+                self.hbm_vram_gib = float(gib_now)
+                self._hbm_vram_source = "from loaded snapshot current gib_now"
+                gib_updated = (self.hbm_vram_gib != prev_gib)
+        if gib_updated or self.hbm_report is not None or self.hbm_export_info is not None or self.hbm_error:
+            self.hbm_export_info = None
+            if self.hbm_has_inputs():
+                self.hbm_run_triage()
+            else:
+                self.hbm_report = None
+                self.hbm_report_lines = []
+                self.hbm_error = ""
+                self.hbm_scroll = 0
+        self.done_stages.add(1)
+        self.plan_synced = False
+        self._invalidate_preburn()
+        self.clear_verify_receipt()
+        self.recompute_preview()
+        if not getattr(self, "_in_init", False) and (self.preview or {}).get("state") != "noop":
+            self.plan_already_completed = False
+        csha = _canonical_snapshot_sha256(path)
+        dsha = _snapshot_die_id_sha256(path, info)
+        is_fresh = bool(_from_live_capture or self.snap_fresh_capture)
+        try:
+            ok_ab, why_ab = _call_with_supported_kwargs(
+                cp.check_plan_not_abandoned,
+                self.cimp, self.profile,
+                plan_sha256="", snapshot_sha256=self.snap_sha,
+                cfg=self.eff,
+                snapshot_canonical_sha256=csha,
+                snapshot_path=path,
+                card_label=self.card_label,
+                die_id_sha256=dsha,
+                allow_fresh_replan=is_fresh,
+                fresh_capture=is_fresh,
+                captured_boot_id=self.snap_captured_boot_id,
+                captured_ts=self.snap_captured_ts,
+            )
+        except _conflict_exc_types(self.cimp) as e:
+            self._record_bench_conflict(e)
+            ok_ab, why_ab = True, ""
+        except (OSError, ValueError) as e:
+            ok_ab = False
+            why_ab = (
+                "REFUSED: could not check retired/abandoned snapshot state (%s); "
+                "verify burnstate or capture a fresh cold snapshot via Stage 1 [R]." % e
+            )
+        if not ok_ab and str(why_ab or "").startswith("REFUSED: bench identity conflict"):
+            self._record_bench_conflict({"conflict": str(why_ab).strip()})
+            self.done_stages.discard(2)
+            self.done_stages.discard(3)
+            self.log("BENCH IDENTITY CONFLICT: %s" % str(why_ab).strip())
+            return True
+        if not ok_ab and not is_fresh:
+            self.retired_snapshot_reason = (why_ab or "Snapshot was retired/abandoned; run Stage 1 [R] fresh cold capture.").strip()
+            self.done_stages.discard(2)
+            self.done_stages.discard(3)
+            if not self._armed_or_cold_cycle_required() and not self._verify_owed():
+                self._clear_last_burn_record()
+            self.log("RETIRED SNAPSHOT: %s" % self.retired_snapshot_reason)
+            return True
+        self.log("Loaded cold snapshot %s (SM %d->%d, %d->%d GB, %d rows free)" % (
+            os.path.basename(path), info["summary"]["sm_now"], info["summary"]["sm_ceiling"],
+            info["summary"]["gib_now"], info["summary"]["gib_ceiling"], info["summary"]["ff_rows_free"]))
+        return True
+
+    def capture_live_snapshot(self, ext: bool = False) -> bool:
+        ok_pf, why_pf = self._check_local_bench_preflight(check_extended=True)
+        if not ok_pf:
+            self.log(why_pf)
+            return False
+        if self.hunt_alive():
+            self.log("REFUSED: hunt is active; cannot read cold snapshot during a hunt.")
+            return False
+        if self._controller_lock_busy():
+            self.log("REFUSED: controller bench lock busy (another cimp hunt or burn is active).")
+            return False
+        ok_pp, why_pp = self._check_partial_pending_not_owed()
+        if not ok_pp:
+            self.log(why_pp)
+            return False
+        if self.has_active_hold():
+            self.log(self._hold_refusal("cold-cycle (Stage 7 [C]) before reading a cold snapshot."))
+            return False
+        if self.window_consumed:
+            self.log(self._window_consumed_refusal("cold-cycle (Stage 7 [C]) before reading a cold snapshot."))
+            return False
+        if self.require_cold_cycle:
+            self.log("REFUSED: cold power cycle required (Stage 7 [C]) before reading a cold snapshot.")
+            return False
+        if self._verify_owed():
+            self.log(self._verify_owed_replace_refusal())
+            return False
+        ok_gate, why_gate, gate = self._enforce_bench_gate(
+            action="capture",
+            allow_cached=False,
+            require_reach=True,
+            check_owed=True,
+            check_armed=True,
+            check_verify=True,
+            check_suspect=True,
+            check_replan=False,
+            check_extended=True,
+            check_media_owed=False,
+        )
+        if not ok_gate:
+            self.log(why_gate)
+            return False
+        eff_live = gate.get("eff_live") or self.eff
+        live_macs = gate.get("live_macs") or []
+        ok_boot, why_boot = self._check_persisted_boot_unconsumed(cfg=eff_live, live_macs=live_macs)
+        if not ok_boot:
+            self.log(why_boot)
+            return False
+        out_dir = _profile_plans_dir(self.cimp, self.profile)
+        try:
+            os.makedirs(out_dir, mode=0o700, exist_ok=True)
+        except OSError:
+            pass
+        tag = "cold-ext" if ext else "cold"
+        out_path = os.path.join(out_dir, "%s-%s-%s.json" % (self.card_label, tag, time.strftime("%Y%m%dT%H%M%S")))
+        buf = io.StringIO()
+        try:
+            with redirect_stdout(buf):
+                saved = cp.capture_cold_snapshot(
+                    self.cimp, self.profile, eff_live, self.cards,
+                    card_label=self.card_label, label=tag, out_path=out_path, outdir=out_dir,
+                    ext=bool(ext),
+                )
+        except _conflict_exc_types(self.cimp) as e:
+            self._record_bench_conflict(e, live=True)
+            self.log(self._bench_conflict_refusal())
+            return False
+        except (SystemExit, subprocess.TimeoutExpired, OSError) as e:
+            self.log("Cold read failed: %s" % (_summarize_capture_error(str(e), 100) or type(e).__name__))
+            return False
+        cap_bid = read_bench_boot_id(self.cimp, self.profile, eff_live, self.cards, self.session_sshpass)
+        self._note_boot_id(cap_bid)
+        cap_ts = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+        if saved and os.path.isfile(saved):
+            try:
+                with _bench_locked(self.cimp, self.profile, cfg=eff_live, live_macs=live_macs):
+                    _call_with_supported_kwargs(
+                        cp.record_fresh_cold_capture,
+                        self.cimp, self.profile,
+                        snap_path=str(saved), boot_id=cap_bid, dsov=1,
+                        card_label=self.card_label, cfg=eff_live, live_macs=live_macs,
+                    )
+            except _conflict_exc_types(self.cimp) as e:
+                self._record_bench_conflict(e)
+                self.log(self._bench_conflict_refusal())
+                return False
+            except (SystemExit, OSError, ValueError):
+                pass
+        return self.load_snapshot(
+            saved, _from_live_capture=True, _captured_boot_id=cap_bid, _captured_ts=cap_ts,
+        )
+
+    # -- Stage 2 actions
+
+    def _plan_file_groups(self, plan_path: str = "") -> list[str]:
+        pp = plan_path or self.plan_path
+        if not pp or not os.path.isfile(pp):
+            return []
+        try:
+            pobj, _psha, _ = fc.load_json_sha(pp)
+            pl = fc.load_plan(pobj)
+            return list(pl.get("groups") or [])
+        except (OSError, ValueError):
+            return []
+
+    def _plan_file_media_keep_off(self, plan_path: str = "") -> dict[str, int]:
+        pp = plan_path or self.plan_path
+        if not pp or not os.path.isfile(pp):
+            return {}
+        try:
+            pobj, _psha, _ = fc.load_json_sha(pp)
+            pl = fc.load_plan(pobj)
+            mko = pl.get("media_keep_off")
+            return dict(mko) if isinstance(mko, dict) else {}
+        except (OSError, ValueError):
+            return {}
+
+    def _plan_file_media_sweep(self, plan_path: str = "") -> dict:
+        pp = plan_path or self.plan_path
+        if not pp or not os.path.isfile(pp):
+            return {}
+        try:
+            pobj, _psha, _ = fc.load_json_sha(pp)
+            pl = fc.load_plan(pobj)
+            ms = pl.get("media_sweep")
+            return dict(ms) if isinstance(ms, dict) else {}
+        except (OSError, ValueError):
+            return {}
+
+    def allowed_extended_groups(self, require_preburn_brief: bool = False) -> list[str]:
+        """Return sorted opt-in extended groups ONLY when checked in Stage 2 AND present in the locked plan
+        (and for Stage 6 burn, also present in the confirmed Pre-Burn Brief)."""
+        plan_groups = set(self._plan_file_groups())
+        checked = {g for g in cp.EXTENDED_GROUPS if self.groups.get(g)}
+        allowed = checked & plan_groups
+        if require_preburn_brief:
+            brief_groups = set((self.preburn_brief or {}).get("groups") or ())
+            allowed &= brief_groups
+        return sorted(allowed)
+
+    def selected_red_groups(self) -> list[str]:
+        if not self.red_unlocked:
+            return []
+        return sorted(g for g in cp.RED_GROUPS if self.groups.get(g))
+
+    def plan_targets_a100_devid(self, plan_path: str = "") -> bool:
+        pp = plan_path or self.plan_path
+        if not pp or not os.path.isfile(pp):
+            return False
+        try:
+            with open(pp, encoding="utf-8") as fh:
+                pl = json.load(fh)
+        except (OSError, ValueError):
+            return False
+        return cb._plan_devid_target(pl) == 0x20B5
+
+    def allowed_red_groups(self, require_preburn_brief: bool = False) -> list[str]:
+        """Return sorted Red opt-in groups ONLY when unlocked + checked in Stage 2 AND present in locked plan."""
+        if not self.red_unlocked:
+            return []
+        plan_groups = set(self._plan_file_groups())
+        checked = {g for g in cp.RED_GROUPS if self.groups.get(g)}
+        allowed = checked & plan_groups
+        if require_preburn_brief:
+            brief_groups = set((self.preburn_brief or {}).get("groups") or ())
+            allowed &= brief_groups
+        return sorted(allowed)
+
+    def allowed_optin_groups(self, require_preburn_brief: bool = False) -> list[str]:
+        """Return combined sorted Yellow + Red opt-in groups authorized for check/arm-check/burn/verify."""
+        return sorted(
+            set(self.allowed_extended_groups(require_preburn_brief=require_preburn_brief))
+            | set(self.allowed_red_groups(require_preburn_brief=require_preburn_brief))
+        )
+
+    def selected_media_keep_off(self, require_preburn_brief: bool = False) -> dict[str, int]:
+        """Return verified media_keep_off dict for allowed media groups matching Stage 2, locked plan (and brief)."""
+        allowed = set(self.allowed_extended_groups(require_preburn_brief=require_preburn_brief))
+        plan_mko = self._plan_file_media_keep_off()
+        brief_mko = (self.preburn_brief or {}).get("media_keep_off") if require_preburn_brief else None
+        out: dict[str, int] = {}
+        for g in cp.MEDIA_GROUPS:
+            if g not in allowed:
+                continue
+            val = self.media_keep_off.get(g)
+            if val is None or plan_mko.get(g) != val:
+                continue
+            if require_preburn_brief and (not isinstance(brief_mko, dict) or brief_mko.get(g) != val):
+                continue
+            out[g] = val
+        return out
+
+    def selected_media_sweep_path(self, require_preburn_brief: bool = False) -> str:
+        """Return verified media_sweep_path when allowed media groups match Stage 2, locked plan (and brief)."""
+        allowed = set(self.allowed_extended_groups(require_preburn_brief=require_preburn_brief))
+        if not any(g in allowed for g in cp.MEDIA_GROUPS):
+            return ""
+        p = (self.media_sweep_path or "").strip()
+        if not p or not os.path.isfile(p):
+            return ""
+        plan_ms = self._plan_file_media_sweep()
+        want_sha = str(plan_ms.get("sha256") or "").lower()
+        if not want_sha:
+            return ""
+        try:
+            got_sha = fc.sha256_file(p).lower()
+        except OSError:
+            return ""
+        if got_sha != want_sha:
+            return ""
+        if require_preburn_brief:
+            brief_ms = (self.preburn_brief or {}).get("media_sweep")
+            if not isinstance(brief_ms, dict) or str(brief_ms.get("sha256") or "").lower() != got_sha:
+                return ""
+        return p
+
+    def _active_media_keep_off(self) -> dict[str, int] | None:
+        mko = {g: self.media_keep_off[g] for g in cp.MEDIA_GROUPS if self.groups.get(g) and g in self.media_keep_off}
+        return mko or None
+
+    def _active_media_sweep_path(self) -> str | None:
+        if any(self.groups.get(g) for g in cp.MEDIA_GROUPS) and (self.media_sweep_path or "").strip():
+            return self.media_sweep_path.strip()
+        return None
+
+    def toggle_fuse_at_cursor(self, confirm_token: str = "", media_keep_off_val=None,
+                              media_sweep_path: str = "") -> tuple[bool, str]:
+        if not self.ext_fuses:
+            return False, "Load or capture a cold snapshot first."
+        item = self.ext_fuses[self.fuse_cursor]
+        key = item["key"]
+        if not item["burnable"]:
+            msg = "%s is LOCKED: %s" % (item["label"], item["lock_reason"])
+            self.log(msg)
+            return False, msg
+        turning_on = not self.groups.get(key, False)
+        if item.get("tier") == "red":
+            if not self.red_unlocked:
+                msg = "%s is LOCKED: unlock Red tier first via [R]" % item["label"]
+                self.log(msg)
+                return False, msg
+            if turning_on:
+                ok_g, pending_g = cp.check_green_complete_for_ext(self.info)
+                if not ok_g:
+                    msg = "Red group %s requires Green complete first (%s)" % (item["label"], ", ".join(pending_g[:3]))
+                    self.log(msg)
+                    return False, msg
+                # Separate post-Green pass: clear Core 3 checkboxes automatically so Red previews cleanly
+                for g in cp.PROVEN_GROUPS:
+                    self.groups[g] = False
+            self.groups[key] = turning_on
+            self.recompute_preview()
+            self.plan_synced = False
+            self._invalidate_preburn()
+            msg = "Red %s toggled %s" % (item["label"], "ON" if turning_on else "OFF")
+            self.log(msg)
+            return True, msg
+        if turning_on and item.get("opt_in"):
+            want_tok = key.upper()
+            if (confirm_token or "").strip() != want_tok:
+                msg = "Opt-in %s requires typed uppercase confirmation %s (cancelled)" % (item["label"], want_tok)
+                self.log(msg)
+                return False, msg
+            if key in cp.MEDIA_GROUPS:
+                ms_cand = (media_sweep_path or self.media_sweep_path or "").strip()
+                if not ms_cand:
+                    msg = (
+                        "Opt-in %s requires a ga100-media-sweep-v1 JSON sweep file "
+                        "(defect state cannot be read before burning; cancelled)"
+                    ) % item["label"]
+                    self.log(msg)
+                    return False, msg
+                ms_abs = os.path.abspath(os.path.expanduser(ms_cand))
+                media_after = sorted({g for g in cp.MEDIA_GROUPS if self.groups.get(g)} | {key})
+                try:
+                    exp_die_id = fc.snap_die_id(self.info["snap"]) if (self.info and "snap" in self.info) else None
+                    sweep_info = vb.load_media_sweep(
+                        ms_abs, media_after,
+                        expected_die_id=exp_die_id,
+                        expected_snap_sha256=(self.snap_sha or None),
+                        expected_snap_utc=(self.info.get("snap") if isinstance(self.info, dict) else None),
+                    )
+                except (OSError, ValueError, fc.PlanError) as e:
+                    msg = "Opt-in %s refused (invalid --media-sweep): %s" % (item["label"], e)
+                    self.log(msg)
+                    return False, msg
+                if media_keep_off_val is None or (isinstance(media_keep_off_val, str) and not media_keep_off_val.strip()):
+                    msg = (
+                        "Opt-in %s requires explicit media_keep_off from a volatile functional sweep "
+                        "(defect state cannot be read before burning; cancelled)"
+                    ) % item["label"]
+                    self.log(msg)
+                    return False, msg
+                try:
+                    parsed = cp.parse_media_keep_off_value(key, media_keep_off_val)
+                except ValueError as e:
+                    msg = "Opt-in %s refused: %s" % (item["label"], e)
+                    self.log(msg)
+                    return False, msg
+                expect_mask = sweep_info["nvdec_mask"] if key == "nvdec" else sweep_info["nvjpg_ofa"]
+                if parsed != expect_mask:
+                    msg = (
+                        "Opt-in %s refused: media_keep_off.%s=%r does not match sweep file value %r"
+                        % (item["label"], key, parsed, expect_mask)
+                    )
+                    self.log(msg)
+                    return False, msg
+                # Ensure any previously selected media group mask also matches this sweep file
+                for prev_mg, prev_val in self.media_keep_off.items():
+                    if prev_mg == key or not self.groups.get(prev_mg):
+                        continue
+                    prev_exp = sweep_info["nvdec_mask"] if prev_mg == "nvdec" else sweep_info["nvjpg_ofa"]
+                    if prev_val != prev_exp:
+                        msg = (
+                            "Opt-in %s refused: sweep file %s mask %r does not match active media_keep_off.%s=%r"
+                            % (item["label"], prev_mg, prev_exp, prev_mg, prev_val)
+                        )
+                        self.log(msg)
+                        return False, msg
+                self.media_keep_off[key] = parsed
+                self.media_sweep_path = ms_abs
+        elif not turning_on:
+            self.media_keep_off.pop(key, None)
+            if not any(self.groups.get(g) for g in cp.MEDIA_GROUPS if g != key):
+                self.media_sweep_path = ""
+
+        self.groups[key] = turning_on
+        self.recompute_preview()
+        self.plan_synced = False
+        self._invalidate_preburn()
+        state = "ON" if self.groups[key] else "OFF"
+        core_still_on = any(self.groups.get(g) for g in cp.PROVEN_GROUPS)
+        if self.groups[key] and item.get("opt_in") and item.get("live_regs_ok") is False:
+            msg = "%s enabled (requires Stage 1 [E] --ext fresh cold read before locking plan)" % item["label"]
+        elif self.groups[key] and item.get("opt_in") and core_still_on:
+            if key in self.media_keep_off:
+                sw_bn = os.path.basename(self.media_sweep_path) or "-"
+                mv_s = ("%#04x" % self.media_keep_off[key]) if key == "nvdec" else str(self.media_keep_off[key])
+                msg = (
+                    "%s toggled ON (media_keep_off.%s=%s from %s) - NOTE: extended groups are a separate "
+                    "post-Green pass; uncheck Core 3 groups before locking."
+                ) % (item["label"], key, mv_s, sw_bn)
+            else:
+                msg = (
+                    "%s toggled ON - NOTE: extended groups are a separate post-Green pass; "
+                    "uncheck Core 3 groups before locking."
+                ) % item["label"]
+        elif self.groups[key] and key in self.media_keep_off:
+            sw_bn = os.path.basename(self.media_sweep_path) or "-"
+            msg = ("%s ON (media record %s). The engines are checked after the burn: Stage 7 [V], a decode test, "
+                   "then [K] MEDIA OK." % (item["label"], sw_bn))
+        else:
+            msg = "%s toggled %s" % (item["label"], state)
+        self.log(msg)
+        return True, msg
+
+    def select_all_green(self) -> None:
+        for g in cp.PROVEN_GROUPS:
+            self.groups[g] = True
+        for g in cp.EXTENDED_GROUPS:
+            self.groups[g] = False
+        for g in cp.RED_GROUPS:
+            if g in self.groups:
+                self.groups[g] = False
+        self.media_keep_off.clear()
+        self.media_sweep_path = ""
+        self.plan_synced = False
+        self._invalidate_preburn()
+        self.recompute_preview()
+        self.log("Selected Core 3 green unlock groups (Compute, Memory, PCIe); opt-in MIG/media cleared for separate pass.")
+
+    def yellow_all_ready(self) -> tuple[bool, str]:
+        """[Y] precondition: a cold --ext snapshot is loaded, every Green field is at target, all 3 Yellow groups are offered."""
+        if not self.info or not self.ext_fuses:
+            return False, "All Yellow: load or capture a cold snapshot first (Stage 1 [E] --ext read)."
+        ok_g, pending = cp.check_green_complete_for_ext(self.info)
+        if not ok_g:
+            return False, "All Yellow is for a Green-complete card; Green still pending: %s" % "; ".join(pending[:3])
+        items = {it["key"]: it for it in self.ext_fuses if it.get("key") in cp.EXTENDED_GROUPS}
+        for g in cp.EXTENDED_GROUPS:
+            it = items.get(g)
+            if not it or not it.get("burnable"):
+                why = (it or {}).get("lock_reason") or "not offered for this card"
+                return False, "All Yellow: %s is not available (%s)" % ((it or {}).get("label", g), why)
+            if it.get("live_regs_ok") is False:
+                return False, "All Yellow needs a fresh Stage 1 [E] --ext cold read (live MIG/media registers missing)."
+        if not self.snap_path or not os.path.isfile(self.snap_path):
+            return False, "All Yellow: the loaded snapshot file is missing; capture again with Stage 1 [E]."
+        return True, ""
+
+    def default_media_sweep_path(self) -> str:
+        """Sweep record path for [Y]: <snapshot-stem>-media-sweep.json next to the loaded snapshot."""
+        stem = os.path.splitext(os.path.basename(self.snap_path))[0]
+        return os.path.join(os.path.dirname(os.path.abspath(self.snap_path)), stem + "-media-sweep.json")
+
+    def media_mask_from_record(self, media_sweep_path: str, key: str) -> tuple[bool, object]:
+        """Validate the media record for the loaded snapshot and return the keep-off value for one media group."""
+        ms_abs = os.path.abspath(os.path.expanduser(media_sweep_path or ""))
+        media_after = sorted({g for g in cp.MEDIA_GROUPS if self.groups.get(g)} | {key})
+        try:
+            info = vb.load_media_sweep(
+                ms_abs, media_after,
+                expected_die_id=fc.snap_die_id(self.info["snap"]),
+                expected_snap_sha256=(self.snap_sha or None),
+                expected_snap_utc=self.info.get("snap"),
+            )
+        except (OSError, ValueError, fc.PlanError, KeyError, TypeError) as e:
+            return False, "%s refused: media record %s is not valid for this snapshot: %s" % (
+                key, os.path.basename(ms_abs), e)
+        return True, int(info["nvdec_mask"] if key == "nvdec" else info["nvjpg_ofa"])
+
+    def enable_all_yellow(self, media_sweep_path: str) -> tuple[bool, str]:
+        """Turn on MIG/SYS_PIPE, NVDEC and NVJPG/OFA together from one validated sweep record (masks taken from it)."""
+        ok, why = self.yellow_all_ready()
+        if not ok:
+            self.log(why)
+            return False, why
+        ms_abs = os.path.abspath(os.path.expanduser(media_sweep_path or ""))
+        try:
+            exp_die_id = fc.snap_die_id(self.info["snap"])
+            sweep_info = vb.load_media_sweep(
+                ms_abs, sorted(cp.MEDIA_GROUPS),
+                expected_die_id=exp_die_id,
+                expected_snap_sha256=(self.snap_sha or None),
+                expected_snap_utc=self.info.get("snap"),
+            )
+        except (OSError, ValueError, fc.PlanError) as e:
+            msg = "All Yellow refused: sweep record %s is not valid for this snapshot: %s" % (os.path.basename(ms_abs), e)
+            self.log(msg)
+            return False, msg
+        for g in cp.PROVEN_GROUPS:
+            self.groups[g] = False
+        for g in cp.RED_GROUPS:
+            if g in self.groups:
+                self.groups[g] = False
+        for g in cp.EXTENDED_GROUPS:
+            self.groups[g] = True
+        self.media_keep_off = {
+            "nvdec": int(sweep_info["nvdec_mask"]),
+            "nvjpg_ofa": int(sweep_info["nvjpg_ofa"]),
+        }
+        self.media_sweep_path = ms_abs
+        self.recompute_preview()
+        self.plan_synced = False
+        self._invalidate_preburn()
+        msg = ("All Yellow ON: MIG/SYS_PIPE, NVDEC and NVJPG/OFA (media record %s). Press [Enter] to lock the plan; "
+               "the engines are checked after the burn ([V], a decode test, [K] MEDIA OK)." % os.path.basename(ms_abs))
+        self.log(msg)
+        return True, msg
+
+    def red_unlock_ready(self) -> tuple[bool, str]:
+        """Red tier precondition: a cold snapshot is loaded and Green (compute/memory/pcie) is complete."""
+        if not self.info or not self.ext_fuses:
+            return False, "Red tier: load or capture a cold snapshot first (Stage 1)."
+        ok_g, pending = cp.check_green_complete_for_ext(self.info)
+        if not ok_g:
+            return False, "Red tier is locked until Green (compute/memory/pcie) is complete: %s" % "; ".join(pending[:3])
+        return True, ""
+
+    def unlock_red(self, confirm_token: str = "") -> tuple[bool, str]:
+        """Unlock Stage 2 Red opt-in items (all OFF by default) once Green is complete (zero typed ceremony)."""
+        ok, why = self.red_unlock_ready()
+        if not ok:
+            self.log(why)
+            return False, why
+        self.red_unlocked = True
+        for g in cp.RED_GROUPS:
+            self.groups.setdefault(g, False)
+        self.ext_fuses = cp.inspect_extended_fuses(self.info, include_red=True)
+        if self.ext_fuses:
+            self.fuse_cursor = min(self.fuse_cursor, len(self.ext_fuses) - 1)
+        self.recompute_preview()
+        msg = "RED tier unlocked (all Red FF + column items start OFF; Space toggles, [R] applies A100 preset)."
+        self.log(msg)
+        return True, msg
+
+    def enable_red_a100_preset(self, include_nvlink: bool = False, include_opengl: bool = False) -> tuple[bool, str]:
+        """Select the full Red A100 conversion preset (speed_select, reconfig, col_fp64, col_ecc, col_row_remap, a100_devid)."""
+        if not self.red_unlocked:
+            msg = "Red A100 preset requires unlocking Red tier first (press [R])."
+            self.log(msg)
+            return False, msg
+        ok, why = self.red_unlock_ready()
+        if not ok:
+            self.log(why)
+            return False, why
+        for g in cp.PROVEN_GROUPS:
+            self.groups[g] = False
+        for g in cp.EXTENDED_GROUPS:
+            self.groups[g] = False
+        self.media_keep_off.clear()
+        self.media_sweep_path = ""
+        preset = {"speed_select", "reconfig", "col_fp64", "col_ecc", "col_row_remap", "a100_devid"}
+        if include_nvlink:
+            preset.add("nvlink")
+        if include_opengl:
+            preset.add("col_opengl")
+        for g in cp.RED_GROUPS:
+            self.groups[g] = (g in preset)
+        self.plan_synced = False
+        self._invalidate_preburn()
+        self.recompute_preview()
+        msg = "RED A100 preset selected (%s); press [Enter] to lock plan -> Stage 3." % ", ".join(sorted(preset))
+        self.log(msg)
+        return True, msg
+
+    def recompute_preview(self) -> dict | None:
+        if not self.info:
+            self.preview = None
+            return None
+        red_sel = self.selected_red_groups()
+        self.preview = cp.preview_plan_for_groups(
+            self.info, self.groups,
+            media_keep_off=self._active_media_keep_off(),
+            media_sweep_path=self._active_media_sweep_path(),
+            allow_red_groups=red_sel or None,
+            devid_target=self.devid_target,
+            include_devidb=self.include_devidb,
+        )
+        return self.preview
+
+    # -- Stage 3 actions
+
+    def lock_plan_and_brief(self, sync_bench: bool = False) -> bool:
+        if self._refresh_bench_conflict():
+            self.log(self._bench_conflict_refusal())
+            return False
+        ok_pp, why_pp = self._check_partial_pending_not_owed()
+        if not ok_pp:
+            self.log(why_pp)
+            return False
+        if self._verify_owed():
+            self.log(self._verify_owed_replace_refusal())
+            return False
+        ok_mf, why_mf = self._check_media_functional_not_owed()
+        if not ok_mf:
+            self.log(why_mf)
+            return False
+        if not self.info:
+            self.log("Load a cold snapshot before locking a plan.")
+            return False
+        if sync_bench and self.hunt_alive():
+            self.log("REFUSED: hunt is active; cannot sync plan to bench mid-hunt.")
+            return False
+        if sync_bench and self._controller_lock_busy():
+            self.log("REFUSED: controller bench lock busy (another cimp hunt or burn is active).")
+            return False
+        prev = self.recompute_preview()
+        if not prev or prev["state"] != "ok" or not prev["plan_bytes"]:
+            self.log("Cannot lock plan: %s" % (prev["detail"] if prev else "no preview"))
+            return False
+        cand_plan_sha = hashlib.sha256(prev["plan_bytes"]).hexdigest().lower()
+        cand_snap_sha = (self.info.get("snap_sha") or self.snap_sha or "").strip().lower()
+        cand_die_sha = _snapshot_die_id_sha256(self.snap_path, self.info)
+        replans_before = self._get_replan_required(die_id_sha256=cand_die_sha)
+        ok_abp, why_abp = self._check_plan_not_abandoned(
+            plan_sha=cand_plan_sha, snap_sha=cand_snap_sha, snap_path=self.snap_path,
+            require_cleared_replan=False,
+        )
+        if not ok_abp:
+            self.log(why_abp)
+            return False
+        if replans_before:
+            # Must come from a fresh Stage 1 [R] cold capture on a new boot (loading from disk via [L] cannot bypass)
+            if not self.snap_fresh_capture:
+                ok_fc, fc_bid, fc_ts = self._match_fresh_cold_capture(self.snap_path, cand_snap_sha)
+                if ok_fc:
+                    self.snap_fresh_capture = True
+                    self.snap_captured_boot_id = fc_bid
+                    self.snap_captured_ts = fc_ts
+            ab_bids = {str(rp.get("burn_boot_id") or "").strip() for rp in replans_before if str(rp.get("burn_boot_id") or "").strip()}
+            if not self.snap_fresh_capture or (ab_bids and self.snap_captured_boot_id and self.snap_captured_boot_id in ab_bids):
+                self.log(self._format_replan_block_msg(replans_before, want_die=cand_die_sha))
+                return False
+        sync_live_macs: list[str] = []
+        if sync_bench:
+            ok_gate, why_gate, gate = self._enforce_bench_gate(
+                action="sync-plan",
+                allow_cached=False,
+                require_reach=True,
+                check_owed=True,
+                check_armed=True,
+                check_verify=True,
+                check_suspect=True,
+                check_replan=False,
+                check_extended=True,
+                plan_sha=cand_plan_sha,
+                snap_sha=cand_snap_sha,
+                snap_path=self.snap_path,
+            )
+            if not ok_gate:
+                self.log(why_gate)
+                return False
+            sync_live_macs = gate.get("live_macs") or []
+        old_plan_sha = self.plan_sha
+        self._invalidate_preburn()
+        self.clear_verify_receipt()
+        out_dir = self.card_cfg.get("plan_local") or os.path.dirname(self.snap_path)
+        out_path = self.plan_path or os.path.join(out_dir, "%s-plan.json" % self.card_label)
+        if os.path.abspath(out_path) == os.path.abspath(self.snap_path):
+            out_path = os.path.join(out_dir, "%s-plan.json" % self.card_label)
+
+        # Write to candidate file first; only atomically replace out_path after cmd_check passes
+        cand_path = out_path + ".candidate"
+        cp._write_private_bytes(cand_path, prev["plan_bytes"], mode=0o600)
+        allow_ext = sorted(g for g in cp.EXTENDED_GROUPS if self.groups.get(g))
+        allow_red = self.selected_red_groups()
+        active_mko = self._active_media_keep_off() or {}
+        active_ms = self._active_media_sweep_path()
+        check_lines = []
+        rc = vb.cmd_check(
+            argparse.Namespace(
+                plan=cand_path,
+                snapshot=self.snap_path,
+                allow_group=allow_ext + allow_red,
+                media_keep_off_nvdec=active_mko.get("nvdec"),
+                media_keep_off_nvjpg_ofa=active_mko.get("nvjpg_ofa"),
+                media_sweep=active_ms,
+            ),
+            log=check_lines.append,
+        )
+        if rc != 0:
+            try:
+                os.unlink(cand_path)
+            except OSError:
+                pass
+            self.log("Cross-check FAILED: %s" % (check_lines[-1] if check_lines else "rc=%d" % rc))
+            return False
+        bak_path = _backup_existing_plan_safe(out_path, prev["plan_bytes"])
+        os.replace(cand_path, out_path)
+        os.chmod(out_path, 0o600)
+
+        self.plan_path = out_path
+        self.plan_sha = fc.sha256_file(out_path)
+        self.snap_sha = self.info["snap_sha"]
+        rdir = self.card_cfg.get("plan_remote") or os.path.join(self.eff["bench_dir"], "plans", self.card_label)
+        try:
+            reg = cp.register_card_plan(
+                self.cimp, self.profile, self.eff, self.card_label, self.info,
+                self.snap_path, self.plan_path, self.plan_sha,
+                plan_remote=rdir, sync_bench=sync_bench,
+                media_sweep_path=active_ms or "",
+            )
+        except (SystemExit, subprocess.TimeoutExpired, OSError) as e:
+            self.log("Register/sync failed: %s" % str(e).splitlines()[0][:100])
+            return False
+        self.plan_synced = bool(reg.get("synced_bench"))
+        self.reload_profile()
+
+        brief = cp.build_brief_dict(
+            "ok", self.info, self.snap_path, self.plan_path, prev["plan"], prev["check"],
+            self.plan_sha, self.groups, crosscheck_ok=True, registered=reg, card=self.card_label,
+            eff=self.eff, media_sweep_path=active_ms,
+        )
+        brief["repo_head"] = cb._git_head(REPO)
+        self.prehunt_brief = brief
+        self.prehunt_paths = cp.write_verification_brief(
+            brief, os.path.dirname(self.plan_path), stage="prehunt", card=self.card_label, eff=self.eff,
+        )
+        self.done_stages.update({2, 3})
+        if replans_before:
+            try:
+                use_lm = sync_live_macs or (self._last_live_macs or None)
+                with _bench_locked(self.cimp, self.profile, cfg=self.eff, live_macs=use_lm):
+                    cleared_rp = bool(_call_with_supported_kwargs(
+                        cp.clear_replan_required_for_new_plan,
+                        self.cimp, self.profile,
+                        new_plan_sha256=self.plan_sha, new_snapshot_sha256=self.snap_sha,
+                        card_label=self.card_label, cfg=self.eff,
+                        new_snapshot_canonical_sha256=_canonical_snapshot_sha256(self.snap_path),
+                        new_snapshot_path=self.snap_path,
+                        die_id_sha256=_snapshot_die_id_sha256(self.snap_path, self.info),
+                        fresh_capture=bool(self.snap_fresh_capture),
+                        captured_boot_id=self.snap_captured_boot_id,
+                        captured_ts=self.snap_captured_ts,
+                        live_macs=use_lm,
+                    ))
+            except _conflict_exc_types(self.cimp) as e:
+                self._record_bench_conflict(e)
+                self.log(self._bench_conflict_refusal())
+                return False
+            except (SystemExit, OSError, ValueError) as e:
+                self.log("REFUSED: could not clear replan_required: %s" % e)
+                return False
+            if not cleared_rp and self._replan_required_active():
+                self.log(
+                    "REFUSED: replan_required not cleared (requires a fresh Stage 1 [R] cold capture on a new boot)."
+                )
+                return False
+        if (
+            (old_plan_sha and self.plan_sha != old_plan_sha)
+            or bool(bak_path)
+            or "STILL ARMED" in self.burn_note
+            or "STILL ARMED" in self.persisted_burn_note
+            or "CONSERVATIVE ARMED HOLD" in self.burn_note
+            or "CONSERVATIVE ARMED HOLD" in self.persisted_burn_note
+        ):
+            self._clear_last_burn_record()
+        self.retired_snapshot_reason = ""
+        self.plan_already_completed = False
+        bak_note = (" (prev backed up to %s)" % os.path.basename(bak_path)) if bak_path else ""
+        self.log("Plan locked (%d rows, sha %s...) & pre-hunt brief written%s%s." % (
+            len(prev["plan"]["records"]), self.plan_sha[:12],
+            " + synced to bench" if self.plan_synced else "",
+            bak_note))
+        return True
+
+    # -- Stage 4 actions
+
+    def start_hunt(self, discard_hold: bool = False, check_locks: bool = True, check_remote_plan: bool = True) -> bool:
+        mode = HUNT_MODES[self.hunt_mode_idx]
+        if mode["key"] == "watch":
+            self.log("Watch-only mode active on %s." % self.cimp.abs_log_dir(self.eff))
+            return True
+        ok_pf, why_pf = self._check_local_bench_preflight(check_extended=True)
+        if not ok_pf:
+            self.log(why_pf)
+            return False
+        if self.hunt_alive():
+            self.log("REFUSED: hunt already running (pid %d)." % self.hunt_proc.pid)
+            return False
+        if self._controller_lock_busy():
+            self.log("REFUSED: controller bench lock busy (another cimp hunt or burn is active).")
+            return False
+        if self._armed_or_cold_cycle_required():
+            self.log(self._no_cold_advice(
+                "REFUSED: controller was armed/burned; run Stage 7 [C] cold power cycle before starting a new hunt."))
+            return False
+        ok_v, why_v = self._check_verify_not_owed()
+        if not ok_v:
+            self.log(why_v)
+            return False
+        ok_pp, why_pp = self._check_partial_pending_not_owed()
+        if not ok_pp:
+            self.log(why_pp)
+            return False
+        ok_s, why_s = self._check_not_suspect()
+        if not ok_s:
+            self.log(why_s)
+            return False
+        ok_mf, why_mf = self._check_media_functional_not_owed()
+        if not ok_mf:
+            self.log(why_mf)
+            return False
+        ok_abp, why_abp = self._check_plan_not_abandoned()
+        if not ok_abp:
+            self.log(why_abp)
+            return False
+        if self.plan_already_completed:
+            self.log(
+                "REFUSED: plan already verified COMPLETE on silicon; "
+                "capture a fresh cold snapshot in Stage 1 [R] before starting a new hunt."
+            )
+            return False
+        if self.has_active_hold() and not discard_hold:
+            self.log("REFUSED: a hold is active; confirm DISCARD HOLD before launching a new hunt.")
+            return False
+        if self.hunt_plan_custom:
+            ok_hp, err_hp = self.validate_hunt_plan()
+            if not ok_hp:
+                self.log("REFUSED: %s" % err_hp)
+                return False
+        ok_gate, why_gate, _gate = self._enforce_bench_gate(
+            action="hunt",
+            allow_cached=False,
+            require_reach=True,
+            check_owed=True,
+            check_armed=True,
+            check_verify=True,
+            check_suspect=True,
+            check_replan=True,
+            check_extended=True,
+            plan_sha=self.plan_sha,
+            snap_sha=self.snap_sha,
+            snap_path=self.snap_path,
+        )
+        if not ok_gate:
+            self.log(why_gate)
+            return False
+        if check_locks:
+            ok_lk, why_lk = probe_bench_locks_free(self.cimp, self.profile, self.eff, self.cards, self.session_sshpass)
+            if not ok_lk:
+                self.log("REFUSED: %s" % why_lk)
+                return False
+        if check_remote_plan and self.card_cfg.get("plan_files"):
+            ok_rp, why_rp = check_remote_plan_shas(
+                self.cimp, self.profile, self.eff, self.cards, self.card_cfg,
+                self.plan_path, self.snap_path, self.plan_sha, self.snap_sha, self.session_sshpass,
+            )
+            if not ok_rp:
+                self.log("REFUSED: %s" % why_rp)
+                return False
+
+        # Verify custom hunt plan TRACE matches probe-off toggle
+        if self.hunt_plan_custom:
+            has_trace, desc = self.effective_hunt_plan_info()
+            if has_trace and not self.trace_probe_on:
+                self.log(
+                    "REFUSED: custom plan enables TRACE=1 (%s); TRACE/PROBE-ON is for calibration sessions - "
+                    "toggle [T] on if probe lead is attached." % desc
+                )
+                return False
+
+        stamp = time.strftime("%Y%m%dT%H%M%S")
+        base_log = self.cimp.abs_log_dir(self.eff)
+        if self.hunt_plan_custom:
+            stem = os.path.splitext(os.path.basename(self.hunt_plan_custom))[0]
+            safe_stem = re.sub(r"[^A-Za-z0-9._-]+", "_", stem).strip("_")[:24] or "plan"
+            run_name = "aio-custom-%s-%s" % (safe_stem, stamp)
+            mode_tag = "custom (%s)" % os.path.basename(self.hunt_plan_custom)
+        else:
+            run_name = "aio-%s-%s" % (mode["key"], stamp)
+            mode_tag = mode["key"]
+        run_dir = os.path.join(base_log, run_name)
+        os.makedirs(run_dir, mode=0o700, exist_ok=True)
+        plan_file = self.hunt_plan_custom
+        cimp_bin = os.path.join(REPO, "cimp")
+        if not plan_file:
+            plan_file = os.path.join(run_dir, "hunt-plan-%s.json" % mode["key"])
+            gen_args = [sys.executable, os.path.join(TOOLS, "hunter", "goldilocks_hunt.py")] + list(mode["args"])
+            if self.trace_probe_on:
+                gen_args.append("--trace")
+            gen_args += ["--out", plan_file]
+            p = subprocess.run(gen_args, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=30)
+            if p.returncode != 0:
+                self.log("Hunt plan build failed: %s" % (p.stderr or p.stdout).strip()[:90])
+                return False
+
+        env = dict(os.environ)
+        env["NO_ON_HOLD"] = "1"  # Hard invariant: hunting never burns
+        if self.trace_probe_on:
+            env["TRACE"] = "1"
+        else:
+            env.pop("TRACE", None)
+        if self.eff.get("ssh_auth") == "password":
+            pw = self.session_sshpass or self.cimp.ssh_password(self.profile) or ""
+            if pw:
+                env["CIMP_SSH_PASSWORD"] = pw
+                env["SSHPASS"] = pw
+        else:
+            env.pop("SSHPASS", None)
+
+        cmd = [
+            cimp_bin, "--profile", self.profile, "hunt", "run", plan_file,
+            "--card", self.card_label, "--execute", "--log-dir", run_dir,
+        ]
+        # Use .out (never .log) so queue globs cannot confuse launcher output with runner logs (B3)
+        log_out = os.path.join(run_dir, "cimp-ui-launcher.out")
+        fh = open(log_out, "a", encoding="utf-8")
+        try:
+            self.hunt_proc = subprocess.Popen(
+                cmd, stdin=subprocess.DEVNULL, stdout=fh, stderr=subprocess.STDOUT,
+                env=env, start_new_session=True,
+            )
+        except OSError as e:
+            fh.close()
+            self.log("Failed to launch hunt: %s" % e)
+            return False
+        fh.close()
+        try:
+            pid_meta = {
+                "pid": self.hunt_proc.pid,
+                "starttime": _read_proc_starttime(self.hunt_proc.pid),
+                "boot_id": _read_local_boot_id(),
+            }
+            cp._write_private_bytes(
+                os.path.join(run_dir, "cimp-ui-launcher.pid"),
+                (json.dumps(pid_meta, sort_keys=True) + "\n").encode("utf-8"),
+                mode=0o600,
+            )
+        except OSError:
+            pass
+
+        # Reset all hold/pre-burn/arm-check latches cleanly for the new hunt session
+        self.hunt_log_dir = run_dir
+        self.hunt_stop_file = os.path.join(run_dir, "STOP")
+        self.detached_hunt_run_dir = ""
+        self.detached_hunt_pid = None
+        self._detached_hunt_starttime = None
+        self._detached_hunt_boot_id = ""
+        self._adopted_hunt_run_dir = ""
+        self._adopted_hunt_t = 0.0
+        self.last_hunt_rc = None
+        self.last_hunt_summary = ""
+        self._hunt_exit_reported = False
+        self.goldilocks_seen = False
+        self._auto_advanced_hold = False
+        self.live_temp_hold_optin = False
+        self.arm_check_ok = None
+        self.cold_cycled = False
+        self.cycle_boot_id = ""
+        self.session_start_t = time.time() - 1.0
+        self._invalidate_preburn()
+        self._init_watch()
+        self.log("Started %s hunt (pid %d, NO_ON_HOLD=1, %s) -> %s" % (
+            mode_tag, self.hunt_proc.pid,
+            "TRACE/PROBE-ON" if self.trace_probe_on else "PROBE-OFF",
+            os.path.basename(run_dir)))
+        return True
+
+    def pause_hunt_graceful(self) -> None:
+        """Write STOP file so a managed or detached hunter finishes the current boot and parks cleanly."""
+        stop_target = self.hunt_stop_file
+        if not stop_target and self.detached_hunt_run_dir:
+            stop_target = os.path.join(self.detached_hunt_run_dir, "STOP")
+        if not stop_target and self.watch is not None and self.watch_snap.get("run"):
+            cand_dir = os.path.join(self.watch.o.get("log_dir", ""), str(self.watch_snap["run"]))
+            if os.path.isdir(cand_dir):
+                stop_target = os.path.join(cand_dir, "STOP")
+            elif os.path.isdir(self.watch.o.get("log_dir", "")) and os.path.isfile(
+                os.path.join(self.watch.o.get("log_dir", ""), "run.log")
+            ):
+                stop_target = os.path.join(self.watch.o.get("log_dir", ""), "STOP")
+        if stop_target:
+            try:
+                with open(stop_target, "w") as f:
+                    f.write("stop requested from cimp ui at %s\n" % time.strftime("%Y-%m-%dT%H:%M:%S"))
+                self.log("STOP written (%s): hunter will stop cleanly after this boot." % _display_path(stop_target))
+            except OSError as e:
+                self.log("Could not write STOP file: %s" % e)
+        else:
+            self.log("No active managed or detached hunt to pause.")
+
+    # -- Stage 5 actions
+
+    def run_preburn_verification(self) -> bool:
+        self._disable_live_temp()
+        ok_pf, why_pf = self._check_local_bench_preflight(check_extended=True)
+        if not ok_pf:
+            self.log(why_pf)
+            return False
+        if self.hunt_alive():
+            self.log("REFUSED: hunt is still running (pid %d); wait for hunt to finish." % self.hunt_proc.pid)
+            return False
+        if self._controller_lock_busy():
+            self.log("REFUSED: controller bench lock busy (another cimp hunt or burn is active).")
+            return False
+        if self.window_consumed:
+            self.log(self._window_consumed_refusal("cold-cycle (Stage 7 [C]) and hunt a fresh hold."))
+            return False
+        if self.require_cold_cycle:
+            self.log(self._no_cold_advice(
+                "REFUSED: prior burn/fault requires a cold power cycle (Stage 7 [C]) before re-verifying."))
+            return False
+        ok_v, why_v = self._check_verify_not_owed()
+        if not ok_v:
+            self.log(why_v)
+            return False
+        ok_pp, why_pp = self._check_partial_pending_not_owed()
+        if not ok_pp:
+            self.log(why_pp)
+            return False
+        ok_s, why_s = self._check_not_suspect()
+        if not ok_s:
+            self.log(why_s)
+            return False
+        ok_mf, why_mf = self._check_media_functional_not_owed()
+        if not ok_mf:
+            self.log(why_mf)
+            return False
+        ok_abp, why_abp = self._check_plan_not_abandoned()
+        if not ok_abp:
+            self.log(why_abp)
+            return False
+        ok_gate, why_gate, gate = self._enforce_bench_gate(
+            action="preburn",
+            allow_cached=False,
+            require_reach=True,
+            check_owed=True,
+            check_armed=True,
+            check_verify=True,
+            check_suspect=True,
+            check_replan=True,
+            check_extended=True,
+            plan_sha=self.plan_sha,
+            snap_sha=self.snap_sha,
+            snap_path=self.snap_path,
+        )
+        if not ok_gate:
+            self.log(why_gate)
+            return False
+        blocked, why_b = self.persisted_boot_blocked(cfg=gate.get("eff_live"), live_macs=gate.get("live_macs"))
+        if blocked:
+            self.log(why_b)
+            return False
+        self._invalidate_preburn()
+        self.reload_profile()
+        self.repo_head = cb._git_head(REPO)
+
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            self.tree_clean = cb._check_clean_burn_tree(REPO, log=print)
+            self.ctrl_status = cb.probe_controller_status(self.cimp, self.profile, card_label=self.card_label)
+            self.tool_shas = self.ctrl_status.get("tool_sha256") or {}
+
+            local_ok = False
+            plan_obj, check_res = None, None
+            if self.plan_path and self.snap_path and os.path.isfile(self.plan_path) and os.path.isfile(self.snap_path):
+                allow_ext = self.allowed_optin_groups(require_preburn_brief=False)
+                mko_ext = self.selected_media_keep_off(require_preburn_brief=False)
+                ms_ext = self.selected_media_sweep_path(require_preburn_brief=False)
+                chk = cb._local_check_and_hashes(
+                    self.plan_path, self.snap_path, self.plan_sha, self.snap_sha,
+                    allowed_groups=allow_ext, media_keep_off=mko_ext or None,
+                    media_sweep_path=ms_ext or None,
+                )
+                if chk is not None:
+                    plan_obj, check_res, self.plan_sha, self.snap_sha = chk
+                    local_ok = True
+            self.preburn_local_ok = local_ok
+            self.preburn_fail_detail = ""
+            if not local_ok and self.plan_path and os.path.isfile(self.plan_path):
+                p_grps = set(self._plan_file_groups())
+                allow_set = set(self.allowed_optin_groups(require_preburn_brief=False))
+                miss_red = sorted(g for g in p_grps if g in cp.RED_GROUPS and g not in allow_set)
+                miss_ext = sorted(g for g in p_grps if g in cp.EXTENDED_GROUPS and g not in allow_set)
+                if miss_red:
+                    self.preburn_fail_detail = (
+                        "plan has Red group(s) (%s) unchecked in Stage 2: press [2] -> [R] -> check boxes -> [5] -> [R]"
+                        % ",".join(miss_red)
+                    )
+                elif miss_ext:
+                    self.preburn_fail_detail = (
+                        "plan has Yellow group(s) (%s) unchecked in Stage 2: press [2] -> check boxes -> [5] -> [R]"
+                        % ",".join(miss_ext)
+                    )
+
+        for ln in buf.getvalue().splitlines()[-12:]:
+            if ln.strip():
+                self.activity.append("%s  %s" % (time.strftime("%H:%M:%S"), ln.strip()[:120]))
+        del self.activity[:-80]
+
+        if self.info and plan_obj and check_res and self.preburn_local_ok:
+            brief_literals = cp.collect_brief_literals(self.eff)
+            brief = cp.build_brief_dict(
+                "ok" if (self.ctrl_status.get("window_open") and self.tree_clean and self.preburn_local_ok) else "hold-check",
+                self.info, self.snap_path, self.plan_path, plan_obj, check_res,
+                self.plan_sha, self.groups, crosscheck_ok=self.preburn_local_ok, card=self.card_label,
+                eff=self.eff, media_sweep_path=self.selected_media_sweep_path(require_preburn_brief=False) or None,
+            )
+            brief["repo_head"] = self.repo_head
+            brief["clean_tree"] = bool(self.tree_clean)
+            brief["tool_sha256"] = dict(self.tool_shas)
+            brief["controller_status"] = cp.scrub_brief_text(
+                self.ctrl_status.get("output") or self.ctrl_status.get("error") or "",
+                literals=brief_literals,
+            )
+            brief["window_open"] = bool(self.ctrl_status.get("window_open"))
+            brief["arm_check_passed"] = self.arm_check_ok
+            self.preburn_brief = brief
+            self.preburn_paths = cp.write_verification_brief(
+                brief, os.path.dirname(self.plan_path), stage="preburn", card=self.card_label, eff=self.eff,
+            )
+
+        all_ok = bool(self.ctrl_status.get("window_open") and self.tree_clean and self.preburn_local_ok and self.tool_shas)
+        if all_ok:
+            self.log("Pre-burn gates PASS: window=OPEN  clean_tree=OK  plan_sha=OK  HEAD=%s" % self.repo_head[:10])
+        else:
+            fail_reason = ""
+            if not self.ctrl_status.get("window_open"):
+                fail_reason = str(self.ctrl_status.get("error") or "window CLOSED/ERR").splitlines()[0][:70]
+            elif not self.tree_clean:
+                fail_reason = "git tree DIRTY or non-git"
+            elif not self.preburn_local_ok:
+                fail_reason = self.preburn_fail_detail or "plan/snapshot SHA cross-check FAILED"
+            elif not self.tool_shas:
+                fail_reason = "bench tool SHA-256 verification missing"
+            self.log("Pre-burn gates FAIL: %s (HEAD=%s)" % (fail_reason, self.repo_head[:10]))
+        return all_ok
+
+    def confirm_ai_signoff(self) -> tuple[bool, str]:
+        """Bind operator sign-off to the exact SHA-256 of the verified pre-burn brief file on disk."""
+        if not self.preburn_brief or not self.preburn_local_ok:
+            self.ai_confirmed = False
+            self.ai_confirmed_sha = ""
+            msg = "REFUSED: run [R] VerifyAll first to generate a valid pre-burn brief."
+            self.log(msg)
+            return False, msg
+        if self.ai_confirmed:
+            self.ai_confirmed = False
+            self.ai_confirmed_sha = ""
+            msg = "Verification sign-off CLEARED."
+            self.log(msg)
+            return True, msg
+        if not self.preburn_paths or len(self.preburn_paths) < 2 or not os.path.isfile(self.preburn_paths[1]):
+            self.ai_confirmed = False
+            self.ai_confirmed_sha = ""
+            msg = "REFUSED: Pre-Burn Brief file missing on disk (re-run [R] in Stage 5)."
+            self.log(msg)
+            return False, msg
+        want_sha = _brief_hash(self.preburn_brief, card=self.card_label, eff=self.eff)
+        try:
+            disk_sha = fc.sha256_file(self.preburn_paths[1])
+        except OSError:
+            disk_sha = ""
+        if not want_sha or disk_sha != want_sha:
+            self.ai_confirmed = False
+            self.ai_confirmed_sha = ""
+            msg = "REFUSED: Pre-Burn Brief file on disk does not match verified brief (re-run [R] in Stage 5)."
+            self.log(msg)
+            return False, msg
+        self.ai_confirmed_sha = disk_sha
+        self.ai_confirmed = True
+        msg = "Verification sign-off CONFIRMED for brief %s..." % self.ai_confirmed_sha[:12]
+        self.log(msg)
+        return True, msg
+
+    def preburn_ready_for_stage6(self) -> tuple[bool, str]:
+        ok_pf, why_pf = self._check_local_bench_preflight(check_extended=True)
+        if not ok_pf:
+            return False, why_pf
+        if self.hunt_alive():
+            return False, "Hunt is still running (pid %d); wait for hunt to finish." % self.hunt_proc.pid
+        if self._controller_lock_busy():
+            return False, "Controller bench lock busy (another cimp hunt or burn is active)."
+        if self.require_cold_cycle and self.burn_rc is not None:
+            return False, self._no_cold_advice(
+                "Previous burn/fault requires a cold power cycle (Stage 7 [C]) before burning again.")
+        if self.window_consumed:
+            if self.window_consumed_by == "burn":
+                return False, self._no_cold_advice(
+                    "Previous burn/fault requires a cold power cycle (Stage 7 [C]) before burning again.")
+            return False, self._no_cold_advice(
+                "arm-check armed this window: cold-boot (Stage 7 [C]) and hunt a new hold before burning.")
+        if self.require_cold_cycle:
+            return False, self._no_cold_advice(
+                "Previous burn/fault requires a cold power cycle (Stage 7 [C]) before burning again.")
+        bs = _load_burnstate_safe(self.cimp, self.profile, self.card_label, cfg=self.eff)
+        armed_bid = str(bs.get("armed_boot_id") or "").strip()
+        if armed_bid:
+            return False, self._no_cold_advice("Persisted burnstate marks boot %s armed (%s); cold-cycle (Stage 7 [C]) first." % (
+                armed_bid[:12], bs.get("reason") or "session",
+            ))
+        ok_v, why_v = self._check_verify_not_owed()
+        if not ok_v:
+            return False, why_v
+        ok_pp, why_pp = self._check_partial_pending_not_owed()
+        if not ok_pp:
+            return False, why_pp
+        ok_s, why_s = self._check_not_suspect()
+        if not ok_s:
+            return False, why_s
+        ok_mf, why_mf = self._check_media_functional_not_owed()
+        if not ok_mf:
+            return False, why_mf
+        ok_abp, why_abp = self._check_plan_not_abandoned()
+        if not ok_abp:
+            return False, why_abp
+        if not self.plan_path or not self.snap_path or not os.path.isfile(self.plan_path):
+            return False, "Plan and snapshot must be locked first (Stage 3)."
+        if not self.preburn_local_ok:
+            return False, "Run [R] VerifyAll in Stage 5 to cross-check plan and snapshot."
+        if self.tree_clean is not True:
+            return False, "Git tree must be clean for burner/wrapper files (commit or revert first)."
+        if not self.tool_shas:
+            return False, "Bench burner tool SHA-256 sums not verified (press [R] in Stage 5)."
+        if not (self.ctrl_status and self.ctrl_status.get("window_open")):
+            return False, "Live controller status must confirm Goldilocks write window OPEN (press [R])."
+        if not self.preburn_brief:
+            return False, "Pre-burn verification brief missing (press [R] in Stage 5)."
+        sel_groups = [g for g in cp.ALL_SELECTABLE_GROUPS if self.groups.get(g)]
+        brief_groups = list(self.preburn_brief.get("groups") or [])
+        if set(sel_groups) != set(brief_groups) or len(sel_groups) != len(brief_groups):
+            return False, "Selected fuse groups differ from verified plan (re-lock in Stage 3 and re-verify in Stage 5)."
+        sel_mko = self._active_media_keep_off() or {}
+        brief_mko = self.preburn_brief.get("media_keep_off") or {}
+        if sel_mko != brief_mko:
+            return False, "Selected media_keep_off differs from verified plan (re-lock in Stage 3 and re-verify in Stage 5)."
+        brief_ms = self.preburn_brief.get("media_sweep")
+        if isinstance(brief_ms, dict) and brief_ms:
+            if not self.selected_media_sweep_path(require_preburn_brief=True):
+                return False, "Selected media sweep file missing or differs from verified plan (re-lock in Stage 3 and re-verify in Stage 5)."
+        cur_plan_sha = fc.sha256_file(self.plan_path)
+        if self.preburn_brief.get("plan_sha256") != self.plan_sha or cur_plan_sha != self.plan_sha:
+            return False, "Plan file changed since verification (re-run [R] in Stage 5)."
+        if not self.preburn_paths or len(self.preburn_paths) < 2 or not os.path.isfile(self.preburn_paths[1]):
+            self.ai_confirmed = False
+            self.ai_confirmed_sha = ""
+            return False, "Pre-Burn Brief file missing on disk (re-run [R] and press [C] to confirm in Stage 5)."
+        try:
+            disk_sha = fc.sha256_file(self.preburn_paths[1])
+        except OSError:
+            self.ai_confirmed = False
+            self.ai_confirmed_sha = ""
+            return False, "Pre-Burn Brief file unreadable on disk (re-run [R] and press [C] to confirm in Stage 5)."
+        want_sha = _brief_hash(self.preburn_brief, card=self.card_label, eff=self.eff)
+        if not self.ai_confirmed:
+            return False, "Pre-Burn Brief sign-off pending (review brief and press [C] to confirm in Stage 5)."
+        if not want_sha or self.ai_confirmed_sha != want_sha or disk_sha != self.ai_confirmed_sha:
+            self.ai_confirmed = False
+            self.ai_confirmed_sha = ""
+            return False, "Pre-Burn Brief file changed since sign-off (re-run [R] and press [C] to confirm in Stage 5)."
+        return True, "Ready for interactive TTY burn."
+
+    # -- Stage 7 actions
+
+    def _resolve_verify_media_sweep(self, explicit_path: str = "", plan_path: str = "") -> str:
+        """Resolve media sweep path for read-only Stage 7 [V] (works across TUI restarts)."""
+        plan_ms = self._plan_file_media_sweep(plan_path=plan_path)
+        want_sha = str(plan_ms.get("sha256") or "").lower()
+        cands = [explicit_path, self.media_sweep_path, self.card_cfg.get("media_sweep") or ""]
+        for raw in cands:
+            p = (raw or "").strip()
+            if not p:
+                continue
+            p_abs = os.path.abspath(os.path.expanduser(p))
+            if not os.path.isfile(p_abs):
+                continue
+            if want_sha:
+                try:
+                    if fc.sha256_file(p_abs).lower() != want_sha:
+                        if raw == explicit_path:
+                            return p_abs
+                        continue
+                except OSError:
+                    continue
+            return p_abs
+        if want_sha:
+            dirs = []
+            for d in (os.path.dirname(os.path.abspath(plan_path or self.plan_path or "")) if (plan_path or self.plan_path) else "",
+                      os.path.dirname(os.path.abspath(self.snap_path)) if self.snap_path else ""):
+                if d and d not in dirs and os.path.isdir(d):
+                    dirs.append(d)
+            for d in dirs:
+                for cand in sorted(glob.glob(os.path.join(d, "*-media-sweep.json"))):
+                    try:
+                        if fc.sha256_file(cand).lower() == want_sha:
+                            return os.path.abspath(cand)
+                    except OSError:
+                        continue
+        if explicit_path and explicit_path.strip():
+            return os.path.abspath(os.path.expanduser(explicit_path.strip()))
+        return ""
+
+    def run_cold_verify_capture(self, media_sweep_path: str = "", media_keep_off: dict | None = None) -> bool:
+        self._disable_live_temp()
+        ok_pf, why_pf = self._check_local_bench_preflight(check_extended=True)
+        if not ok_pf:
+            self.log(why_pf)
+            return False
+        if self.hunt_alive():
+            self.log(self._no_cold_advice("REFUSED: hunt is active; stop hunt and cold-cycle first."))
+            return False
+        if self._controller_lock_busy():
+            self.log("REFUSED: controller bench lock busy (another cimp hunt or burn is active).")
+            return False
+        if self.has_active_hold():
+            self.log(self._hold_refusal("cold-cycle first before capturing verification snapshot."))
+            return False
+        self.reload_cold_cycle_from_burnstate()
+        if not self.cold_cycled or not self.cycle_boot_id:
+            self.log(self._no_cold_advice("REFUSED: cold-cycle first ([C]) before capturing post-burn verification snapshot."))
+            return False
+        ok_gate, why_gate, gate = self._enforce_bench_gate(
+            action="verify",
+            allow_cached=False,
+            require_reach=True,
+            check_owed=True,
+            check_armed=True,
+            check_verify=False,
+            check_suspect=False,
+            check_replan=False,
+            check_extended=True,
+            check_media_owed=False,
+        )
+        if not ok_gate:
+            self.log(why_gate)
+            return False
+        eff_live = gate.get("eff_live") or self.eff
+        live_macs = gate.get("live_macs") or []
+        bs_vr = _load_burnstate_safe(self.cimp, self.profile, self.card_label, cfg=eff_live, live_macs=live_macs)
+        if _is_conflict_sentinel(bs_vr):
+            self._record_bench_conflict(bs_vr, live=True)
+            self.log(self._bench_conflict_refusal())
+            return False
+        vr_before = self._get_verify_required()
+        if _is_conflict_sentinel(vr_before):
+            self._record_bench_conflict(vr_before, live=True)
+            self.log(self._bench_conflict_refusal())
+            return False
+        vr_all = cp._extract_vr_list(bs_vr) if (isinstance(bs_vr, dict) and hasattr(cp, "_extract_vr_list")) else []
+        if not vr_all and isinstance(vr_before, dict) and not _is_raw_corrupt_vr(vr_before):
+            vr_all = [dict(vr_before)]
+        if vr_all and not _is_raw_corrupt_vr(vr_before):
+            want_card = (self.card_label or "").strip()
+            cur_psha = (self.plan_sha or "").strip().lower()
+            cur_ssha = (self.snap_sha or "").strip().lower()
+            cur_die = _snapshot_die_id_sha256(self.snap_path, self.info)
+
+            def _cand_die(c: dict) -> str:
+                d = str(c.get("die_id_sha256") or "").strip().lower()
+                if d:
+                    return d
+                sp_c = str(c.get("snapshot_path") or "").strip()
+                if sp_c and os.path.isfile(sp_c):
+                    return _snapshot_die_id_sha256(sp_c)
+                return ""
+
+            def _card_compatible(c: dict) -> bool:
+                c_card = str(c.get("card") or "").strip()
+                if want_card and c_card and c_card != want_card:
+                    return False
+                c_die = _cand_die(c)
+                if cur_die and c_die and c_die != cur_die:
+                    return False
+                return True
+
+            matched_ent = None
+            for cand in vr_all:
+                if not isinstance(cand, dict) or not _card_compatible(cand):
+                    continue
+                c_psha = str(cand.get("plan_sha256") or "").strip().lower()
+                c_ssha = str(cand.get("snapshot_sha256") or "").strip().lower()
+                if cur_psha and c_psha and c_psha != cur_psha:
+                    continue
+                if cur_ssha and c_ssha and c_ssha != cur_ssha:
+                    continue
+                matched_ent = dict(cand)
+                break
+            if matched_ent is None:
+                for cand in vr_all:
+                    if isinstance(cand, dict) and _card_compatible(cand):
+                        matched_ent = dict(cand)
+                        break
+            if matched_ent is None:
+                other_cards = sorted({str(c.get("card") or "<unlabelled>").strip() for c in vr_all if isinstance(c, dict)})
+                other_lbl = other_cards[0] if other_cards else "other"
+                self.log(
+                    "REFUSED: cold verify is owed for another card (%s), not active card %r; "
+                    "switch to --card %s to verify or resolve that owed entry (or Stage 7 [A] / ./cimp burn resolve --card %s)."
+                    % (", ".join(other_cards) or other_lbl, want_card or "default", other_lbl, other_lbl)
+                )
+                return False
+            vr_before = matched_ent
+        vr_burn_bid = ""
+        use_plan_path = self.plan_path
+        use_snap_path = self.snap_path
+        active_vr = isinstance(vr_before, dict) and not _is_raw_corrupt_vr(vr_before) and not _is_conflict_sentinel(vr_before)
+        if active_vr:
+            vr_burn_bid = str(vr_before.get("burn_boot_id") or "").strip()
+            vr_pp = str(vr_before.get("plan_path") or "").strip()
+            vr_sp = str(vr_before.get("snapshot_path") or "").strip()
+            if vr_pp:
+                use_plan_path = vr_pp
+            if vr_sp:
+                use_snap_path = vr_sp
+        if not active_vr and (not use_plan_path or not use_snap_path):
+            self.log("Plan and snapshot paths required for verify.")
+            return False
+        cur_bid = read_bench_boot_id(self.cimp, self.profile, self.eff, self.cards, self.session_sshpass)
+        self._note_boot_id(cur_bid)
+        if not cur_bid or cur_bid != self.cycle_boot_id:
+            self.cold_cycled = False
+            self.cycle_boot_id = ""
+            self.log(self._no_cold_advice("REFUSED: bench boot_id no longer matches the verified cold cycle; run Stage 7 [C] again."))
+            return False
+        if self.burn_boot_id and cur_bid == self.burn_boot_id:
+            self.cold_cycled = False
+            self.cycle_boot_id = ""
+            self.log(self._no_cold_advice("REFUSED: bench boot_id unchanged since burn; run Stage 7 [C] cold power cycle first."))
+            return False
+        if vr_burn_bid and cur_bid == vr_burn_bid:
+            self.cold_cycled = False
+            self.cycle_boot_id = ""
+            self.log(self._no_cold_advice("REFUSED: bench boot_id unchanged since burn; run Stage 7 [C] cold power cycle first."))
+            return False
+
+        # When verify_required is owed, validate stored burned plan & snapshot exist and match recorded SHAs.
+        # If missing or SHA-drifted, STILL perform a cold capture and record the failed verify attempt so [A] is not a dead end.
+        was_verify_owed = bool(vr_before is not None or self.verify_persist_failed)
+        if vr_burn_bid:
+            self.last_verified_burn_boot_id = vr_burn_bid
+        self.last_clean_refusal_rc = None
+        self.verify_clear_refused = False
+        self.verify_clear_refused_reason = ""
+        bad_pair_reason = ""
+        bad_pair_path = ""
+        bad_pair_short = ""
+        if active_vr:
+            want_psha = str(vr_before.get("plan_sha256") or "").strip().lower()
+            want_ssha = str(vr_before.get("snapshot_sha256") or "").strip().lower()
+            if not use_plan_path or not os.path.isfile(use_plan_path):
+                bad_pair_reason = "Burned plan file missing"
+                bad_pair_path = use_plan_path or "(plan_path not recorded)"
+                bad_pair_short = "Burned plan file missing: %s" % _display_path(bad_pair_path)
+            elif not use_snap_path or not os.path.isfile(use_snap_path):
+                bad_pair_reason = "Burned snapshot file missing"
+                bad_pair_path = use_snap_path or "(snapshot_path not recorded)"
+                bad_pair_short = "Burned snapshot file missing: %s" % _display_path(bad_pair_path)
+            else:
+                try:
+                    verify_plan_sha = fc.sha256_file(use_plan_path)
+                except OSError:
+                    verify_plan_sha = ""
+                try:
+                    verify_snap_sha = fc.sha256_file(use_snap_path)
+                except OSError:
+                    verify_snap_sha = ""
+                if want_psha and verify_plan_sha.lower() != want_psha:
+                    bad_pair_reason = "Burned plan file SHA-256 mismatch"
+                    bad_pair_path = use_plan_path
+                    bad_pair_short = "Burned plan SHA-256 mismatch: %s" % _display_path(bad_pair_path)
+                elif want_ssha and verify_snap_sha.lower() != want_ssha:
+                    bad_pair_reason = "Burned snapshot file SHA-256 mismatch"
+                    bad_pair_path = use_snap_path
+                    bad_pair_short = "Burned snapshot SHA-256 mismatch: %s" % _display_path(bad_pair_path)
+        else:
+            try:
+                verify_plan_sha = fc.sha256_file(use_plan_path) if os.path.isfile(use_plan_path) else self.plan_sha
+            except OSError:
+                verify_plan_sha = self.plan_sha
+            try:
+                verify_snap_sha = fc.sha256_file(use_snap_path) if os.path.isfile(use_snap_path) else self.snap_sha
+            except OSError:
+                verify_snap_sha = self.snap_sha
+
+        if bad_pair_path:
+            self.after_info = None
+            self.after_snap_path = ""
+            cap_dir = _profile_plans_dir(self.cimp, self.profile)
+            try:
+                os.makedirs(cap_dir, mode=0o700, exist_ok=True)
+            except OSError:
+                cap_dir = os.path.dirname(use_plan_path) if (use_plan_path and os.path.isdir(os.path.dirname(use_plan_path) or "")) else "."
+            cap_after_path = os.path.join(
+                cap_dir, "%s-postburn-%s.json" % (self.card_label, time.strftime("%Y%m%dT%H%M%S"))
+            )
+            cap_buf = io.StringIO()
+            after_dsov = -1
+            cap_err = ""
+            saved_after = ""
+            try:
+                with redirect_stdout(cap_buf):
+                    saved_after = cp.capture_cold_snapshot(
+                        self.cimp, self.profile, eff_live, self.cards,
+                        card_label=self.card_label, label="postburn", out_path=cap_after_path, outdir=cap_dir,
+                        ext=bool(self.allowed_extended_groups(require_preburn_brief=False)),
+                    )
+            except SystemExit as e:
+                cap_err = str(e)
+                low_e = cap_err.lower()
+                if "dsov=0" in low_e or "dsov!=1" in low_e or "not a cold boot" in low_e:
+                    after_dsov = 0
+            except (subprocess.TimeoutExpired, OSError) as e:
+                cap_err = str(e)
+
+            if saved_after and os.path.isfile(saved_after):
+                try:
+                    with open(saved_after, encoding="utf-8") as _af:
+                        raw_obj = json.load(_af)
+                    after_dsov = int(str(raw_obj.get("regs", {}).get("DSOV", "0x0")), 0)
+                except (OSError, ValueError):
+                    after_dsov = 0
+                if after_dsov != 1:
+                    ref_path = re.sub(r"\.json$", "-refused.json", saved_after)
+                    if ref_path == saved_after:
+                        ref_path = saved_after + "-refused.json"
+                    try:
+                        os.replace(saved_after, ref_path)
+                        os.chmod(ref_path, 0o600)
+                        self.after_snap_path = ref_path
+                    except OSError:
+                        self.after_snap_path = saved_after
+                else:
+                    self.after_snap_path = saved_after
+                    try:
+                        self.after_info = cp.inspect_snapshot(saved_after)
+                    except (OSError, ValueError):
+                        self.after_info = None
+
+            after_bid = read_bench_boot_id(self.cimp, self.profile, eff_live, self.cards, self.session_sshpass) or cur_bid
+            rec_card = self._abandon_card_label(vr_before)
+            try:
+                with _bench_locked(self.cimp, self.profile, cfg=eff_live, live_macs=live_macs):
+                    _call_with_supported_kwargs(
+                        cp.record_verify_attempt,
+                        self.cimp, self.profile,
+                        verify_rc=vb.RC_REFUSED,
+                        after_boot_id=after_bid,
+                        dsov=after_dsov,
+                        card_label=rec_card,
+                        detail="burned pair unavailable: %s" % bad_pair_path,
+                        cfg=eff_live,
+                        plan_sha256=str((vr_before or {}).get("plan_sha256") or ""),
+                        snapshot_sha256=str((vr_before or {}).get("snapshot_sha256") or ""),
+                        burn_boot_id=vr_burn_bid,
+                        live_macs=live_macs,
+                    )
+            except _conflict_exc_types(self.cimp) as e:
+                self._record_bench_conflict(e)
+            except (SystemExit, OSError, ValueError):
+                pass
+            self._get_verify_required()
+            self.verify_clear_refused = True
+            self.verify_clear_refused_reason = bad_pair_short or ("%s: %s" % (bad_pair_reason, _display_path(bad_pair_path)))
+            self.verify_rc = vb.RC_REFUSED
+            self.last_verify_rc = vb.RC_REFUSED
+            self.done_stages.discard(7)
+
+            plan_remote_dir = (
+                str(self.card_cfg.get("plan_remote") or "").strip()
+                or str(self.eff.get("plan_remote") or "").strip()
+                or (str(self.eff.get("bench_dir") or "/opt/vfi").rstrip("/") + "/plans/" + (rec_card or self.card_label))
+            ).rstrip("/")
+            bad_bn = os.path.basename(bad_pair_path) if (bad_pair_path and not bad_pair_path.startswith("(")) else ""
+            recovery_loc = ("%s/%s" % (plan_remote_dir, bad_bn)) if bad_bn else plan_remote_dir
+            self.verify_clear_recovery_loc = plan_remote_dir + "/"
+            ok_ab, _why_ab = self.can_abandon_verify_required()
+            if ok_ab and after_dsov == 1:
+                msg_bad = (
+                    "VERIFY CLEAR REFUSED: %s (%s); cold capture saved (DSOV=1). "
+                    "Check %s for a recovery copy, or press Stage 7 [A] ABANDON %s / ./cimp burn resolve --card %s"
+                    % (bad_pair_reason, os.path.basename(bad_pair_path), recovery_loc, rec_card, rec_card)
+                )
+            elif ok_ab:
+                cap_note = _summarize_capture_error(cap_err, 60) if cap_err else ("DSOV=%s" % after_dsov)
+                msg_bad = (
+                    "VERIFY CLEAR REFUSED: %s (%s); cold capture did not confirm DSOV=1 (%s). "
+                    "Check %s for a recovery copy, or press Stage 7 [A] ABANDON %s / ./cimp burn resolve --card %s"
+                    % (bad_pair_reason, os.path.basename(bad_pair_path), cap_note, recovery_loc, rec_card, rec_card)
+                )
+            else:
+                cap_note = _summarize_capture_error(cap_err, 60) if cap_err else ("DSOV=%s" % after_dsov)
+                msg_bad = (
+                    "VERIFY CLEAR REFUSED: %s (%s); cold capture did not confirm DSOV=1 (%s). "
+                    "Check %s for a recovery copy and run Stage 7 [C] -> [V]."
+                    % (bad_pair_reason, os.path.basename(bad_pair_path), cap_note, recovery_loc)
+                )
+            self.verify_output = [
+                _sanitize_single_line(ln)
+                for ln in (cap_buf.getvalue().splitlines() + ([cap_err] if cap_err else []) + [msg_bad])
+                if _sanitize_single_line(ln)
+            ]
+            self.log(msg_bad)
+            return False
+
+        # Resolve extended groups and media args from the burned plan too so [V] works after TUI restart
+        plan_optin = sorted(
+            g for g in self._plan_file_groups(plan_path=use_plan_path)
+            if g in cp.EXTENDED_GROUPS or g in cp.RED_GROUPS
+        )
+        allow_ver = sorted(set(self.allowed_optin_groups(require_preburn_brief=False)) | set(plan_optin))
+        plan_media = [g for g in cp.MEDIA_GROUPS if g in allow_ver]
+        mko_ver = dict(self.selected_media_keep_off(require_preburn_brief=False))
+        if isinstance(media_keep_off, dict):
+            for mg in plan_media:
+                if mg in media_keep_off and media_keep_off[mg] is not None:
+                    mko_ver[mg] = media_keep_off[mg]
+        plan_mko = self._plan_file_media_keep_off(plan_path=use_plan_path)
+        for mg in plan_media:
+            if mg not in mko_ver and mg in plan_mko:
+                mko_ver[mg] = plan_mko[mg]
+        ms_ver = ""
+        if plan_media:
+            ms_ver = self._resolve_verify_media_sweep(explicit_path=media_sweep_path, plan_path=use_plan_path)
+            if not ms_ver:
+                self.verify_rc = vb.RC_REFUSED
+                self.last_verify_rc = vb.RC_REFUSED
+                msg = (
+                    "REFUSED: plan includes media group(s) (%s); provide ga100-media-sweep-v1 JSON path "
+                    "matching plan.media_sweep to verify" % ", ".join(plan_media)
+                )
+                self.verify_output = [msg]
+                self.log(msg)
+                return False
+
+        # If the burned plan flipped DEVIDA -> 0x20B5 and SPI still holds the stock 0x20C2 CMP VBIOS,
+        # FWSEC pauses in normal recovery mode (BAR1 < 128 GiB / FB held in reset) until the A100 VBIOS is flashed.
+        if self.plan_targets_a100_devid(use_plan_path):
+            rec = ca.probe_bench_a100_recovery(self.cimp, self.profile, eff_live, self.cards)
+            if rec.get("ok") and rec.get("in_recovery_mode"):
+                self.a100_recovery_state = rec
+                self.verify_rc = None
+                self.verify_output = [
+                    "A100 RECOVERY MODE READY (10de:20b5 detected on %s; BAR1=%.1f GiB, subsys=%s)"
+                    % (rec.get("bdf") or "bench", float(rec.get("bar1_gib") or 0.0), rec.get("pci_subsys") or "-"),
+                    "This is EXPECTED after burning a100_devid -> 0x20B5: SPI still holds the 0x20C2 CMP VBIOS,",
+                    "so FWSEC holds HBM/FB in reset until the signed A100 0x20B5 VBIOS is flashed.",
+                    "Next steps: 1) Press [F] Flash A100 VBIOS + Patch InfoROM  2) Press [C] Cold Cycle  3) Press [V] Verify.",
+                ]
+                self.log("A100 RECOVERY MODE READY (10de:20b5): press [F] to flash A100 VBIOS + InfoROM, then [C] and [V].")
+                return False
+            if rec.get("ok") and rec.get("a100_vbios_active"):
+                self.a100_recovery_state = rec
+            elif rec.get("ok") and rec.get("is_20b5") and not rec.get("bar1_known"):
+                self.a100_recovery_state = None
+                self.log("Note: 10de:20b5 detected on %s but BAR1 size could not be read from lspci -vv; continuing to cold verify." % (rec.get("bdf") or "bench"))
+
+        # Clear any prior after-snapshot receipt before starting a fresh verification capture (T14)
+        self.after_info = None
+        self.after_snap_path = ""
+        out_dir = _profile_plans_dir(self.cimp, self.profile)
+        try:
+            os.makedirs(out_dir, mode=0o700, exist_ok=True)
+        except OSError:
+            out_dir = os.path.dirname(use_plan_path) or "."
+        after_path = os.path.join(out_dir, "%s-postburn-%s.json" % (self.card_label, time.strftime("%Y%m%dT%H%M%S")))
+        buf = io.StringIO()
+        argv = [
+            "verify", "--card", self.card_label, "--plan", use_plan_path, "--snapshot", use_snap_path,
+            "--capture", "--after", after_path,
+        ]
+        for g in allow_ver:
+            argv.extend(["--allow-group", g])
+        if mko_ver.get("nvdec") is not None:
+            argv.extend(["--media-keep-off-nvdec", str(mko_ver["nvdec"])])
+        if mko_ver.get("nvjpg_ofa") is not None:
+            argv.extend(["--media-keep-off-nvjpg-ofa", str(mko_ver["nvjpg_ofa"])])
+        if ms_ver:
+            argv.extend(["--media-sweep", ms_ver])
+        args = cb.build_parser().parse_args(argv)
+        args.profile = self.profile
+        try:
+            with redirect_stdout(buf):
+                rc = cb.cmd_verify(self.cimp, args)
+        except SystemExit as e:
+            err_txt = str(e)
+            low_err = err_txt.lower()
+            is_dsov_zero = ("dsov=0" in low_err or "dsov!=1" in low_err or "not a cold boot" in low_err)
+            is_refusal = ("refused" in low_err or is_dsov_zero)
+            self.verify_rc = vb.RC_REFUSED if is_refusal else vb.RC_FAULT
+            self.last_verify_rc = self.verify_rc
+            summary = _summarize_capture_error(err_txt, 96)
+            if was_verify_owed:
+                try:
+                    with _bench_locked(self.cimp, self.profile, cfg=eff_live, live_macs=live_macs):
+                        _call_with_supported_kwargs(
+                            cp.record_verify_attempt,
+                            self.cimp, self.profile,
+                            verify_rc=self.verify_rc,
+                            after_boot_id=cur_bid,
+                            dsov=(0 if is_dsov_zero else -1),
+                            card_label=self._abandon_card_label(vr_before),
+                            detail=summary,
+                            cfg=eff_live,
+                            plan_sha256=verify_plan_sha,
+                            snapshot_sha256=verify_snap_sha,
+                            burn_boot_id=vr_burn_bid,
+                            live_macs=live_macs,
+                        )
+                except _conflict_exc_types(self.cimp) as e:
+                    self._record_bench_conflict(e)
+                except (SystemExit, OSError, ValueError):
+                    pass
+                self._get_verify_required()
+            self.verify_output = [
+                _sanitize_single_line(ln) for ln in (buf.getvalue().splitlines() + err_txt.splitlines())
+                if _sanitize_single_line(ln)
+            ]
+            if is_refusal:
+                if summary.upper().startswith("REFUSED:"):
+                    summary = summary[8:].strip()
+                self.log("Cold verify refused: %s" % (summary or "refused"))
+            else:
+                self.log("Cold verify failed: %s" % (summary or "system exit"))
+            return False
+        except (subprocess.TimeoutExpired, OSError) as e:
+            err_txt = str(e)
+            self.verify_rc = vb.RC_FAULT
+            self.last_verify_rc = self.verify_rc
+            summary = _summarize_capture_error(err_txt, 96)
+            if was_verify_owed:
+                try:
+                    with _bench_locked(self.cimp, self.profile, cfg=eff_live, live_macs=live_macs):
+                        _call_with_supported_kwargs(
+                            cp.record_verify_attempt,
+                            self.cimp, self.profile,
+                            verify_rc=self.verify_rc,
+                            after_boot_id=cur_bid,
+                            dsov=-1,
+                            card_label=self._abandon_card_label(vr_before),
+                            detail=summary,
+                            cfg=eff_live,
+                            plan_sha256=verify_plan_sha,
+                            snapshot_sha256=verify_snap_sha,
+                            burn_boot_id=vr_burn_bid,
+                            live_macs=live_macs,
+                        )
+                except _conflict_exc_types(self.cimp) as e:
+                    self._record_bench_conflict(e)
+                except (SystemExit, OSError, ValueError):
+                    pass
+                self._get_verify_required()
+            self.verify_output = [
+                _sanitize_single_line(ln) for ln in (buf.getvalue().splitlines() + err_txt.splitlines())
+                if _sanitize_single_line(ln)
+            ]
+            self.log("Cold verify failed: %s" % (summary or type(e).__name__))
+            return False
+        self.verify_rc = rc
+        self.last_verify_rc = rc
+        self.verify_output = buf.getvalue().splitlines()
+        dsov_ok = False
+        if os.path.isfile(after_path):
+            def _mark_refused_capture(orig_path: str) -> str:
+                ref_path = re.sub(r"\.json$", "-refused.json", orig_path)
+                if ref_path == orig_path:
+                    ref_path = orig_path + "-refused.json"
+                try:
+                    os.replace(orig_path, ref_path)
+                    os.chmod(ref_path, 0o600)
+                    return ref_path
+                except OSError:
+                    return orig_path
+
+            try:
+                with open(after_path) as _af:
+                    raw_obj = json.load(_af)
+                dsov = int(str(raw_obj.get("regs", {}).get("DSOV", "0x0")), 0)
+            except (OSError, ValueError) as e:
+                self.after_snap_path = _mark_refused_capture(after_path)
+                self.after_info = None
+                self.verify_rc = vb.RC_REFUSED
+                self.last_verify_rc = vb.RC_REFUSED
+                if was_verify_owed:
+                    try:
+                        with _bench_locked(self.cimp, self.profile, cfg=eff_live, live_macs=live_macs):
+                            _call_with_supported_kwargs(
+                                cp.record_verify_attempt,
+                                self.cimp, self.profile,
+                                verify_rc=vb.RC_REFUSED,
+                                after_boot_id=cur_bid,
+                                dsov=0,
+                                card_label=self._abandon_card_label(vr_before),
+                                detail="unreadable after-snapshot DSOV",
+                                cfg=eff_live,
+                                plan_sha256=verify_plan_sha,
+                                snapshot_sha256=verify_snap_sha,
+                                burn_boot_id=vr_burn_bid,
+                                live_macs=live_macs,
+                            )
+                    except _conflict_exc_types(self.cimp) as e:
+                        self._record_bench_conflict(e)
+                    except (SystemExit, OSError, ValueError):
+                        pass
+                    self._get_verify_required()
+                self.verify_output.append("REFUSED: could not read DSOV from after-snapshot: %s" % e)
+                self.log("REFUSED: could not read DSOV from after-snapshot.")
+                return False
+            if dsov != 1:
+                self.after_snap_path = _mark_refused_capture(after_path)
+                self.after_info = None
+                self.verify_rc = vb.RC_REFUSED
+                self.last_verify_rc = vb.RC_REFUSED
+                dsov_s = "0" if dsov == 0 else ("%#x" % dsov)
+                if was_verify_owed:
+                    try:
+                        with _bench_locked(self.cimp, self.profile, cfg=eff_live, live_macs=live_macs):
+                            _call_with_supported_kwargs(
+                                cp.record_verify_attempt,
+                                self.cimp, self.profile,
+                                verify_rc=vb.RC_REFUSED,
+                                after_boot_id=cur_bid,
+                                dsov=dsov,
+                                card_label=self._abandon_card_label(vr_before),
+                                detail="after-snapshot DSOV=%s" % dsov_s,
+                                cfg=eff_live,
+                                plan_sha256=verify_plan_sha,
+                                snapshot_sha256=verify_snap_sha,
+                                burn_boot_id=vr_burn_bid,
+                                live_macs=live_macs,
+                            )
+                    except _conflict_exc_types(self.cimp) as e:
+                        self._record_bench_conflict(e)
+                    except (SystemExit, OSError, ValueError):
+                        pass
+                    self._get_verify_required()
+                self.verify_output.append(
+                    "REFUSED: after-snapshot DSOV=%s (expected 0x1; not a cold boot)" % dsov_s
+                )
+                self.log("REFUSED: after-snapshot has DSOV=%s (expected 0x1; not a cold boot)." % dsov_s)
+                return False
+            dsov_ok = True
+            self.after_snap_path = after_path
+            try:
+                self.after_info = cp.inspect_snapshot(after_path)
+            except (OSError, ValueError):
+                self.after_info = None
+
+        rc_media_unv = getattr(vb, "RC_MEDIA_UNVERIFIED", 7)
+        rc_media_part_unv = getattr(vb, "RC_MEDIA_PARTIAL_UNVERIFIED", 8)
+        # Record cold DSOV=1 verify failures (rc 1/3/5) on burnstate so Stage 7 [A] can unlock
+        if (
+            was_verify_owed
+            and dsov_ok
+            and rc in (vb.RC_REFUSED, vb.RC_FAULT, vb.RC_WRONG_CARD)
+            and cur_bid
+            and (not self.burn_boot_id or cur_bid != self.burn_boot_id)
+            and (not vr_burn_bid or cur_bid != vr_burn_bid)
+        ):
+            try:
+                with _bench_locked(self.cimp, self.profile, cfg=eff_live, live_macs=live_macs):
+                    _call_with_supported_kwargs(
+                        cp.record_verify_attempt,
+                        self.cimp, self.profile,
+                        verify_rc=rc,
+                        after_boot_id=cur_bid,
+                        dsov=1,
+                        card_label=self._abandon_card_label(vr_before),
+                        detail=_first_verify_reason(self.verify_output)[:80],
+                        cfg=eff_live,
+                        plan_sha256=verify_plan_sha,
+                        snapshot_sha256=verify_snap_sha,
+                        burn_boot_id=vr_burn_bid,
+                        live_macs=live_macs,
+                    )
+            except _conflict_exc_types(self.cimp) as e:
+                self._record_bench_conflict(e)
+            except (SystemExit, OSError, ValueError):
+                pass
+            self._get_verify_required()
+
+        # Snapshot the exact matched vr entry's own rc BEFORE clear_verify_required removes it
+        # (so remaining entries for other cards never bleed into this card's PARTIAL verdict label).
+        matched_vr_rc = vr_before.get("rc") if active_vr else None
+        matched_vr_corrupt = bool(vr_before.get("corrupt")) if active_vr else False
+
+        # Clear verify_required ONLY when DSOV==1, cur_bid != burn_boot_id, rc in (0, 6, 7, 8), and plan/snap SHAs match
+        cleared_vr = False
+        if (
+            dsov_ok
+            and rc in (vb.RC_OK, vb.RC_PARTIAL, rc_media_unv, rc_media_part_unv)
+            and cur_bid
+            and (not self.burn_boot_id or cur_bid != self.burn_boot_id)
+            and (not vr_burn_bid or cur_bid != vr_burn_bid)
+        ):
+            try:
+                with _bench_locked(self.cimp, self.profile, cfg=eff_live, live_macs=live_macs):
+                    after_die_sha = (
+                        cp.snapshot_die_id_sha256(after_path)
+                        or _snapshot_die_id_sha256(self.snap_path, self.info)
+                    )
+                    cleared_vr = bool(_clear_verify_required_safe(
+                        self.cimp, self.profile, self.card_label, rc,
+                        plan_sha256=verify_plan_sha, snapshot_sha256=verify_snap_sha, after_boot_id=cur_bid,
+                        cfg=eff_live, live_macs=live_macs,
+                        die_id_sha256=after_die_sha, snapshot_path=self.snap_path, after_snapshot_path=after_path,
+                    ))
+            except _conflict_exc_types(self.cimp) as e:
+                self._record_bench_conflict(e)
+                cleared_vr = False
+            except (SystemExit, OSError, ValueError):
+                cleared_vr = False
+            self._get_verify_required()
+            self._get_suspect()
+            if cleared_vr:
+                self.verify_persist_failed = False
+
+        if was_verify_owed and rc in (vb.RC_OK, vb.RC_PARTIAL, rc_media_unv, rc_media_part_unv) and not cleared_vr:
+            self.verify_clear_refused = True
+            self.verify_clear_refused_reason = "plan/snapshot SHA did not match owed burnstate"
+            self.done_stages.discard(7)
+            ok_ab, _why_ab = self.can_abandon_verify_required()
+            if ok_ab:
+                ab_card = self._abandon_card_label()
+                refuse_msg = (
+                    "VERIFY CLEAR REFUSED: plan/snapshot SHA did not match owed burnstate; "
+                    "verify_required still active (use matching files or Stage 7 [A] ABANDON %s)" % ab_card
+                )
+            else:
+                refuse_msg = (
+                    "VERIFY CLEAR REFUSED: plan/snapshot SHA did not match owed burnstate; "
+                    "verify_required still active (run Stage 7 [V] with the matching burned plan/snapshot)"
+                )
+            self.verify_output.append(refuse_msg)
+            self.log(refuse_msg)
+            return False
+
+        if rc == vb.RC_OK:
+            self.done_stages.add(7)
+            self.last_burn_rc_for_verify = None
+            self.last_burn_is_legacy_unknown = False
+            self.burn_rc = None
+            self.burn_note = ""
+            self.pending_burn_lock_hint = ""
+            self._clear_last_burn_record()
+            if self._is_suspect():
+                msg = (
+                    "COLD VERIFY COMPLETE (all targets matched), BUT CARD MARKED SUSPECT after burn fault "
+                    "-> review journal & press Stage 7 [S] AckSuspect."
+                )
+            else:
+                msg = "COLD VERIFY COMPLETE: all targets matched + fuseplan no-op OK!"
+            self.log(msg)
+            return True
+        if rc == rc_media_unv:
+            if self._is_suspect():
+                msg = (
+                    "REGISTERS AT TARGET; ENGINES NOT VERIFIED (rc=7), CARD MARKED SUSPECT after burn fault "
+                    "-> run functional NVDEC / NVJPG / OFA media test, press [S] AckSuspect & [K] AckMedia ([U] disabled)."
+                )
+            else:
+                msg = (
+                    "REGISTERS AT TARGET; ENGINES NOT VERIFIED (rc=7) -> run functional NVDEC / NVJPG / OFA "
+                    "media decode test, then press [K] AckMedia (MEDIA OK %s; [U] disabled)." % self.card_label
+                )
+            self._save_last_burn(note=msg, verify_rc=rc)
+            self.log(msg)
+            return False
+        if rc == rc_media_part_unv:
+            pc = _parse_partial_counts(self.verify_output)
+            if active_vr and matched_vr_rc is not None:
+                if isinstance(matched_vr_rc, int) and not isinstance(matched_vr_rc, bool):
+                    self.last_burn_rc_for_verify = matched_vr_rc
+                    self.last_burn_is_legacy_unknown = False
+                    eff_burn_rc = matched_vr_rc
+                elif matched_vr_rc == "unknown" and not matched_vr_corrupt:
+                    self.last_burn_rc_for_verify = None
+                    self.last_burn_is_legacy_unknown = True
+                    eff_burn_rc = None
+                else:
+                    self.last_burn_rc_for_verify = None
+                    self.last_burn_is_legacy_unknown = False
+                    eff_burn_rc = None
+            else:
+                eff_burn_rc = self._effective_last_burn_rc()
+            if _is_clean_partial_burn_rc(eff_burn_rc) and not self._is_suspect():
+                if pc:
+                    msg = (
+                        "[PARTIAL; MEDIA ENGINES NOT VERIFIED] (%d of %d rows on card, no fault) -> "
+                        "run functional media test & press [K] AckMedia; [U] disabled (load verified snap in Stage 1 [L] for a separate extended plan + sweep)."
+                    ) % pc
+                else:
+                    msg = (
+                        "[PARTIAL; MEDIA ENGINES NOT VERIFIED] (rc=8, no fault) -> "
+                        "run functional media test & press [K] AckMedia; [U] disabled (load verified snap in Stage 1 [L] for a separate extended plan + sweep)."
+                    )
+            else:
+                rc_lbl = str(eff_burn_rc) if eff_burn_rc is not None else "unknown"
+                if pc:
+                    msg = (
+                        "[PARTIAL AFTER FAULT (rc=%s); MEDIA ENGINES NOT VERIFIED] %d of %d rows on card; "
+                        "card suspect; [U] disabled; no retries without owner review ([S] AckSuspect & [K] AckMedia)."
+                    ) % (rc_lbl, pc[0], pc[1])
+                else:
+                    msg = (
+                        "[PARTIAL AFTER FAULT (rc=%s); MEDIA ENGINES NOT VERIFIED] "
+                        "card suspect; [U] disabled; no retries without owner review ([S] AckSuspect & [K] AckMedia)."
+                    ) % rc_lbl
+            self._save_last_burn(note=msg, verify_rc=rc)
+            self.log(msg)
+            return False
+        if rc == vb.RC_PARTIAL:
+            pc = _parse_partial_counts(self.verify_output)
+            if active_vr and matched_vr_rc is not None:
+                if isinstance(matched_vr_rc, int) and not isinstance(matched_vr_rc, bool):
+                    self.last_burn_rc_for_verify = matched_vr_rc
+                    self.last_burn_is_legacy_unknown = False
+                    eff_burn_rc = matched_vr_rc
+                    fault_tag = "rc=%d" % matched_vr_rc
+                elif matched_vr_rc == "unknown" and not matched_vr_corrupt:
+                    self.last_burn_rc_for_verify = None
+                    self.last_burn_is_legacy_unknown = True
+                    eff_burn_rc = None
+                    fault_tag = "legacy burn, exit code not recorded"
+                else:
+                    self.last_burn_rc_for_verify = None
+                    self.last_burn_is_legacy_unknown = False
+                    eff_burn_rc = None
+                    fault_tag = "rc=%s" % (matched_vr_rc if matched_vr_rc else "unknown")
+            else:
+                eff_burn_rc = self._effective_last_burn_rc()
+                fault_tag = self._format_fault_burn_tag()
+            if _is_clean_partial_burn_rc(eff_burn_rc) and not self._is_suspect():
+                if pc:
+                    msg = "PARTIAL VERIFIED (%d of %d rows on card, no fault) -> press [U] to reload snap & plan rest." % pc
+                    note = "PARTIAL verified (%d of %d rows on silicon, no fault) -> Stage 7 [U] to reload snap & plan rest." % pc
+                else:
+                    msg = "PARTIAL VERIFIED (rc=6, no fault) -> press [U] to reload post-burn snap & plan rest."
+                    note = "PARTIAL verified (rc=6, no fault) -> Stage 7 [U] to reload post-burn snap & plan rest."
+            else:
+                if pc:
+                    msg = "[PARTIAL AFTER FAULT (%s)] %d of %d rows on card; card suspect; no retries without owner review." % (
+                        fault_tag, pc[0], pc[1])
+                    note = "PARTIAL AFTER FAULT (%s): %d of %d rows on silicon; card SUSPECT -> Stage 7 [U]/[S]." % (
+                        fault_tag, pc[0], pc[1])
+                else:
+                    msg = "[PARTIAL AFTER FAULT (%s)] card suspect; no retries without owner review." % fault_tag
+                    note = "PARTIAL AFTER FAULT (%s): card SUSPECT -> Stage 7 [U]/[S]." % fault_tag
+            had_lb = bool(self.burn_note or (self.persisted_burn_note and self.persisted_burn_card == self.card_label))
+            self.burn_note = note
+            if had_lb:
+                self._save_last_burn(note=note, rc=eff_burn_rc)
+            self.log(msg)
+            return False
+        reason = _first_verify_reason(self.verify_output)
+        if was_verify_owed and dsov_ok and rc in (vb.RC_REFUSED, vb.RC_FAULT, vb.RC_WRONG_CARD):
+            if self.can_abandon_verify_required()[0]:
+                ab_card = self._abandon_card_label()
+                self.log(
+                    "Cold verify rc=%d (%s) -> verify_required still active; press [A] ABANDON %s or ./cimp burn resolve --card %s"
+                    % (rc, (reason[:60] if reason else "failed"), ab_card, ab_card)
+                )
+            else:
+                self.log("Cold verify rc=%d (%s) -> verify_required still active; run Stage 7 [C] then [V]." % (
+                    rc, (reason[:60] if reason else "failed")))
+        elif rc == vb.RC_REFUSED:
+            self.log(reason[:110] if reason else "Cold verify REFUSED (rc=1); inspect output.")
+        else:
+            self.log("Cold verify rc=%d: %s" % (rc, reason[:85] if reason else "inspect output"))
+        return False
+
+    def can_abandon_verify_required(self) -> tuple[bool, str]:
+        """Return (True, empty) when Stage 7 [A] owner-only abandon of verify_required is permitted."""
+        if self._refresh_bench_conflict():
+            return False, self._bench_conflict_refusal()
+        if self.hunt_alive():
+            return False, "REFUSED: hunt is running; cannot abandon verify_required."
+        if self._controller_lock_busy():
+            return False, "REFUSED: controller bench lock busy (another cimp hunt or burn is active)."
+        vr = self._get_verify_required()
+        if vr is None:
+            return False, "REFUSED: no persisted cold verify_required marker is active."
+        if _is_raw_corrupt_vr(vr):
+            return False, _CORRUPT_BURNSTATE_MSG
+        if _is_conflict_sentinel(vr):
+            return False, "REFUSED: bench identity conflict: %s" % vr.get("conflict")
+        bs = _load_burnstate_safe(self.cimp, self.profile, self.card_label, cfg=self.eff)
+        if str(bs.get("armed_boot_id") or "").strip() or self._armed_or_cold_cycle_required():
+            return False, self._no_cold_advice(
+                "REFUSED: bench is still armed; run Stage 7 [C] cold power cycle before abandoning verify.")
+        cycled_bid = str(bs.get("cycled_boot_id") or bs.get("last_cold_cycle_boot_id") or "").strip()
+        burn_bid = str(vr.get("burn_boot_id") or self.burn_boot_id or "").strip()
+        if not self.cold_cycled or not cycled_bid or (burn_bid and cycled_bid == burn_bid):
+            return False, self._no_cold_advice(
+                "REFUSED: no cold cycle recorded since burn; run Stage 7 [C] first before abandoning verify.")
+        target_card = str(vr.get("card") or self.card_label or "").strip()
+        if hasattr(cp, "can_abandon_verify_entry"):
+            return cp.can_abandon_verify_entry(bs, vr, card_label=target_card)
+        vr_rc = vr.get("rc")
+        vr_psha = str(vr.get("plan_sha256") or "").strip()
+        vr_ssha = str(vr.get("snapshot_sha256") or "").strip()
+        has_burned_pair = bool(vr_psha or vr_ssha)
+        is_unbounded = bool(vr.get("corrupt")) and not has_burned_pair
+        if not is_unbounded:
+            if vr_rc in ("pending", "unknown") or bool(vr.get("corrupt")):
+                lvr, lv_bid, lv_dsov = _vr_verify_meta(bs, vr)
+                has_cold_attempt = (
+                    isinstance(lvr, int)
+                    and not isinstance(lvr, bool)
+                    and lv_dsov == 1
+                    and bool(lv_bid)
+                    and (not burn_bid or lv_bid != burn_bid)
+                )
+                if not has_cold_attempt:
+                    return (
+                        False,
+                        "REFUSED: run Stage 7 [V] cold verify on the new boot first "
+                        "(burned plan/snapshot pair requires a recorded cold DSOV=1 verify attempt before abandoning).",
+                    )
+            elif not self._has_cold_verify_fail_for_abandon(vr, bs=bs):
+                return (
+                    False,
+                    "REFUSED: run Stage 7 [V] cold verify on the new boot first "
+                    "(owner-only abandon requires a recorded cold DSOV=1 verify with rc 1, 3, or 5, "
+                    "or an unrecoverable corrupt burn state without a burned pair).",
+                )
+        return True, ""
+
+    def abandon_verify_required(self, typed_token: str) -> tuple[bool, str]:
+        """Stage 7 [A] owner-only escape: replace verify_required with persisted suspect (journaled)."""
+        ok_can, why_can = self.can_abandon_verify_required()
+        if not ok_can:
+            self.log(why_can)
+            return False, why_can
+        vr = self._get_verify_required() or {}
+        vr_card = str(vr.get("card") or "").strip()
+        active_card = (self.card_label or "").strip()
+        target_card = vr_card or active_card
+        if vr_card and active_card and active_card != vr_card and typed_token != ("ABANDON " + vr_card):
+            msg = (
+                "REFUSED: owed verify_required belongs to card %r (active card is %r); "
+                "confirmation must match exact 'ABANDON %s'." % (vr_card, active_card, vr_card)
+            )
+            self.log(msg)
+            return False, msg
+        try:
+            with _bench_locked(self.cimp, self.profile, cfg=self.eff):
+                ok, msg = cp.abandon_verify_required(
+                    self.cimp, self.profile, target_card, typed_token,
+                    source="tui",
+                    cfg=self.eff,
+                )
+        except _conflict_exc_types(self.cimp) as e:
+            self._record_bench_conflict(e)
+            ok, msg = False, self._bench_conflict_refusal()
+        except SystemExit as e:
+            msg = str(e)
+            self.log(msg)
+            return False, msg
+        except (OSError, ValueError) as e:
+            ok, msg = False, "REFUSED: could not abandon verify_required: %s" % e
+        self._get_verify_required()
+        self._get_suspect()
+        if ok:
+            self.verify_persist_failed = False
+            self.verify_clear_refused = False
+            self.verify_clear_refused_reason = ""
+            self.suspect_acked = False
+            self._invalidate_preburn()
+            if not self._verify_owed() and "run Stage 7 [V]" in str(self.burn_note or ""):
+                self.burn_note = ""
+                self._clear_last_burn_record()
+            self.log(msg or "verify_required abandoned; card marked SUSPECT (ack via Stage 7 [S]).")
+        else:
+            self.log(msg or "REFUSED: exact ABANDON %s confirmation required." % target_card)
+        return ok, msg
+
+    def ack_suspect(self, typed_token: str) -> tuple[bool, str]:
+        """Stage 7 [S] / [U]: acknowledge & journal persisted suspect marker, clearing Stages 4-6 block."""
+        if self._refresh_bench_conflict():
+            msg = self._bench_conflict_refusal()
+            self.log(msg)
+            return False, msg
+        if self.hunt_alive():
+            msg = "REFUSED: hunt is running; cannot acknowledge suspect."
+            self.log(msg)
+            return False, msg
+        if self._controller_lock_busy():
+            msg = "REFUSED: controller bench lock busy (another cimp hunt or burn is active)."
+            self.log(msg)
+            return False, msg
+        sp = self._get_suspect()
+        if sp is None:
+            msg = "No persisted SUSPECT marker is active."
+            self.log(msg)
+            return False, msg
+        if isinstance(sp, dict) and _is_conflict_sentinel(sp):
+            msg = "REFUSED: bench identity conflict: %s" % sp.get("conflict")
+            self.log(msg)
+            return False, msg
+        if isinstance(sp, dict) and sp.get("corrupt"):
+            self.log(_CORRUPT_BURNSTATE_MSG)
+            return False, _CORRUPT_BURNSTATE_MSG
+        target_card = str(sp.get("card") or self.card_label or "").strip() if isinstance(sp, dict) else self.card_label
+        sp_bid = str(sp.get("burn_boot_id") or "").strip() if isinstance(sp, dict) else ""
+        try:
+            with _bench_locked(self.cimp, self.profile, cfg=self.eff):
+                ok, msg = cp.ack_suspect(
+                    self.cimp, self.profile, target_card, typed_token, source="tui", cfg=self.eff,
+                )
+        except _conflict_exc_types(self.cimp) as e:
+            self._record_bench_conflict(e)
+            ok, msg = False, self._bench_conflict_refusal()
+        except SystemExit as e:
+            msg = str(e)
+            self.log(msg)
+            return False, msg
+        except (OSError, ValueError) as e:
+            ok, msg = False, "REFUSED: could not acknowledge suspect: %s" % e
+        self._get_suspect()
+        if ok:
+            self.suspect_acked = True
+            if sp_bid:
+                self._acked_suspect_boot_ids.add(sp_bid)
+                if not self.last_verified_burn_boot_id:
+                    self.last_verified_burn_boot_id = sp_bid
+            self.verify_clear_refused = False
+            self.verify_clear_refused_reason = ""
+            if self.verify_rc not in (vb.RC_OK, vb.RC_PARTIAL):
+                self.verify_rc = None
+                self.after_snap_path = ""
+                self.after_info = None
+            if not self._is_suspect() and not self._verify_owed():
+                if self.verify_rc != vb.RC_PARTIAL:
+                    self._clear_last_burn_record()
+                    self.burn_note = ""
+        self.log(msg or ("SUSPECT acknowledged and cleared." if ok else "REFUSED: exact SUSPECT required."))
+        return ok, msg
+
+    def ack_media_functional(self, typed_token: str) -> tuple[bool, str]:
+        """Stage 7 [K]: acknowledge & journal functional media engine verification (exact 'MEDIA OK <card>')."""
+        if self._refresh_bench_conflict():
+            msg = self._bench_conflict_refusal()
+            self.log(msg)
+            return False, msg
+        if self.hunt_alive():
+            msg = "REFUSED: hunt is running; cannot acknowledge media verification."
+            self.log(msg)
+            return False, msg
+        if self._controller_lock_busy():
+            msg = "REFUSED: controller bench lock busy (another cimp hunt or burn is active)."
+            self.log(msg)
+            return False, msg
+        mf = self._get_media_functional_owed()
+        if mf is None:
+            msg = "No persisted media_functional_owed marker is active."
+            self.log(msg)
+            return False, msg
+        if isinstance(mf, dict) and _is_conflict_sentinel(mf):
+            msg = "REFUSED: bench identity conflict: %s" % mf.get("conflict")
+            self.log(msg)
+            return False, msg
+        if isinstance(mf, dict) and mf.get("corrupt"):
+            if mf.get("unsupported_format"):
+                msg = cp._format_unsupported_format_refusal(mf.get("unsupported_format"), mf.get("paths"))
+                self.log(msg)
+                return False, msg
+            self.log(_CORRUPT_BURNSTATE_MSG)
+            return False, _CORRUPT_BURNSTATE_MSG
+        target_card = str(mf.get("card") or self.card_label or "").strip() if isinstance(mf, dict) else self.card_label
+        try:
+            lm = self._last_live_macs or None
+            want_die = (
+                str((mf or {}).get("die_id_sha256") or "").strip().lower()
+                or _snapshot_die_id_sha256(self.snap_path, self.info)
+            )
+            with _bench_locked(self.cimp, self.profile, cfg=self.eff, live_macs=lm):
+                ok, msg = _call_with_supported_kwargs(
+                    cp.ack_media_functional,
+                    self.cimp, self.profile, target_card, typed_token,
+                    source="tui", cfg=self.eff, die_id_sha256=want_die, live_macs=lm,
+                )
+        except _conflict_exc_types(self.cimp) as e:
+            self._record_bench_conflict(e)
+            ok, msg = False, self._bench_conflict_refusal()
+        except SystemExit as e:
+            msg = str(e)
+            self.log(msg)
+            return False, msg
+        except (OSError, ValueError) as e:
+            ok, msg = False, "REFUSED: could not acknowledge media_functional_owed: %s" % e
+        self._get_media_functional_owed()
+        if ok:
+            if not self._is_media_functional_owed():
+                self.media_acked_card = target_card or self.card_label or "default"
+            if not self._is_suspect() and not self._verify_owed() and not self._is_media_functional_owed():
+                if self.verify_rc in (getattr(vb, "RC_MEDIA_UNVERIFIED", 7), getattr(vb, "RC_MEDIA_PARTIAL_UNVERIFIED", 8)):
+                    self._clear_last_burn_record()
+                    self.burn_note = ""
+        self.log(msg or ("MEDIA OK acknowledged and cleared." if ok else "REFUSED: exact MEDIA OK %s required." % target_card))
+        return ok, msg
+
+    def use_verified_postburn_snapshot(self, confirm_suspect: bool = False) -> bool:
+        """One-key post-PARTIAL reload (T4): promote verified cold post-burn snap as Pass 2 baseline."""
+        if self._verify_owed():
+            self.log(self._verify_owed_replace_refusal())
+            return False
+        rc_media_unv = getattr(vb, "RC_MEDIA_UNVERIFIED", 7)
+        rc_media_part_unv = getattr(vb, "RC_MEDIA_PARTIAL_UNVERIFIED", 8)
+        if self.verify_rc == rc_media_unv:
+            self.log(
+                "REFUSED: [U] is disabled after rc=7 (REGISTERS AT TARGET; ENGINES NOT VERIFIED): "
+                "all planned rows are already at target; run functional media tests instead of re-planning."
+            )
+            return False
+        if self.verify_rc == rc_media_part_unv:
+            self.log(
+                "REFUSED: [U] is disabled after rc=8 (PARTIAL; MEDIA ENGINES NOT VERIFIED): "
+                "no Green-only resume after partial media burn; run functional media tests and plan remaining "
+                "media rows in a separate extended pass with a verified sweep."
+            )
+            return False
+        ok_mf, why_mf = self._check_media_functional_not_owed()
+        if not ok_mf:
+            self.log(why_mf)
+            return False
+        if self.verify_rc != vb.RC_PARTIAL:
+            self.log("REFUSED: [U] is for verified PARTIAL burns (run [C] ColdCycle then [V] Verify first).")
+            return False
+        if not self.after_snap_path or not os.path.isfile(self.after_snap_path) or not self.after_info:
+            self.log("REFUSED: verified cold post-burn snapshot missing; re-run [V] Capture & Verify.")
+            return False
+        try:
+            with open(self.after_snap_path, encoding="utf-8") as fh:
+                raw_obj = json.load(fh)
+            dsov = int(str(raw_obj.get("regs", {}).get("DSOV", "0x0")), 0)
+        except (OSError, ValueError) as e:
+            self.log("REFUSED: post-burn snapshot unreadable: %s" % e)
+            return False
+        if dsov != 1:
+            self.log("REFUSED: post-burn snapshot has DSOV!=1; not a verified cold boot.")
+            return False
+        need_suspect = self.partial_requires_suspect_confirm() or self._is_suspect()
+        if need_suspect and not confirm_suspect:
+            eff_rc = self._effective_last_burn_rc()
+            rc_lbl = str(eff_rc) if eff_rc is not None else "unknown"
+            self.log(
+                "REFUSED: prior burn fault/unknown (rc=%s) makes this card suspect; "
+                "confirm SUSPECT after owner review before reloading." % rc_lbl
+            )
+            return False
+        if self._is_suspect():
+            ok_ack, _msg_ack = self.ack_suspect("SUSPECT")
+            if not ok_ack:
+                return False
+
+        new_snap = self.after_snap_path
+        if not self.load_snapshot(new_snap):
+            return False
+
+        # Update profile card identity (gpc, smc, die_dump, snapshot_sha256) so Pass 2 hunt does not hit IDENTITY MISMATCH
+        try:
+            data = self.cimp.load_file() or {
+                "version": self.cimp.VERSION,
+                "default_profile": self.profile,
+                "profiles": {},
+            }
+            prof = dict((data.get("profiles") or {}).get(self.profile, {}))
+            cards = dict(prof.get("cards", {}) or {})
+            c = dict(cards.get(self.card_label, {}))
+            s = self.info["summary"]
+            c.setdefault("tag", "card %s" % self.card_label)
+            c["gpc"] = s["gpc_disable"]
+            c["smc"] = "SM now=%d ceiling=%d" % (s["snap_sm_now"], s["snap_sm_ceiling"])
+            c["die_dump"] = os.path.basename(os.path.abspath(new_snap))
+            c["snapshot_sha256"] = self.info["snap_sha"]
+            c["plan_local"] = os.path.dirname(os.path.abspath(new_snap))
+            cards[self.card_label] = c
+            prof["cards"] = cards
+            prof.setdefault("card", self.card_label)
+            data.setdefault("profiles", {})[self.profile] = prof
+            data.setdefault("default_profile", self.profile)
+            data["version"] = self.cimp.VERSION
+            self.cimp.save_file(data)
+            self.reload_profile()
+        except (SystemExit, OSError, ValueError) as e:
+            self.log("Loaded post-burn snap, but profile identity update failed: %s" % str(e).splitlines()[0][:80])
+
+        # Clear Pass 1 verify/burn state cleanly for Pass 2
+        self.clear_verify_receipt()
+        self.burn_rc = None
+        self.last_burn_rc_for_verify = None
+        self._clear_last_burn_record()
+        self.arm_check_ok = None
+        self.plan_synced = False
+        self.prehunt_brief = None
+        self.prehunt_paths = None
+        self.done_stages.discard(3)
+        self.done_stages.discard(6)
+        self.stage = 2
+        self.brief_scroll = 0
+        rem = len((self.preview or {}).get("plan", {}).get("records", []) or []) if (self.preview or {}).get("state") == "ok" else 0
+        self.log(
+            "Reloaded post-burn snap (%s); profile identity updated (SM=%d, %d rows left). Lock & sync Pass 2 in Stage 2->3."
+            % (os.path.basename(new_snap), self.info["summary"]["sm_now"], rem)
+        )
+        return True
+
+    # -- HBM Memory Repair & Triage overlay actions (read-only until explicit kit export)
+
+    def hbm_has_inputs(self) -> bool:
+        return bool(self.hbm_log_files or self.hbm_addrs)
+
+    def hbm_run_triage(self) -> dict | None:
+        if not self.hbm_has_inputs():
+            self.hbm_report = None
+            self.hbm_report_lines = []
+            self.hbm_error = ""
+            return None
+        try:
+            rep = bp.run_triage(
+                log_files=list(self.hbm_log_files) if self.hbm_log_files else None,
+                diag_files=list(self.hbm_diag_files) if self.hbm_diag_files else None,
+                addrs=list(self.hbm_addrs) if self.hbm_addrs else None,
+                vram_gib=self.hbm_vram_gib,
+                is_physical=self.hbm_is_physical,
+            )
+        except (OSError, ValueError) as e:
+            self.hbm_report = None
+            self.hbm_report_lines = []
+            self.hbm_error = str(e)
+            self.log("HBM triage error: %s" % str(e).splitlines()[0][:90])
+            return None
+        self.hbm_report = rep
+        self.hbm_report_lines = bp.format_report_lines(rep)
+        self.hbm_error = ""
+        self.hbm_scroll = 0
+        self.log("HBM triage: %s (%s, %d event(s))" % (
+            rep.get("verdict", "?"), rep.get("address_space", "?"), int(rep.get("event_count", 0))))
+        return rep
+
+    def hbm_load_log(self, path: str) -> bool:
+        p = os.path.abspath(os.path.expanduser(str(path or "").strip()))
+        if not p or not os.path.isfile(p):
+            self.hbm_error = "Memtest log not found: %s" % (p or "(empty)")
+            self.log(self.hbm_error)
+            return False
+        if p not in self.hbm_log_files:
+            self.hbm_log_files.append(p)
+        self.hbm_show_snippet = False
+        self.hbm_export_info = None
+        return self.hbm_run_triage() is not None
+
+    def hbm_add_addr(self, raw_addr: str) -> bool:
+        s = str(raw_addr or "").strip()
+        if not s:
+            return False
+        try:
+            val = bp.parse_u64(s)
+            if val < 0:
+                raise ValueError("address must be non-negative")
+        except ValueError as e:
+            self.hbm_error = "Invalid hex offset/address %r: %s" % (s, e)
+            self.log(self.hbm_error)
+            return False
+        norm = "%#x" % val
+        if norm not in self.hbm_addrs:
+            self.hbm_addrs.append(norm)
+        self.hbm_show_snippet = False
+        self.hbm_export_info = None
+        return self.hbm_run_triage() is not None
+
+    def hbm_load_diag(self, path: str) -> bool:
+        p = os.path.abspath(os.path.expanduser(str(path or "").strip()))
+        if not p or not os.path.isfile(p):
+            self.hbm_error = "HBM_DIAG dmesg log not found: %s" % (p or "(empty)")
+            self.log(self.hbm_error)
+            return False
+        # HBM_DIAG maps logical Vulkan/CUDA offsets -> physical pages, so disable --physical automatically
+        self.hbm_is_physical = False
+        if p not in self.hbm_diag_files:
+            self.hbm_diag_files.append(p)
+        self.hbm_show_snippet = False
+        self.hbm_export_info = None
+        if self.hbm_has_inputs():
+            return self.hbm_run_triage() is not None
+        self.hbm_error = ""
+        self.log("Loaded HBM_DIAG log %s; press [L] or [A] to load memtest errors." % os.path.basename(p))
+        return True
+
+    def hbm_toggle_vram_gib(self) -> float:
+        self._hbm_vram_manual = True
+        self.hbm_vram_gib = 80.0 if self.hbm_vram_gib < 72.0 else 64.0
+        self._hbm_vram_source = "manual override"
+        self.hbm_export_info = None
+        if self.hbm_has_inputs():
+            self.hbm_run_triage()
+        self.log("HBM VRAM geometry set to %.0f GiB." % self.hbm_vram_gib)
+        return self.hbm_vram_gib
+
+    def hbm_toggle_physical(self) -> bool:
+        if not self.hbm_is_physical and self.hbm_diag_files:
+            self.hbm_error = "Cannot combine --physical with HBM_DIAG log (press [C] to clear diag log first)."
+            self.log("REFUSED: " + self.hbm_error)
+            return False
+        self.hbm_is_physical = not self.hbm_is_physical
+        self.hbm_export_info = None
+        if self.hbm_has_inputs():
+            self.hbm_run_triage()
+        self.log("HBM address mode: %s" % (
+            "PHYSICAL (--physical)" if self.hbm_is_physical else "VULKAN/CUDA LOGICAL OFFSET"))
+        return True
+
+    def hbm_clear(self) -> None:
+        self.hbm_log_files = []
+        self.hbm_diag_files = []
+        self.hbm_addrs = []
+        self.hbm_is_physical = False
+        self.hbm_report = None
+        self.hbm_report_lines = []
+        self.hbm_error = ""
+        self.hbm_export_info = None
+        self.hbm_show_snippet = False
+        self.hbm_scroll = 0
+        self.log("Cleared HBM triage inputs.")
+
+    def hbm_export_kit(self, export_dir: str, bdf: str, allow_large_blacklist: bool = False) -> tuple[bool, str]:
+        if not self.hbm_report:
+            msg = "REFUSED: load a memtest log ([L]) or hex offset ([A]) before exporting."
+            self.hbm_error = msg
+            self.log(msg)
+            return False, msg
+        out_dir = os.path.abspath(os.path.expanduser(str(export_dir or "").strip()))
+        try:
+            res = bp.export_retirement_kit(
+                self.hbm_report,
+                export_dir=out_dir,
+                bdf=str(bdf or "").strip(),
+                card_label=self.card_label,
+                allow_large_blacklist=allow_large_blacklist,
+            )
+        except (ValueError, OSError) as e:
+            msg = str(e)
+            self.hbm_error = msg
+            self.hbm_export_info = None
+            self.log("HBM export REFUSED: %s" % msg.splitlines()[0][:90])
+            return False, msg
+        self.hbm_export_info = res
+        self.hbm_error = ""
+        msg = "Exported retirement kit (%d 64KiB page(s), BDF %s) -> %s" % (
+            res["retired_page_count_64k"], res["bdf"], _display_path(res["export_dir"]))
+        self.log(msg)
+        return True, msg
+
+
+# ------------------------------------------------------------------ factored UI tick (testable)
+
+def _ui_tick(st: UIState, poll_live: bool | None = None, on_beep=None) -> None:
+    """One refresh tick: updates Watch and auto-advances Stage 4 -> 5 ONLY on a live session Goldilocks hold."""
+    eff_poll_live = poll_live
+    if st._live_temp_blocked_by_hold() or (
+        (st.watch_snap.get("phase") or ("", ""))[0] == "HOLD"
+        and not st._watch_snap_is_stale_pre_cycle()
+    ):
+        eff_poll_live = False
+    st.refresh_watch(poll_live=eff_poll_live)
+    active_dir, hold_since = st._active_session_run_dir()
+    if (
+        st.stage == 4
+        and active_dir
+        and not st._auto_advanced_hold
+        and is_goldilocks_hold(st.watch_snap, run_dir=active_dir, session_start_t=hold_since)
+    ):
+        st._auto_advanced_hold = True
+        st.goldilocks_seen = True
+        st.done_stages.add(4)
+        if on_beep:
+            on_beep()
+        st.stage = 5
+        st.brief_scroll = 0
+        st.log("GOLDILOCKS HIT! Auto-advancing to Stage 5 & verifying options/controller/brief...")
+        if not st.hunt_alive() and not st.detached_hunt_active():
+            st.run_preburn_verification()
+
+
+# ------------------------------------------------------------------ Stage 6 / 5 / 7 direct TTY screens
+
+def _flush_tty() -> None:
+    try:
+        if sys.stdin.isatty():
+            termios.tcflush(sys.stdin.fileno(), termios.TCIFLUSH)
+    except (termios.error, OSError, ValueError):
+        pass
+
+
+def _flush_modal_input() -> None:
+    """Flush curses and TTY typeahead before sensitive Stage 7 confirmation modals."""
+    try:
+        curses.flushinp()
+    except (curses.error, AttributeError):
+        pass
+    _flush_tty()
+
+
+def run_interactive_burn_screen(st: UIState, test_row_only: bool = False) -> int:
+    """Print crisp ANSI checklist and hand the real TTY directly to `cimp burn run --step`."""
+    if not (sys.stdin.isatty() and sys.stdout.isatty()):
+        print("REFUSED: Stage 6 interactive burn requires a real TTY.")
+        return vb.RC_REFUSED
+    ok, why = st.preburn_ready_for_stage6()
+    if not ok:
+        msg = why if why.startswith("REFUSED:") else ("REFUSED: %s" % why)
+        print(msg)
+        st.log(msg)
+        return vb.RC_REFUSED
+    ok_v, why_v = st._check_verify_not_owed()
+    if not ok_v:
+        print(why_v)
+        st.log(why_v)
+        return vb.RC_REFUSED
+    ok_pp, why_pp = st._check_partial_pending_not_owed()
+    if not ok_pp:
+        print(why_pp)
+        st.log(why_pp)
+        return vb.RC_REFUSED
+    ok_s, why_s = st._check_not_suspect()
+    if not ok_s:
+        print(why_s)
+        st.log(why_s)
+        return vb.RC_REFUSED
+    ok_mf, why_mf = st._check_media_functional_not_owed()
+    if not ok_mf:
+        print(why_mf)
+        st.log(why_mf)
+        return vb.RC_REFUSED
+    ok_abp, why_abp = st._check_plan_not_abandoned()
+    if not ok_abp:
+        print(why_abp)
+        st.log(why_abp)
+        return vb.RC_REFUSED
+    ok_gate, why_gate, gate = st._enforce_bench_gate(
+        action="burn",
+        allow_cached=False,
+        require_reach=True,
+        check_owed=True,
+        check_armed=True,
+        check_verify=True,
+        check_suspect=True,
+        check_replan=True,
+        check_extended=True,
+        plan_sha=st.plan_sha,
+        snap_sha=st.snap_sha,
+        snap_path=st.snap_path,
+    )
+    if not ok_gate:
+        print(why_gate)
+        st.log(why_gate)
+        return vb.RC_REFUSED
+    eff_live = gate.get("eff_live") or st.eff
+    live_macs = gate.get("live_macs") or []
+    blocked, why_b = st.persisted_boot_blocked(cfg=eff_live, live_macs=live_macs)
+    if blocked:
+        print(why_b)
+        st.log(why_b)
+        return vb.RC_REFUSED
+
+    st._used_direct_tty = True
+    st.last_cycle_cleared_arm_check = False
+    st.suspect_acked = False
+    st.last_clean_refusal_rc = None
+    st.last_burn_rc_for_verify = None
+    st.last_burn_is_legacy_unknown = False
+    st.burn_rc = None
+    st.burn_note = ""
+    st.pending_burn_lock_hint = ""
+    st._clear_last_burn_record()
+    st.clear_verify_receipt()
+
+    bold = "\033[1m"
+    cyan = "\033[36;1m"
+    green = "\033[32;1m"
+    yellow = "\033[33;1m"
+    red = "\033[31;1m"
+    dim = "\033[2m"
+    rst = "\033[0m"
+
+    ext_groups = st.allowed_optin_groups(require_preburn_brief=True)
+    ext_ordered = cb._ordered_extended_groups(ext_groups)
+    mko_burn = st.selected_media_keep_off(require_preburn_brief=True)
+    ms_burn = st.selected_media_sweep_path(require_preburn_brief=True)
+
+    print("\033[2J\033[H", end="")
+    print(cyan + "=" * 78 + rst)
+    print(bold + "  CiMP AIO  |  STAGE 6: INTERACTIVE OTP FUSE BURN (STEP-BY-STEP GO <row>)" + rst)
+    print(cyan + "=" * 78 + rst)
+    print("  Profile:     %s   Card: %s   Bench: %s" % (st.profile, st.card_label, st.eff.get("bench_host")))
+    print("  Repo HEAD:   %s" % st.repo_head)
+    print("  Plan SHA:    %s" % st.plan_sha)
+    print("  Snap SHA:    %s" % st.snap_sha)
+    if ext_ordered:
+        if mko_burn or ms_burn:
+            ms_bn = os.path.basename(ms_burn) if ms_burn else "<sweep>"
+            ms_meta = st._plan_file_media_sweep() if hasattr(st, "_plan_file_media_sweep") else {}
+            ms_mode = str((ms_meta or {}).get("mode") or "").strip()
+            mode_tag = ""
+            if ms_mode == "owner_attestation":
+                mode_tag = " [mode=owner_attestation: owner attestation, NOT a parsed probe log]"
+            elif ms_mode == "log":
+                mode_tag = " [mode=log: parsed probe log]"
+            elif ms_mode:
+                mode_tag = " [mode=%s]" % ms_mode
+            print(yellow + "  Opt-in Ext:  %s (--allow-group)  media_keep_off: set from sweep %s (values not shown; the record words below encode them)%s" % (
+                ", ".join(ext_ordered), ms_bn, mode_tag) + rst)
+        else:
+            print(yellow + "  Opt-in Ext:  %s (--allow-group)" % ", ".join(ext_ordered) + rst)
+    red_ordered = cb._ordered_red_groups(ext_groups)
+    if red_ordered:
+        print(red + "  RED Tier:    %s (--allow-group)" % ", ".join(red_ordered) + rst)
+    if st.preburn_paths:
+        print("  Brief:       %s" % st.preburn_paths[1])
+    print(dim + "-" * 78 + rst)
+
+    brief_src = st.preburn_brief or st.prehunt_brief or {}
+    col_ws = brief_src.get("column_writes") or []
+    recs = brief_src.get("records") or []
+    if col_ws:
+        print(red + "  Planned one-shot column writes (%d total; delta-only, irreversible):" % len(col_ws) + rst)
+        for i, cw in enumerate(col_ws):
+            print("    C%d. [ ] row %3d  bit %2d  wdata=%s  %s -> %s  %s (%s)" % (
+                i + 1, cw["row"], cw["bit"], cw["delta_mask"], cw["before"], cw["after"],
+                cw.get("field") or cw.get("name") or cw["group"], cw["group"]))
+    if recs:
+        print(bold + "  Planned FF records (%d total; row 1 is TEST ROW):" % len(recs) + rst)
+        for i, r in enumerate(recs):
+            tag = (yellow + "  <-- TEST ROW (verify read-back before row 2)" + rst) if i == 0 else ""
+            print("    %2d. [ ] row %3d  %s  c%d b%2d  %s -> %s  %s%s" % (
+                i + 1, r["row"], r["record"], r["chain"], r["block"],
+                r["old"], r["new"], ",".join(r["fields"]), tag))
+    print(dim + "-" * 78 + rst)
+    print(yellow + "  SAFETY: vfi_burn.py now owns this terminal directly under /run/lock/vfi-pico.lock." + rst)
+    all_rows = [cw["row"] for cw in col_ws] + [r["row"] for r in recs]
+    if all_rows:
+        n_target = 1 if test_row_only else len(all_rows)
+        r_first = all_rows[0]
+        r_last = all_rows[0] if test_row_only else all_rows[-1]
+        go_hint = ("GO %d" % r_first) if r_first == r_last else ("GO %d .. GO %d" % (r_first, r_last))
+        print("  Exact words to type:  BURN %d   then   %s   (typos re-prompt; STOP or Ctrl-C stops cleanly).\n" % (
+            n_target, go_hint))
+    else:
+        print("  Type BURN <n> and GO <row> for each row yourself. STOP or Ctrl-C stops cleanly between rows.\n")
+
+    st._disable_live_temp()
+    try:
+        cur_bid = read_bench_boot_id(st.cimp, st.profile, st.eff, st.cards, st.session_sshpass)
+        st._note_boot_id(cur_bid)
+    except KeyboardInterrupt:
+        print(yellow + "  BURN CANCELLED before touching bench (Ctrl-C); hold unchanged." + rst)
+        st.log("Burn cancelled before touching bench (Ctrl-C); hold unchanged.")
+        return vb.RC_REFUSED
+
+    argv = [
+        "run", "--card", st.card_label, "--plan", st.plan_path, "--snapshot", st.snap_path,
+        "--plan-sha256", st.plan_sha, "--snapshot-sha256", st.snap_sha, "--step",
+    ]
+    if not st.plan_synced:
+        argv.append("--sync-plan")
+    if test_row_only:
+        argv.append("--test-row-only")
+    for g in ext_groups:
+        argv.extend(["--allow-group", g])
+    if mko_burn.get("nvdec") is not None:
+        argv.extend(["--media-keep-off-nvdec", str(mko_burn["nvdec"])])
+    if mko_burn.get("nvjpg_ofa") is not None:
+        argv.extend(["--media-keep-off-nvjpg-ofa", str(mko_burn["nvjpg_ofa"])])
+    if ms_burn:
+        argv.extend(["--media-sweep", ms_burn])
+    args = cb.build_parser().parse_args(argv)
+    args.profile = st.profile
+
+    st._disable_live_temp()
+
+    _flush_tty()
+    caught_exc = False
+    err_msg = ""
+    try:
+        with cb._preserve_tty_termios():
+            rc = cb.cmd_run(st.cimp, args)
+    except SystemExit as e:
+        caught_exc = True
+        err_msg = str(e).strip()
+        rc = vb.RC_REFUSED
+    except KeyboardInterrupt:
+        caught_exc = True
+        err_msg = "interrupted by Ctrl-C"
+        rc = vb.RC_ABORTED
+    except (subprocess.TimeoutExpired, OSError) as e:
+        caught_exc = True
+        err_msg = str(e).strip()
+        rc = vb.RC_FAULT
+    _flush_tty()
+
+    bs_after = _load_burnstate_safe(st.cimp, st.profile, st.card_label, cfg=eff_live, live_macs=live_macs)
+    armed_after = str(bs_after.get("armed_boot_id") or "").strip()
+
+    if not armed_after and (rc == vb.RC_REFUSED or caught_exc):
+        rc = vb.RC_REFUSED
+        if caught_exc and err_msg == "interrupted by Ctrl-C":
+            detail = "Burn cancelled before touching bench (Ctrl-C); hold unchanged."
+            print("\n" + cyan + "=" * 78 + rst)
+            print(yellow + "  %s" % detail + rst)
+            print(cyan + "=" * 78 + rst)
+            st.log(detail)
+        else:
+            detail = err_msg or "Burn refused before touching bench; hold unchanged."
+            print("\n" + cyan + "=" * 78 + rst)
+            print(red + "  BURN REFUSED: %s" % detail + rst)
+            print(cyan + "=" * 78 + rst)
+            st.log(
+                "Burn refused before touching bench; hold unchanged."
+                if not err_msg
+                else "Burn refused before touching bench; hold unchanged (%s)." % err_msg.splitlines()[0][:80]
+            )
+        try:
+            input("\nPress Enter to return to CiMP AIO UI... ")
+        except (EOFError, KeyboardInterrupt):
+            pass
+        return vb.RC_REFUSED
+
+    if caught_exc and err_msg == "interrupted by Ctrl-C":
+        rc = 130
+    elif caught_exc and rc != vb.RC_ABORTED and err_msg:
+        print(red + "  BURN ERROR: %s" % err_msg + rst)
+
+    st.burn_rc = rc
+    if armed_after and not _is_bad_sentinel_bid(armed_after):
+        st.burn_boot_id = armed_after
+    elif cur_bid:
+        st.burn_boot_id = cur_bid
+    elif armed_after:
+        st.burn_boot_id = armed_after
+    st.window_consumed = True
+    st.window_consumed_by = "burn"
+    st.require_cold_cycle = True
+    st.cold_cycled = False
+    st.cycle_boot_id = ""
+    st._invalidate_preburn()
+    st.clear_verify_receipt()
+
+    vr_existing = bs_after.get("verify_required") if isinstance(bs_after.get("verify_required"), dict) else None
+    outcome_rc = rc
+    if vr_existing and isinstance(vr_existing.get("rc"), int) and not isinstance(vr_existing.get("rc"), bool):
+        if not _is_clean_partial_burn_rc(vr_existing["rc"]):
+            outcome_rc = vr_existing["rc"]
+    persist_err_msg = ""
+    if _burn_rc_requires_verify(outcome_rc):
+        st.last_burn_rc_for_verify = outcome_rc
+        outcome_bid = st.burn_boot_id if (st.burn_boot_id and not _is_bad_sentinel_bid(st.burn_boot_id)) else (cur_bid or "")
+        try:
+            with _bench_locked(st.cimp, st.profile, cfg=eff_live, live_macs=live_macs):
+                _call_with_supported_kwargs(
+                    cp.record_burn_outcome,
+                    st.cimp, st.profile, st.card_label, outcome_bid, outcome_rc,
+                    plan_sha256=st.plan_sha, snapshot_sha256=st.snap_sha,
+                    plan_path=str(st.plan_path or ""), snapshot_path=str(st.snap_path or ""),
+                    cfg=eff_live, live_macs=live_macs,
+                )
+        except (SystemExit, ValueError, OSError) as e:
+            st.verify_persist_failed = True
+            persist_err_msg = (
+                "ERROR: could not persist verify-owed state (%s); do not continue! Run Stage 7 [C] then [V]." % e
+            )
+            print(red + bold + "  " + persist_err_msg + rst)
+            st.log(persist_err_msg)
+        st._get_verify_required()
+
+    print("\n" + cyan + "=" * 78 + rst)
+    pp_epi = st._get_partial_pending()
+    if pp_epi:
+        st.burn_note = "BURN STOPPED (rc=%d). %s" % (rc, cp.format_partial_pending_warning(pp_epi[0]))
+        print(red + bold + "  " + st.burn_note + rst)
+    elif rc == vb.RC_OK and test_row_only:
+        st.burn_note = "TEST ROW BURNED (rc=0). Inspect read-back; cold-cycle before remaining rows."
+        print(yellow + "  " + st.burn_note + rst)
+    elif rc == vb.RC_OK:
+        st.done_stages.add(6)
+        st.burn_note = "BURN COMPLETE (rc=0). Cold power cycle required before verification (Stage 7)."
+        print(green + "  " + st.burn_note + rst)
+    elif rc == vb.RC_REFUSED:
+        st.burn_note = "Refused before arming (rc=1; nothing was programmed); cold-cycle via Stage 7 [C] if marked armed."
+        print(red + "  " + st.burn_note + rst)
+    elif rc == vb.RC_PARTIAL:
+        st.burn_note = "PARTIAL BURN (rc=6). Inspect read-back/journal; cold cycle required before verify."
+        print(yellow + "  " + st.burn_note + rst)
+    elif rc == vb.RC_ABORTED:
+        verify_recorded = bool(st._verify_owed())
+        if armed_after or verify_recorded:
+            st.burn_note = (
+                "STOPPED CLEANLY / ABORTED (rc=2, CONSERVATIVE ARMED HOLD, verify owed, no fault) -> "
+                "run Stage 7 [C] then [V] to verify partial progress"
+            )
+            print(yellow + "  BURN STOPPED CLEANLY (rc=2): operator cancelled at BURN N or stopped at GO <row>." + rst)
+            print(
+                red + bold
+                + "  CONSERVATIVE ARMED HOLD: treat the controller as armed until [C] cold-cycles the bench (do not touch the card)."
+                + rst
+            )
+            print(
+                yellow
+                + "  Burnstate conservatively recorded armed + cold verify owed (rc=2 covers both pre-arm cancel and mid-burn stop)."
+                + rst
+            )
+            print("  NO HARDWARE FAULT. Any rows reported 'burned' above passed in-session read-back;")
+            print("  only cold verify ([V]) confirms them on silicon; remaining rows were NOT touched.")
+            print("  Next: press Enter -> Stage 7 [C] Cold Power Cycle -> [V] Verify to see exact rows on silicon.")
+        else:
+            st.burn_note = "STOPPED CLEANLY / ABORTED (rc=2, no fault, burnstate clear) -> verify via Stage 7 [C] then [V] if unsure"
+            print(yellow + "  BURN STOPPED CLEANLY (rc=2): operator cancelled at BURN N or stopped at GO <row> (no armed/verify marker recorded)." + rst)
+            print("  NO HARDWARE FAULT. Any rows reported 'burned' above passed in-session read-back;")
+            print("  only cold verify ([V]) confirms them on silicon; remaining rows were NOT touched.")
+            print("  Next: press Enter -> Stage 7 [C] Cold Power Cycle -> [V] Verify to see exact rows on silicon.")
+    elif rc == vb.RC_WINDOW:
+        st.burn_note = "WINDOW CLOSED / NOT READY (rc=4; nothing programmed). Cold-cycle via Stage 7 [C], then hunt a fresh window in Stage 4."
+        print(red + "  " + st.burn_note + rst)
+    elif rc == vb.RC_WRONG_CARD:
+        st.burn_note = (
+            "WRONG CARD detected (rc=5; nothing programmed): "
+            "cold-cycle via Stage 7 [C], then verify physical card / load matching snapshot in Stage 1."
+        )
+        print(red + "  " + st.burn_note + rst)
+    elif rc == 255:
+        st.burn_note = "SSH CONNECTION LOST (rc=255). Burn state UNKNOWN; cold cycle and verify before any retry."
+        print(red + "  " + st.burn_note + rst)
+        print(red + bold + "  CONTROLLER MAY STILL BE ARMED; DO NOT TOUCH THE CARD! Run Stage 7 [C] then [V]." + rst)
+    elif rc < 0:
+        st.burn_note = "BURN KILLED BY SIGNAL (rc=%d, sig=%d). State UNKNOWN; cold cycle and verify." % (rc, -rc)
+        print(red + "  " + st.burn_note + rst)
+        print(red + bold + "  CONTROLLER MAY STILL BE ARMED; DO NOT TOUCH THE CARD! Run Stage 7 [C] then [V]." + rst)
+    elif rc >= 128:
+        st.burn_note = "BURN KILLED BY SIGNAL (rc=%d, sig=%d). State UNKNOWN; cold cycle and verify." % (rc, rc - 128)
+        print(red + "  " + st.burn_note + rst)
+        print(red + bold + "  CONTROLLER MAY STILL BE ARMED; DO NOT TOUCH THE CARD! Run Stage 7 [C] then [V]." + rst)
+    elif rc == vb.RC_FAULT:
+        st.burn_note = "BURN FAULT (rc=3). Cold cycle required before retrying or verifying."
+        print(red + "  " + st.burn_note + rst)
+        print(red + bold + "  CONTROLLER MAY STILL BE ARMED; DO NOT TOUCH THE CARD! Run Stage 7 [C] then [V]." + rst)
+    else:
+        st.burn_note = "BURN STOPPED/FAULT (rc=%d). Cold cycle required before retrying or verifying." % rc
+        print(red + "  " + st.burn_note + rst)
+    if persist_err_msg:
+        print(red + bold + "  " + persist_err_msg + rst)
+    print(cyan + "=" * 78 + rst)
+    st._save_last_burn()
+    st.log(st.burn_note)
+    if persist_err_msg:
+        st.log(persist_err_msg)
+    try:
+        input("\nPress Enter to return to CiMP AIO UI... ")
+    except (EOFError, KeyboardInterrupt):
+        pass
+    return rc
+
+
+def run_interactive_arm_check_screen(st: UIState) -> int:
+    """Suspend curses and run non-destructive `cimp burn arm-check`. Consumes this held window (B2)."""
+    ok_pf, why_pf = st._check_local_bench_preflight(check_extended=True)
+    if not ok_pf:
+        print(why_pf)
+        st.log(why_pf)
+        return vb.RC_REFUSED
+    if st.hunt_alive():
+        st.log("REFUSED: hunt is running; cannot arm-check.")
+        return vb.RC_REFUSED
+    if st._controller_lock_busy():
+        st.log("REFUSED: controller bench lock busy (another cimp hunt or burn is active).")
+        return vb.RC_REFUSED
+    if not st.plan_path or not st.snap_path:
+        st.log("REFUSED: lock plan and snapshot in Stage 3 before arm-check.")
+        return vb.RC_REFUSED
+    if st.window_consumed:
+        st.log(st._no_cold_advice("REFUSED: held window was already consumed; cold-cycle (Stage 7 [C]) and hunt a fresh hold."))
+        return vb.RC_REFUSED
+    if st.require_cold_cycle:
+        st.log(st._no_cold_advice("REFUSED: cold power cycle required (Stage 7 [C]) before arm-check."))
+        return vb.RC_REFUSED
+    ok_abp, why_abp = st._check_plan_not_abandoned()
+    if not ok_abp:
+        st.log(why_abp)
+        return vb.RC_REFUSED
+    ok_v, why_v = st._check_verify_not_owed()
+    if not ok_v:
+        st.log(why_v)
+        return vb.RC_REFUSED
+    ok_s, why_s = st._check_not_suspect()
+    if not ok_s:
+        st.log(why_s)
+        return vb.RC_REFUSED
+    ok_pp, why_pp = st._check_partial_pending_not_owed()
+    if not ok_pp:
+        st.log(why_pp)
+        return vb.RC_REFUSED
+    ok_mf, why_mf = st._check_media_functional_not_owed()
+    if not ok_mf:
+        st.log(why_mf)
+        return vb.RC_REFUSED
+    ok_gate, why_gate, gate = st._enforce_bench_gate(
+        action="arm-check",
+        allow_cached=False,
+        require_reach=True,
+        check_owed=True,
+        check_armed=True,
+        check_verify=True,
+        check_suspect=True,
+        check_replan=True,
+        check_extended=True,
+        check_media_owed=True,
+        plan_sha=st.plan_sha,
+        snap_sha=st.snap_sha,
+        snap_path=st.snap_path,
+    )
+    if not ok_gate:
+        print(why_gate)
+        st.log(why_gate)
+        return vb.RC_REFUSED
+    eff_live = gate.get("eff_live") or st.eff
+    live_macs = gate.get("live_macs") or []
+    blocked, why_b = st.persisted_boot_blocked(cfg=eff_live, live_macs=live_macs)
+    if blocked:
+        st.log(why_b)
+        return vb.RC_REFUSED
+    st._used_direct_tty = True
+    st.last_cycle_cleared_arm_check = False
+    st.clear_verify_receipt()
+    print("\033[2J\033[H", end="")
+    print("=== CiMP AIO: Non-Destructive Silicon arm-check (PROGRAM/FUSEWDATA blocked) ===")
+    print("Note: arm-check arms the controller and consumes this hold window.")
+    print("After arm-check, cold-cycle (Stage 7 [C]) and hunt a fresh hold before burning.\n")
+
+    st._disable_live_temp()
+    try:
+        cur_bid = read_bench_boot_id(st.cimp, st.profile, st.eff, st.cards, st.session_sshpass)
+        st._note_boot_id(cur_bid)
+    except KeyboardInterrupt:
+        print("ARM-CHECK CANCELLED before starting (Ctrl-C); hold unchanged.")
+        st.log("arm-check cancelled before starting (Ctrl-C); hold unchanged.")
+        return vb.RC_REFUSED
+
+    ext_groups = st.allowed_optin_groups(require_preburn_brief=False)
+    mko_arm = st.selected_media_keep_off(require_preburn_brief=False)
+    ms_arm = st.selected_media_sweep_path(require_preburn_brief=False)
+    argv = [
+        "arm-check", "--card", st.card_label, "--plan", st.plan_path, "--snapshot", st.snap_path,
+        "--plan-sha256", st.plan_sha, "--snapshot-sha256", st.snap_sha, "--sync-plan",
+    ]
+    for g in ext_groups:
+        argv.extend(["--allow-group", g])
+    if mko_arm.get("nvdec") is not None:
+        argv.extend(["--media-keep-off-nvdec", str(mko_arm["nvdec"])])
+    if mko_arm.get("nvjpg_ofa") is not None:
+        argv.extend(["--media-keep-off-nvjpg-ofa", str(mko_arm["nvjpg_ofa"])])
+    if ms_arm:
+        argv.extend(["--media-sweep", ms_arm])
+    args = cb.build_parser().parse_args(argv)
+    args.profile = st.profile
+    st._disable_live_temp()
+
+    _flush_tty()
+    caught_exc = False
+    err_msg = ""
+    try:
+        with cb._preserve_tty_termios():
+            rc = cb.cmd_arm_check(st.cimp, args)
+    except SystemExit as e:
+        caught_exc = True
+        err_msg = str(e).strip()
+        rc = vb.RC_REFUSED
+    except KeyboardInterrupt:
+        caught_exc = True
+        err_msg = "interrupted by Ctrl-C"
+        rc = vb.RC_ABORTED
+    except (subprocess.TimeoutExpired, OSError) as e:
+        caught_exc = True
+        err_msg = str(e).strip()
+        rc = vb.RC_FAULT
+    _flush_tty()
+
+    bs_after = _load_burnstate_safe(st.cimp, st.profile, st.card_label, cfg=eff_live, live_macs=live_macs)
+    armed_after = str(bs_after.get("armed_boot_id") or "").strip()
+
+    if not armed_after and (rc == vb.RC_REFUSED or caught_exc):
+        rc = vb.RC_REFUSED
+        detail = err_msg or "arm-check refused before touching bench; hold unchanged."
+        print("ARM-CHECK REFUSED: %s" % detail)
+        st.log(
+            "arm-check refused before touching bench; hold unchanged."
+            if not err_msg
+            else "arm-check refused before touching bench; hold unchanged (%s)." % err_msg.splitlines()[0][:80]
+        )
+        try:
+            input("\nPress Enter to return to CiMP AIO UI... ")
+        except (EOFError, KeyboardInterrupt):
+            pass
+        return vb.RC_REFUSED
+
+    if caught_exc and rc == vb.RC_ABORTED:
+        print("\nARM-CHECK INTERRUPTED (Ctrl-C): controller may be armed; cold-cycle before burning.")
+    elif caught_exc and err_msg:
+        print("ARM-CHECK ERROR: %s" % err_msg)
+
+    st.window_consumed = True
+    st.window_consumed_by = "arm-check"
+    st.require_cold_cycle = True
+    st.cold_cycled = False
+    st.cycle_boot_id = ""
+    st.burn_rc = None
+    st.last_clean_refusal_rc = None
+    if armed_after and not _is_bad_sentinel_bid(armed_after):
+        st.burn_boot_id = armed_after
+    elif cur_bid:
+        st.burn_boot_id = cur_bid
+    elif armed_after:
+        st.burn_boot_id = armed_after
+    st._invalidate_preburn()
+    st.clear_verify_receipt()
+    st.arm_check_ok = (rc == vb.RC_OK)
+    if rc == vb.RC_REFUSED:
+        msg = "Refused before arming (rc=1; nothing was programmed); cold-cycle via Stage 7 [C] if marked armed."
+        print(msg)
+        st.log(msg)
+    else:
+        msg = "arm-check %s (rc=%d); window consumed -> cold-boot before burning." % ("PASS" if rc == vb.RC_OK else "FAILED", rc)
+        st.log(msg)
+    try:
+        input("\nPress Enter to return to CiMP AIO UI... ")
+    except (EOFError, KeyboardInterrupt):
+        pass
+    return rc
+
+
+def run_cold_ipmi_cycle_screen(st: UIState) -> bool:
+    """Suspend curses and run a real cold power cycle via tools/runner/cycle.sh + boot_id verification."""
+    ok_pf, why_pf = st._check_local_bench_preflight(check_extended=True, for_cycle=True)
+    if not ok_pf:
+        print(why_pf)
+        st.log(why_pf)
+        return False
+    if st.hunt_alive():
+        st.log("REFUSED: hunt is running; stop hunt before cold power cycle.")
+        return False
+    if st._controller_lock_busy():
+        st.log("REFUSED: controller bench lock busy (another cimp hunt or burn is active).")
+        return False
+    st._used_direct_tty = True
+    print("\033[2J\033[H", end="")
+    print("=== CiMP AIO: Cold Power Cycle (Normal Boot, No Glitch) ===\n")
+    try:
+        ok_lk, why_lk = probe_bench_locks_free(st.cimp, st.profile, st.eff, st.cards, st.session_sshpass)
+    except KeyboardInterrupt:
+        st.log("Cold power cycle cancelled (Ctrl-C).")
+        return False
+    armed_unreachable = False
+    if not ok_lk:
+        ssh_unreach = ("rc=255" in why_lk or "probe failed" in why_lk or "ssh unreachable" in why_lk.lower())
+        # Same rule as `./cimp cycle`: only a persisted, valid armed marker unlocks the cached-NIC offline cycle.
+        pa = st._persisted_armed_boot_id()
+        armed_unreachable = ssh_unreach and bool(pa) and pa not in cp._SENTINEL_ARMED
+        if armed_unreachable:
+            print("NOTE: bench unreachable (%s) while armed; trying an offline IPMI cold cycle (needs this bench's "
+                  "cached NICs and recorded BMC)." % why_lk)
+        elif ssh_unreach and pa == "__corrupt__":
+            msg_c = (
+                "REFUSED: burnstate file is unreadable/corrupt and bench is unreachable (%s); power on the bench first, "
+                "then cold-cycle via Stage 7 [C] or ./cimp cycle (preserves/sets verify_required until Stage 7 [V] or "
+                "clear-verify); never delete bench-burnstate.json by hand" % why_lk
+            )
+            print(msg_c)
+            try:
+                input("\nPress Enter to return to CiMP AIO UI... ")
+            except (EOFError, KeyboardInterrupt):
+                pass
+            st.log(msg_c)
+            return False
+        else:
+            print("REFUSED: %s" % why_lk)
+            vr_cur = st._get_verify_required()
+            burn_lock_busy = ("rc=10" in why_lk or "vfi-burn.lock" in why_lk or "bench burn lock busy" in why_lk.lower())
+            if burn_lock_busy and isinstance(vr_cur, dict) and vr_cur.get("rc") == "pending":
+                sess_parts: list[str] = []
+                wpid = vr_cur.get("wrapper_pid")
+                wtty = str(vr_cur.get("tty") or "").strip()
+                wtmux = str(vr_cur.get("tmux_pane") or "").strip()
+                if wpid is not None and str(wpid).strip():
+                    sess_parts.append("pid=%s" % wpid)
+                if wtty:
+                    sess_parts.append("tty=%s" % wtty)
+                if wtmux:
+                    sess_parts.append("tmux_pane=%s" % wtmux)
+                sess_s = (" (%s)" % ", ".join(sess_parts)) if sess_parts else ""
+                hint_stop = (
+                    "An earlier burn session%s may still be waiting at a GO prompt: "
+                    "answer STOP in that terminal (do not kill the burner blindly)" % sess_s
+                )
+                st.pending_burn_lock_hint = hint_stop
+                print("HINT: %s" % hint_stop)
+                log_msg = "Cold cycle refused: %s. %s" % (why_lk, hint_stop)
+            else:
+                log_msg = "Cold cycle refused: %s" % why_lk
+            try:
+                input("\nPress Enter to return to CiMP AIO UI... ")
+            except (EOFError, KeyboardInterrupt):
+                pass
+            st.log(log_msg)
+            return False
+
+    # Cached NICs only for an armed bench whose lock probe found SSH unreachable (same rule as `./cimp cycle`).
+    ok_pre, why_pre, pre_gate = st._enforce_bench_gate(
+        action="cycle",
+        allow_cached=armed_unreachable,
+        require_reach=True,
+        check_owed=False,
+        check_armed=False,
+        check_verify=False,
+        check_suspect=False,
+        check_replan=False,
+        check_extended=True,
+    )
+    if not ok_pre:
+        print(why_pre)
+        st.log(why_pre)
+        _flush_tty()
+        try:
+            input("\nPress Enter to return to CiMP AIO UI... ")
+        except (EOFError, KeyboardInterrupt):
+            pass
+        return False
+    pre_eff = pre_gate.get("eff_live") or st.eff
+    pre_live_macs = pre_gate.get("live_macs") or []
+
+    pp_list_cyc = st._get_partial_pending()
+    force_partial_cyc = bool(pp_list_cyc)
+    pp_entry_cyc = dict(pp_list_cyc[0]) if force_partial_cyc else None
+    pp_card_cyc = str((pp_entry_cyc or {}).get("card") or st.card_label or "default").strip() or "default"
+    need_discard = (not force_partial_cyc) and st.has_active_hold() and not st._armed_or_cold_cycle_required()
+    eff_off, off_over_cap, off_note = _offwait_info(st.eff)
+    if force_partial_cyc:
+        want = "FORCE CYCLE PARTIAL %s" % pp_card_cyc
+        print("WARNING: " + cp.format_partial_pending_warning(pp_entry_cyc, include_force_hint=False))
+        prompt = "Type exact %r to force cold power cycle (anything else cancels): " % want
+    elif need_discard:
+        print("WARNING: an unburned hold is currently active on the bench.")
+        prompt = "Type DISCARD HOLD to power-cycle and drop this hold (anything else cancels): "
+        want = "DISCARD HOLD"
+    else:
+        prompt = "Type CYCLE to confirm cold power cycle via cycle.sh (anything else cancels): "
+        want = "CYCLE"
+    print("-" * 78)
+    print("  What this does:")
+    if force_partial_cyc:
+        print("    - WARNING: a half-taken / partial fuse row is pending; a cold boot applies it permanently.")
+        print("    - Do NOT cold-boot on your own; keep the window and journal and stop for an owner decision.")
+    if off_over_cap:
+        print("    - %s" % off_note)
+    else:
+        print("    - Powers the bench host fully OFF for %s," % off_note)
+        print("      then boots cleanly into the default entry with NO glitch.")
+    print("    - Verifies /proc/sys/kernel/random/boot_id actually changed after power-on.")
+    print("    - Clears any persisted armed burnstate marker once the cold boot is verified")
+    print("      (preserves any owed cold-verify requirement until Stage 7 [V] completes).")
+    if force_partial_cyc:
+        print("  Reversible? NO if a partial fuse record is applied by the cold boot.")
+    else:
+        print("  Reversible? Yes (no fuses written; drops any live hold on the bench).")
+    print("  Cancel: press empty Enter (or anything other than %r) to cancel safely." % want)
+    print("-" * 78)
+    print("Target: %s  power=%s%s  offwait=%s" % (
+        st.eff.get("bench_host"), st.eff.get("power"),
+        ("  ipmi_host=%s" % st.eff.get("ipmi_host")) if st.eff.get("power") == "ipmi" else "", off_note))
+    # Recorded BMC LAN MAC checked before the typed confirmation: another MAC at ipmi_host may be another machine.
+    try:
+        bmc_pre_ok, bmc_pre_msg = cp.bmc_recorded_mac_check(st.cimp, st.profile, st.eff)
+    except KeyboardInterrupt:
+        bmc_pre_ok, bmc_pre_msg = False, "Cold power cycle cancelled (Ctrl-C) before the confirmation; bench untouched."
+    if bmc_pre_msg:
+        print(bmc_pre_msg)
+        st.log(bmc_pre_msg)
+    if not bmc_pre_ok:
+        _flush_tty()
+        try:
+            input("\nPress Enter to return to CiMP AIO UI... ")
+        except (EOFError, KeyboardInterrupt):
+            pass
+        return False
+    if force_partial_cyc and not (sys.stdin.isatty() and sys.stdout.isatty()):
+        print("REFUSED: forcing a cold cycle with partial_pending requires an interactive terminal (TTY).")
+        st.log("Cold cycle refused (non-TTY with partial_pending).")
+        return False
+    _flush_tty()
+    try:
+        ans = input(prompt)
+    except (EOFError, KeyboardInterrupt):
+        ans = ""
+    if ans != want:
+        st.log("Cold power cycle cancelled%s." % (" (partial_pending unchanged)" if force_partial_cyc else ""))
+        return False
+
+    try:
+        lock_fd = st.cimp.acquire_controller_lock(st.profile)
+    except _conflict_exc_types(st.cimp) as e:
+        st._record_bench_conflict(e)
+        msg = st._bench_conflict_refusal()
+        print(msg)
+        st.log(msg)
+        _flush_tty()
+        try:
+            input("\nPress Enter to return to CiMP AIO UI... ")
+        except (EOFError, KeyboardInterrupt):
+            pass
+        return False
+    except SystemExit as e:
+        print("REFUSED: %s" % e)
+        st.log("Cold cycle refused: %s" % e)
+        _flush_tty()
+        try:
+            input("\nPress Enter to return to CiMP AIO UI... ")
+        except (EOFError, KeyboardInterrupt):
+            pass
+        return False
+
+    before_bid = ""
+    after_bid = ""
+    bmc_mac = ""
+    rc = 1
+    ok = False
+    prev_burn_rc = None
+    had_prior_burn = False
+    was_arm_check_only = False
+    post_gate_refused = False
+    try:
+        with _bench_locked(st.cimp, st.profile, cfg=pre_eff, live_macs=pre_live_macs or None):
+            try:
+                before_bid = read_bench_boot_id(st.cimp, st.profile, pre_eff, st.cards, st.session_sshpass)
+                gen, env, _batch = _bench_ssh_env(st.cimp, st.profile, pre_eff, st.cards, st.session_sshpass)
+            except SystemExit as e:
+                print("REFUSED: %s" % e)
+                st.log("Cold cycle refused: %s" % e)
+                return False
+            except KeyboardInterrupt:
+                print("\nCYCLE INTERRUPTED (Ctrl-C) before starting.")
+                st.cold_cycled = False
+                st.cycle_boot_id = ""
+                st.log("Cold power cycle interrupted (Ctrl-C).")
+                return False
+            env["BENCH_CONF"] = gen["bench_conf"]
+            try:
+                bmc_ok, bmc_msg, bmc_mac = cp.bmc_cycle_precheck(st.cimp, st.profile, st.eff, offline=armed_unreachable)
+            except KeyboardInterrupt:
+                print("\nCYCLE INTERRUPTED (Ctrl-C) before starting.")
+                st.cold_cycled = False
+                st.cycle_boot_id = ""
+                st.log("Cold power cycle interrupted (Ctrl-C).")
+                return False
+            if bmc_msg:
+                print(bmc_msg)
+                st.log(bmc_msg)
+            if not bmc_ok:
+                _flush_tty()
+                try:
+                    input("\nPress Enter to return to CiMP AIO UI... ")
+                except (EOFError, KeyboardInterrupt):
+                    pass
+                return False
+            if force_partial_cyc:
+                cp.append_burnstate_journal(st.cimp, st.profile, {
+                    "event": "force_cycle_partial",
+                    "card": pp_card_cyc,
+                    "source": "tui",
+                    "typed": ans,
+                    "partial_pending": pp_entry_cyc or {},
+                    "before_boot_id": before_bid,
+                    "ts": cp._utc_now_iso(),
+                })
+            cycle_sh = os.path.join(TOOLS, "runner", "cycle.sh")
+            try:
+                p = subprocess.run(["bash", cycle_sh], env=env, start_new_session=True)
+                rc = p.returncode
+            except KeyboardInterrupt:
+                print("\nCYCLE INTERRUPTED (Ctrl-C): bench state unknown; cold cycle not confirmed.")
+                rc = 130
+            except (OSError, subprocess.TimeoutExpired) as e:
+                print("CYCLE ERROR: %s" % e)
+                rc = 1
+
+            if rc == 0:
+                try:
+                    after_bid = read_bench_boot_id(st.cimp, st.profile, pre_eff, st.cards, st.session_sshpass)
+                except KeyboardInterrupt:
+                    print("\nBOOT_ID CHECK INTERRUPTED (Ctrl-C): cold cycle not confirmed.")
+                    rc = 130
+                    after_bid = ""
+
+            ref_burn_bid = "" if _is_bad_sentinel_bid(st.burn_boot_id) else st.burn_boot_id
+            bs_disk = _load_burnstate_safe(st.cimp, st.profile, st.card_label, cfg=pre_eff, live_macs=pre_live_macs or None)
+            disk_armed_bid = str(bs_disk.get("armed_boot_id") or "").strip() if isinstance(bs_disk, dict) else ""
+            if _is_bad_sentinel_bid(disk_armed_bid):
+                disk_armed_bid = ""
+            have_ref = bool(before_bid or ref_burn_bid or disk_armed_bid)
+            bid_changed = (
+                bool(after_bid)
+                and have_ref
+                and (not before_bid or after_bid != before_bid)
+                and (not ref_burn_bid or after_bid != ref_burn_bid)
+                and (not disk_armed_bid or after_bid != disk_armed_bid)
+            )
+            ok = (rc == 0) and bid_changed
+            if ok:
+                ok_post, why_post, post_gate = st._enforce_bench_gate(
+                    action="cycle-post",
+                    allow_cached=False,
+                    require_reach=True,
+                    check_owed=False,
+                    check_armed=False,
+                    check_verify=False,
+                    check_suspect=False,
+                    check_replan=False,
+                    check_extended=True,
+                )
+                if not ok_post:
+                    print(why_post)
+                    st.log(why_post)
+                    ok = False
+                    post_gate_refused = True
+            if ok:
+                post_eff = post_gate.get("eff_live") or st.eff
+                post_live_macs = post_gate.get("live_macs") or []
+                bs_pre_cyc = _load_burnstate_safe(st.cimp, st.profile, st.card_label, cfg=post_eff, live_macs=post_live_macs)
+                pre_reason = str(bs_pre_cyc.get("reason") or "").strip() if isinstance(bs_pre_cyc, dict) else ""
+                prev_burn_rc = st._effective_last_burn_rc()
+                had_prior_burn = bool(
+                    st.burn_note
+                    or (st.persisted_burn_note and st.persisted_burn_card == st.card_label)
+                    or st.burn_rc is not None
+                )
+                vr_pre_cyc = cp._extract_vr_list(bs_pre_cyc) if (isinstance(bs_pre_cyc, dict) and hasattr(cp, "_extract_vr_list")) else []
+                pre_verify_owed = bool(vr_pre_cyc or st.verify_persist_failed)
+                was_arm_check_only = bool(
+                    not pre_verify_owed
+                    and (
+                        pre_reason == "arm-check"
+                        or (st.arm_check_ok is not None and pre_reason in ("", "arm-check"))
+                        or (st.window_consumed and pre_reason in ("", "arm-check") and not had_prior_burn)
+                    )
+                )
+                if st.hunt_log_dir:
+                    st._cleared_runs.add(os.path.basename(st.hunt_log_dir.rstrip("/")))
+                if st.detached_hunt_run_dir:
+                    st._cleared_runs.add(os.path.basename(st.detached_hunt_run_dir.rstrip("/")))
+                if st._adopted_hunt_run_dir:
+                    st._cleared_runs.add(os.path.basename(st._adopted_hunt_run_dir.rstrip("/")))
+                if st.watch_snap.get("run"):
+                    st._cleared_runs.add(str(st.watch_snap["run"]))
+                try:
+                    _record_cold_cycle_safe(
+                        st.cimp, st.profile, after_bid,
+                        card_label=st.card_label, cfg=post_eff, cycled_live_macs=post_live_macs,
+                        clear_partial_pending_entries=bool(force_partial_cyc),
+                    )
+                except _conflict_exc_types(st.cimp) as e:
+                    st._record_bench_conflict(e, live=True)
+                    msg = st._bench_conflict_refusal()
+                    print(msg)
+                    st.log(msg)
+                    ok = False
+                    post_gate_refused = True
+                except (SystemExit, ValueError, OSError) as e:
+                    msg = "REFUSED: could not persist cold-cycle receipt: %s" % e
+                    print(msg)
+                    st.log(msg)
+                    ok = False
+                    post_gate_refused = True
+    except _conflict_exc_types(st.cimp) as e:
+        st._record_bench_conflict(e)
+        msg = st._bench_conflict_refusal()
+        print(msg)
+        st.log(msg)
+        _flush_tty()
+        try:
+            input("\nPress Enter to return to CiMP AIO UI... ")
+        except (EOFError, KeyboardInterrupt):
+            pass
+        return False
+    except SystemExit as e:
+        print("REFUSED: %s" % e)
+        st.log("Cold cycle refused: %s" % e)
+        _flush_tty()
+        try:
+            input("\nPress Enter to return to CiMP AIO UI... ")
+        except (EOFError, KeyboardInterrupt):
+            pass
+        return False
+    finally:
+        os.close(lock_fd)
+    if ok:
+        try:
+            cp.record_bmc_identity(st.cimp, st.profile, st.eff, bmc_mac)
+        except OSError as e:
+            st.log("WARNING: could not record the BMC LAN MAC in anchor-cache.json (%s)" % e)
+        st._note_boot_id(after_bid)
+        st.cold_cycled = True
+        st.cycle_boot_id = after_bid
+        st.burn_boot_id = ""
+        st.burn_rc = None
+        st.arm_check_ok = None
+        st.window_consumed = False
+        st.require_cold_cycle = False
+        st.goldilocks_seen = False
+        st._auto_advanced_hold = False
+        st.live_temp_hold_optin = False
+        st.hunt_proc = None
+        st.hunt_log_dir = ""
+        st.hunt_stop_file = ""
+        st.detached_hunt_run_dir = ""
+        st.detached_hunt_pid = None
+        st._detached_hunt_starttime = None
+        st._detached_hunt_boot_id = ""
+        st._adopted_hunt_run_dir = ""
+        st._adopted_hunt_t = 0.0
+        st.last_hunt_rc = None
+        st.last_hunt_summary = ""
+        st._hunt_exit_reported = False
+        now_t = time.time()
+        st._last_cycle_t = now_t
+        st.session_start_t = now_t
+        st.watch_snap = {}
+        st._last_watched_run = ""
+        st.clear_verify_receipt()
+        st.suspect_acked = False
+        st.pending_burn_lock_hint = ""
+        st._invalidate_preburn()
+        st._init_watch()
+
+        # Preserve verify_required, suspect & last_burn_rc_for_verify across [C], and rewrite stale armed burn_note
+        vr_after = st._get_verify_required()
+        st._get_suspect()
+        verify_still_owed = bool(vr_after is not None or st.verify_persist_failed)
+        clean_refusal = (not verify_still_owed) and (prev_burn_rc in (vb.RC_REFUSED, vb.RC_WINDOW, vb.RC_WRONG_CARD))
+        arm_check_cleared = (not verify_still_owed) and (not clean_refusal) and was_arm_check_only
+        if clean_refusal:
+            st.last_cycle_cleared_arm_check = False
+            st.last_clean_refusal_rc = prev_burn_rc
+            st.last_burn_rc_for_verify = None
+            st.last_burn_is_legacy_unknown = False
+            st._clear_last_burn_record()
+            st.burn_note = (
+                "Prior burn refused (rc=%d); nothing was programmed. "
+                "Cold cycle verified -> press [G] in Stage 4 for a fresh hold." % prev_burn_rc
+            ) if prev_burn_rc != vb.RC_WRONG_CARD else WRONG_CARD_NEXT
+        elif arm_check_cleared:
+            st.last_cycle_cleared_arm_check = True
+            st.last_clean_refusal_rc = None
+            st.last_burn_rc_for_verify = None
+            st.last_burn_is_legacy_unknown = False
+            st.burn_rc = None
+            st.burn_note = ""
+            st.verify_rc = None
+            st.verify_output = []
+            st._clear_last_burn_record()
+        else:
+            st.last_cycle_cleared_arm_check = False
+            st.last_clean_refusal_rc = None
+            if prev_burn_rc is not None and st.last_burn_rc_for_verify is None:
+                st.last_burn_rc_for_verify = prev_burn_rc
+            if verify_still_owed or had_prior_burn:
+                eff_rc = st._effective_last_burn_rc()
+                if eff_rc is None:
+                    eff_rc = prev_burn_rc
+                rc_lbl = str(eff_rc) if eff_rc is not None else "?"
+                st.burn_note = "Earlier burn (rc=%s); cold cycle verified -> run Stage 7 [V]" % rc_lbl
+                st._save_last_burn(note=st.burn_note, rc=eff_rc)
+
+        print("\nCOLD CYCLE VERIFIED: boot_id changed (%s -> %s)." % (before_bid[:12] or "none", after_bid[:12]))
+        if verify_still_owed:
+            print("NEXT: cold verify is still owed -> run Stage 7 [V] Capture cold post-burn snap & verify.")
+            st.log("Cold power cycle verified (boot_id changed); cold verify owed -> run Stage 7 [V].")
+        elif clean_refusal and prev_burn_rc == vb.RC_WRONG_CARD:
+            print("NEXT: " + WRONG_CARD_NEXT)
+            st.log("Cold power cycle verified (boot_id changed). " + WRONG_CARD_NEXT)
+        elif clean_refusal:
+            print("NEXT: Nothing was programmed; press [G] in Stage 4 for a fresh hold.")
+            st.log("Cold power cycle verified (boot_id changed). Nothing was programmed; press [G] in Stage 4 for a fresh hold.")
+        elif arm_check_cleared:
+            print("NEXT: Cold boot verified; arm-check cleared (no fuse verify owed). Press [G] in Stage 4 for a fresh hold.")
+            st.log("Cold boot verified; arm-check cleared (no fuse verify owed).")
+        else:
+            st.log("Cold power cycle verified (boot_id changed).")
+    else:
+        st.cold_cycled = False
+        st.cycle_boot_id = ""
+        if not post_gate_refused:
+            print("\nCOLD CYCLE NOT CONFIRMED: rc=%d, boot_id before=%s after=%s." % (
+                rc, before_bid[:12] or "none", after_bid[:12] or "none"))
+            st.log("Cold power cycle NOT confirmed (rc=%d, boot_id unchanged)." % rc)
+    _flush_tty()
+    try:
+        input("\nPress Enter to return to CiMP AIO UI... ")
+    except (EOFError, KeyboardInterrupt):
+        pass
+    return ok
+
+
+# ------------------------------------------------------------------ curses rendering engine
+
+def _safe_add(win, y: int, x: int, text: str, attr: int = 0, max_w: int | None = None) -> None:
+    h, w = win.getmaxyx()
+    if y < 0 or y >= h or x >= w:
+        return
+    max_len = w - x - (1 if y == h - 1 else 0)
+    if max_w is not None:
+        max_len = min(max_len, max_w)
+    if max_len <= 0:
+        return
+    try:
+        win.addnstr(y, x, _sanitize_single_line(text) if ("\n" in str(text) or "\r" in str(text)) else str(text), max_len, attr)
+    except curses.error:
+        pass
+
+
+def _init_colors() -> dict[str, int]:
+    c = {
+        "hdr": curses.A_BOLD | curses.A_REVERSE,
+        "bar": curses.A_REVERSE,
+        "title": curses.A_BOLD,
+        "dim": curses.A_DIM,
+        "green": curses.A_BOLD,
+        "yellow": curses.A_BOLD,
+        "red": curses.A_BOLD,
+        "cyan": curses.A_BOLD,
+        "magenta": curses.A_BOLD,
+        "sel": curses.A_REVERSE | curses.A_BOLD,
+    }
+    if not curses.has_colors():
+        return c
+    try:
+        curses.start_color()
+        curses.use_default_colors()
+        curses.init_pair(1, curses.COLOR_BLACK, curses.COLOR_CYAN)
+        curses.init_pair(2, curses.COLOR_GREEN, -1)
+        curses.init_pair(3, curses.COLOR_YELLOW, -1)
+        curses.init_pair(4, curses.COLOR_RED, -1)
+        curses.init_pair(5, curses.COLOR_CYAN, -1)
+        curses.init_pair(6, curses.COLOR_MAGENTA, -1)
+        curses.init_pair(7, curses.COLOR_WHITE, curses.COLOR_BLUE)
+        c["hdr"] = curses.color_pair(1) | curses.A_BOLD
+        c["green"] = curses.color_pair(2) | curses.A_BOLD
+        c["yellow"] = curses.color_pair(3) | curses.A_BOLD
+        c["red"] = curses.color_pair(4) | curses.A_BOLD
+        c["cyan"] = curses.color_pair(5) | curses.A_BOLD
+        c["magenta"] = curses.color_pair(6) | curses.A_BOLD
+        curses.init_pair(8, curses.COLOR_BLACK, curses.COLOR_YELLOW)
+        curses.init_pair(9, curses.COLOR_BLACK, curses.COLOR_GREEN)
+        curses.init_pair(10, curses.COLOR_WHITE, curses.COLOR_RED)
+        c["sel"] = curses.color_pair(7) | curses.A_BOLD
+        c["key"] = curses.color_pair(8) | curses.A_BOLD
+        c["pill_green"] = curses.color_pair(9) | curses.A_BOLD
+        c["pill_yellow"] = curses.color_pair(8) | curses.A_BOLD
+        c["pill_red"] = curses.color_pair(10) | curses.A_BOLD
+        c["pill_cyan"] = curses.color_pair(1) | curses.A_BOLD
+    except curses.error:
+        pass
+    return c
+
+
+_PASTE_SWALLOWED = -2
+
+STAGE2_EXPLAIN: dict[str, tuple[str, str, str]] = {
+    "compute": ("[CORE GREEN]", "green", "Unlocks all healthy SM/GPC compute units on this die."),
+    "memory": ("[CORE GREEN]", "green", "Unlocks full HBM2e memory capacity (80 GB on 10-FBP cards)."),
+    "pcie": ("[CORE GREEN]", "green", "Unlocks native PCIe Gen4 x16 link speed."),
+    "sys_pipe": ("[YELLOW OPT-IN]", "yellow", "Enables MIG hardware partitioning (7x on retail A100 VBIOS, up to 8 slices on CMP)."),
+    "nvdec": ("[YELLOW OPT-IN]", "yellow", "Enables hardware video decode engines (5x NVDEC; decode-test after burn)."),
+    "nvjpg_ofa": ("[YELLOW OPT-IN]", "yellow", "Enables hardware JPEG decode + Optical Flow Accelerator."),
+    "speed_select": ("[A100 REQUIRED]", "red", "Clears CMP speed-select throttle; required before DEVIDA=0x20B5."),
+    "reconfig": ("[A100 REQUIRED]", "red", "Clears per-GPC TPC_RECONFIG overrides for native unlocked SM layout; required before 0x20B5."),
+    "col_fp64": ("[A100 RECOMMENDED]", "yellow", "One-shot col: sets the DP speed-select undo bit (r6/r7 b27) to lift the FP64 rate cap (per the Allspark guide)."),
+    "col_ecc": ("[A100 RECOMMENDED]", "yellow", "One-shot col: sets OPT_ECC_EN (paired with InfoROM EEN/ECC patch for HW HBM2e ECC)."),
+    "col_row_remap": ("[A100 RECOMMENDED]", "yellow", "One-shot col: enables hardware HBM2e bad-row remapping."),
+    "a100_devid": ("[A100 FINAL STEP]", "red", "Flips PCI ID 0x20C2->0x20B5; burn LAST (2-shot) after [K] Backup, then flash VBIOS."),
+    "nvlink": ("[OPT-IN HARDWARE]", "cyan", "Unmasks NVLink disable bits (needs NVLink bridge + U11 mod on 8 GB cards; skip for standalone PCIe)."),
+    "col_opengl": ("[SKIP ON GA100]", "cyan", "Workstation OpenGL fuse; unused on headless GA100/A100 (leave OFF)."),
+    "pcie_magic_d": ("[LOCKED SAFE]", "red", "Undocumented PCIe MAGIC_BITS_D bits (19/22/26/28); not needed for Gen4 or A100 (kept locked)."),
+}
+
+
+def _draw_hotkey_bar(scr, row: int, w: int, hotkeys: str, col: dict[str, int]) -> None:
+    """Render the bottom hotkey bar preserving exact text while highlighting [KEY] pills."""
+    text = (" " + hotkeys).ljust(max(1, w - 1))[:max(1, w - 1)]
+    _safe_add(scr, row, 0, text, col["bar"])
+    key_attr = col.get("key", col["bar"] | curses.A_BOLD)
+    for m in re.finditer(r"\[[^\]]+\]", text):
+        if m.start() < w - 1:
+            _safe_add(scr, row, m.start(), m.group(0), key_attr, max(1, w - 1 - m.start()))
+
+
+def _set_bracketed_paste(enabled: bool) -> None:
+    """Enable or disable xterm bracketed-paste mode when stdout is a TTY."""
+    try:
+        if sys.stdout.isatty():
+            sys.stdout.write("\x1b[?2004h" if enabled else "\x1b[?2004l")
+            sys.stdout.flush()
+    except OSError:
+        pass
+
+
+def _consume_bracketed_paste(
+    scr,
+    *,
+    idle_s: float = 0.25,
+    total_s: float = 5.0,
+    restore_timeout: int = 1000,
+) -> tuple[bool, list[int]]:
+    """After reading ESC (27), detect ESC[200~ ... ESC[201~ paste bursts with idle + total timeouts.
+
+    Returns (True, payload_bytes) if a bracketed paste was consumed, or (False, []) if plain ESC/other sequence.
+    """
+    try:
+        scr.nodelay(True)
+    except Exception:
+        return False, []
+    target = [ord("["), ord("2"), ord("0"), ord("0"), ord("~")]
+    buf: list[int] = []
+    try:
+        for idx in range(len(target)):
+            wait_until = time.monotonic() + 0.03
+            c = scr.getch()
+            while c == -1 and time.monotonic() < wait_until:
+                time.sleep(0.002)
+                c = scr.getch()
+            if c == -1:
+                break
+            buf.append(c)
+            if c != target[idx]:
+                break
+        if buf == target:
+            end_seq = [27, ord("["), ord("2"), ord("0"), ord("1"), ord("~")]
+            raw: list[int] = []
+            saw_end = False
+            start_t = time.monotonic()
+            last_rx = start_t
+            for _ in range(65536):
+                c = scr.getch()
+                if c == -1:
+                    now = time.monotonic()
+                    if (now - last_rx) >= idle_s or (now - start_t) >= total_s:
+                        break
+                    time.sleep(0.002)
+                    continue
+                last_rx = time.monotonic()
+                raw.append(c)
+                if len(raw) >= 6 and raw[-6:] == end_seq:
+                    del raw[-6:]
+                    saw_end = True
+                    break
+                if (last_rx - start_t) >= total_s:
+                    break
+            if not saw_end:
+                try:
+                    curses.flushinp()
+                except Exception:
+                    pass
+            return True, raw
+        for c in reversed(buf):
+            try:
+                curses.ungetch(c)
+            except Exception:
+                pass
+        return False, []
+    finally:
+        try:
+            scr.nodelay(False)
+            scr.timeout(restore_timeout)
+        except Exception:
+            pass
+
+
+def _read_key_no_paste(scr) -> int:
+    """Read one key from curses; swallow terminal bracketed-paste bursts (ESC[200~ ... ESC[201~) safely."""
+    ch = scr.getch()
+    if ch != 27:
+        return ch
+    is_paste, _payload = _consume_bracketed_paste(scr, restore_timeout=1000)
+    return _PASTE_SWALLOWED if is_paste else ch
+
+
+def _live_temp_status_str(st: UIState) -> str:
+    if not st.live_temp_enabled:
+        return "OFF"
+    if st.hunt_alive() or st.detached_hunt_active():
+        return "PAUSED(hunt)"
+    if st._live_temp_blocked_by_arm():
+        return "PAUSED(armed)"
+    if st._live_temp_blocked_by_hold():
+        return "PAUSED(hold)"
+    return "ON"
+
+
+def _is_foreign_cli_hold(st: UIState, ws: dict, active_dir: str) -> bool:
+    """True when a hold was created after this UI started by an external CLI/other run (not launched/adopted here)."""
+    if active_dir or st.goldilocks_seen:
+        return False
+    _bt, boot_mt = _resolve_boot_log_for_snap(ws or {}, "")
+    return bool(boot_mt and boot_mt >= st.session_start_t)
+
+
+WRONG_CARD_NEXT = "WRONG CARD (rc=5, nothing programmed): check the physical card or load its snapshot in Stage 1 [R]."
+
+
+def _pico_label(port) -> str:
+    """Short Pico port label: the tail of a /dev/serial/by-id path, never a bare leading '/'."""
+    p = str(port or "").strip()
+    if not p:
+        return "-"
+    tail = os.path.basename(p.rstrip("/")) or p
+    return tail if len(tail) <= 32 else "..." + tail[-29:]
+
+
+def _stage7_suspect_hint(st: UIState) -> str:
+    has_partial_snap = bool(st.verify_rc == vb.RC_PARTIAL and st.after_snap_path and st.after_info)
+    if has_partial_snap:
+        return "Stage 7 [U] (or [S]) & type SUSPECT"
+    return "Stage 7 [S] AckSuspect & type SUSPECT"
+
+
+SAME_BOOT_REPLAN_TXT = (
+    "This read is on the same boot as the abandon. Run Stage 7 [C] cold cycle first, then Stage 1 [R]."
+)
+
+
+def _media_acked(st) -> bool:
+    """True after a successful Stage 7 [K] MEDIA OK in this session while no media test is owed any more."""
+    return bool(getattr(st, "media_acked_card", "")) and not st._is_media_functional_owed()
+
+
+def _next_step_text(st: UIState) -> tuple[str, str]:
+    """Return concise (next_step_guidance, color_key) for the current stage and live state."""
+    if st._refresh_bench_conflict():
+        if st.bench_conflict_kind == "unidentified_owed":
+            return "UNIDENTIFIED OWED STATE: exit ([Q]) and run a command from the panel (set bench_mac or rebind).", "red"
+        if st.bench_conflict_kind == "extended_state":
+            return "EXTENDED-BRANCH STATE DETECTED: exit ([Q]) and resolve on the extended branch before continuing.", "red"
+        if _one_profile_exit_cmds(st.bench_conflict_msg):
+            return "BENCH IDENTITY CONFLICT (one profile per bench): exit ([Q]) and run a command from the panel.", "red"
+        cmd = st.bench_conflict_rebind_cmd or ("./cimp burnstate rebind --profile %s" % st.profile)
+        return "BENCH IDENTITY CONFLICT: exit ([Q]) and run '%s' (type REBIND %s)." % (cmd, st.profile), "red"
+    missing_id, _id_msg = st._missing_bench_identity()
+    replans_cur = (
+        st._get_replan_required()
+        if (not st._armed_or_cold_cycle_required() and not st._verify_owed() and not st._is_suspect())
+        else []
+    )
+    replan_needed = bool(replans_cur)
+    rp_other = ""
+    rp_renamed = ""
+    if replans_cur:
+        _rp0_card = str(replans_cur[0].get("card") or "").strip()
+        if _rp0_card and _rp0_card != st.card_label:
+            _rp0_die = cp._replan_entry_die(replans_cur[0]) if hasattr(cp, "_replan_entry_die") else ""
+            _cur_die = (_snapshot_die_id_sha256(st.snap_path, st.info) or "").strip().lower()
+            if _rp0_die and _cur_die and _rp0_die == _cur_die and st.card_label:
+                rp_renamed = _rp0_card
+            else:
+                rp_other = _rp0_card
+    if rp_renamed:
+        replan_txt = (
+            "Replan required for %s (abandoned as %s): Stage 1 [R] fresh cold capture -> Stage 2 -> Stage 3."
+            % (st.card_label, rp_renamed)
+        )
+    elif rp_other:
+        replan_txt = (
+            "Replan required for card '%s': Stage 1 [R] fresh cold capture for %s -> Stage 2 -> Stage 3."
+            % (rp_other, rp_other)
+        )
+    else:
+        replan_txt = "Replan required: Stage 1 [R] fresh cold capture -> Stage 2 -> Stage 3."
+    if replans_cur and st._replan_capture_same_boot():
+        replan_txt = SAME_BOOT_REPLAN_TXT
+    pp_active_bn = st._get_partial_pending()
+    if pp_active_bn:
+        return cp.format_partial_pending_warning(pp_active_bn[0]), "red"
+    if st.stage == 1:
+        if st.profile_unconfigured():
+            return "Exit ([Q]) and run './cimp config' to configure bench & card first.", "yellow"
+        if missing_id:
+            return (
+                "BENCH IDENTITY MISSING: run './cimp --profile %s config --set bench_mac=<mac>' before bench ops."
+                % st.profile
+            ), "red"
+        if st._armed_or_cold_cycle_required():
+            return "Bench armed/burned -> press [7] then [C] to cold power-cycle before reading or hunting.", "yellow"
+        if st._verify_owed():
+            return "Cold verify owed -> press [7] then [V] to capture cold post-burn snap & verify.", "yellow"
+        if st._is_suspect():
+            return "%s -> review journal with owner, then press [7] -> %s." % (
+                st._suspect_banner_prefix(), _stage7_suspect_hint(st),
+            ), "red"
+        if replan_needed:
+            if not st._fresh_replan_ready():
+                return replan_txt, "red"
+            return "Fresh cold capture ready! Press [Enter] for Stage 2 -> Stage 3 to clear replan_required.", "green"
+        if st.retired_snapshot_reason:
+            return "RETIRED SNAPSHOT: press [R] for a fresh cold capture -> Stage 2 -> Stage 3.", "red"
+        if st.plan_already_completed:
+            return "Plan already verified COMPLETE! Press [R] for a fresh cold capture (or [Q] to quit).", "green"
+        if not st.info and st.bench_ok is True:
+            return "Bench OK. Press [R] to read the card live (or [L] to load a JSON).", "green"
+        if not st.info:
+            return "Press [T] to test bench, then [R] cold read ([E] with --ext for MIG/media) or [L] load.", "cyan"
+        if st.bench_ok is False:
+            return "Bench checks had FAILs (see left). Fix & press [T], or [Enter] -> Stage 2.", "yellow"
+        return "Card loaded! Press [Enter] for Stage 2: Fuse Checkboxes.", "green"
+    if st.stage == 2:
+        if replan_needed and not st._fresh_replan_ready():
+            return replan_txt, "red"
+        if st.retired_snapshot_reason:
+            return "RETIRED SNAPSHOT: press [1] -> [R] for a fresh cold capture -> Stage 2 -> Stage 3.", "red"
+        if st.plan_already_completed:
+            return "Plan already verified COMPLETE! Press [1] -> [R] for a fresh cold capture before planning again.", "yellow"
+        if not st.info:
+            return "No snapshot loaded -> press [Bksp] to Stage 1, then [R] read or [L] load.", "yellow"
+        pstate = (st.preview or {}).get("state", "empty")
+        if pstate == "ok":
+            if any(st.groups.get(g) for g in cp.EXTENDED_GROUPS):
+                return "Opt-in extended plan ready -> press [Enter] to lock plan -> Stage 3.", "green"
+            return "Toggle Green groups ([Space]), then press [Enter] to lock plan -> Stage 3.", "green"
+        if pstate == "noop":
+            return "Selected groups already match card (NO-OP). Toggle groups or verify in Stage 7.", "yellow"
+        if pstate == "refused":
+            det = str((st.preview or {}).get("detail") or "Fix selection or capture --ext snapshot in Stage 1 [E].")
+            return "PLAN REFUSED: %s" % det, "red"
+        return "Select at least one Green unlock group ([Space] or [A]).", "yellow"
+    if st.stage == 3:
+        if replan_needed and not st._fresh_replan_ready():
+            return replan_txt, "red"
+        if st.retired_snapshot_reason:
+            return "RETIRED SNAPSHOT: press [1] -> [R] for a fresh cold capture -> Stage 2 -> Stage 3.", "red"
+        if st.plan_already_completed:
+            return "Plan already verified COMPLETE! Capture a fresh cold snapshot in Stage 1 [R] before hunting again.", "yellow"
+        if not st.prehunt_brief:
+            if replan_needed and st._fresh_replan_ready():
+                return "Fresh cold capture ready -> press [S] to lock & sync new plan (or [L] local) to clear replan_required.", "yellow"
+            return "Press [S] to lock plan + sync to bench (or [L] to lock local only).", "yellow"
+        if not st.plan_synced:
+            return "Plan NOT synced to bench yet -> press [S] now to sync & verify SHA!", "yellow"
+        return "Plan locked & synced! Review brief, then press [Enter] for Stage 4 Auto-Hunt.", "green"
+    if st.stage == 4:
+        if missing_id:
+            return (
+                "BENCH IDENTITY MISSING: run './cimp --profile %s config --set bench_mac=<mac>' before hunting."
+                % st.profile
+            ), "red"
+        if st.hunt_plan_error:
+            return "Custom --hunt-plan error! Fix path or restart without --hunt-plan.", "red"
+        if st._armed_or_cold_cycle_required():
+            return "Bench armed/burned -> press [7] then [C] cold power-cycle first.", "yellow"
+        if st._verify_owed():
+            return "Cold verify owed -> press [7] then [V] Capture cold post-burn snap & verify.", "yellow"
+        if st._is_suspect():
+            return "%s (hunts blocked) -> review journal, then press [7] -> %s." % (
+                st._suspect_banner_prefix(), _stage7_suspect_hint(st),
+            ), "red"
+        if replan_needed:
+            return replan_txt, "red"
+        if st.retired_snapshot_reason:
+            return "RETIRED SNAPSHOT: Stage 1 [R] fresh cold capture -> Stage 2 -> Stage 3.", "red"
+        if st.plan_already_completed:
+            return "Plan already verified COMPLETE! Capture a fresh cold snapshot in Stage 1 [R] before starting a new hunt.", "yellow"
+        if st.goldilocks_seen:
+            return "GOLDILOCKS HOLD ACTIVE! Press [V] or [Enter] for Stage 5 Hold Gate.", "magenta"
+        if st.hunt_alive() or st.detached_hunt_active():
+            return "Hunt active (NO_ON_HOLD=1). Watch compass; press [P] to STOP cleanly after this boot.", "cyan"
+        if st.has_active_hold():
+            active_dir, hold_since = ("", st.session_start_t) if st._watch_snap_is_stale_pre_cycle() else st._active_session_run_dir()
+            b_cur, _badge_cur, _fr_cur = classify_compass_bucket(
+                st.watch_snap or {}, run_dir=active_dir, session_start_t=hold_since
+            )
+            if b_cur == "stale_hold" or (b_cur == "goldilocks" and not st.goldilocks_seen):
+                if _is_foreign_cli_hold(st, st.watch_snap or {}, active_dir):
+                    return "HOLD from external CLI/other run (not started by this UI): re-verify ([5]->[R]) or DISCARD", "yellow"
+                return "hold from before this UI session: re-verify ([R]) or DISCARD", "yellow"
+            return "Non-Goldilocks hold active (NOT a write window). Cold cycle ([7]->[C]) or [G] DISCARD HOLD.", "yellow"
+        if st.last_hunt_rc is not None:
+            low_hs = (st.last_hunt_summary or "").lower()
+            if st.last_hunt_rc == 5 or "identity" in low_hs or "mismatch" in low_hs:
+                return "Hunt hit IDENTITY MISMATCH (card fuses changed) -> Stage 1 [R] Re-read cold snapshot.", "yellow"
+            return "Last hunt exited rc=%d. Review LAST RUN below; pick mode [1-5] + [G], or [Bksp] back." % st.last_hunt_rc, "yellow"
+        return "Pick mode [1-5], check temp/fan, then press [G] and type HUNT.", "green"
+    if st.stage == 5:
+        if missing_id:
+            return (
+                "BENCH IDENTITY MISSING: run './cimp --profile %s config --set bench_mac=<mac>' before Hold Gate."
+                % st.profile
+            ), "red"
+        if st._armed_or_cold_cycle_required():
+            return "Window consumed/burned -> press [7] then [C] cold cycle before hunting or burning.", "yellow"
+        if st._verify_owed():
+            return "Cold verify owed -> press [7] then [V] Capture cold post-burn snap & verify.", "yellow"
+        if st._is_suspect():
+            return "%s (Hold Gate blocked) -> review journal, then press [7] -> %s." % (
+                st._suspect_banner_prefix(), _stage7_suspect_hint(st),
+            ), "red"
+        if replan_needed:
+            return replan_txt, "red"
+        ready, _why = st.preburn_ready_for_stage6()
+        if ready:
+            return "All gates PASS & brief confirmed! Press [B] for Stage 6 Interactive Burn.", "green"
+        if st.ctrl_status is None:
+            return "Press [R] to verify live write window, clean git tree, tool SHAs & pre-burn brief.", "yellow"
+        if (
+            st.preburn_brief
+            and st.preburn_local_ok
+            and st.tree_clean
+            and st.tool_shas
+            and (st.ctrl_status or {}).get("window_open")
+            and not st.ai_confirmed
+        ):
+            return "Review Pre-Burn Brief, then press [C] to confirm verification sign-off.", "cyan"
+        return "Resolve WAIT/FAIL gate above (press [R] to re-check, or [Bksp] to go back).", "yellow"
+    if st.stage == 6:
+        if missing_id:
+            return (
+                "BENCH IDENTITY MISSING: run './cimp --profile %s config --set bench_mac=<mac>' before burning."
+                % st.profile
+            ), "red"
+        if replan_needed:
+            return replan_txt, "red"
+        ready, _why = st.preburn_ready_for_stage6()
+        if ready:
+            return "Press [B] for step-by-step burn (or [X] for Test Row 1 only). [Bksp] returns to Stage 5.", "green"
+        if st._verify_owed() and not st._armed_or_cold_cycle_required():
+            return "Cold verify owed -> press [7] or [Enter] for Stage 7 [V] Capture cold post-burn snap & verify.", "yellow"
+        if st._is_suspect() and not st._armed_or_cold_cycle_required():
+            return "%s (burn blocked) -> press [7] or [Enter] for %s." % (
+                st._suspect_banner_prefix(), _stage7_suspect_hint(st),
+            ), "red"
+        if st.burn_rc == vb.RC_WINDOW and not st._verify_owed():
+            return "Cold-cycle via Stage 7 [C], then hunt a fresh window in Stage 4.", "yellow"
+        if st.burn_rc == vb.RC_WRONG_CARD and not st._verify_owed():
+            if st._armed_or_cold_cycle_required():
+                return (
+                    "WRONG CARD detected (rc=5; nothing programmed): "
+                    "cold-cycle via Stage 7 [C], then verify physical card / load matching snapshot in Stage 1."
+                ), "red"
+            return "WRONG CARD detected (nothing programmed): verify physical card / load matching snapshot in Stage 1.", "red"
+        if st.burn_rc is not None or st._armed_or_cold_cycle_required():
+            return "Burn/arm done -> press [Enter] or [7] for Stage 7 [C] Cold Cycle & [V] Verify.", "cyan"
+        return "Gates not ready -> press [Bksp] to Stage 5 and complete [R] VerifyAll + [C] Confirm.", "yellow"
+    # Stage 7
+    if st.pending_burn_lock_hint:
+        vr_p = st._get_verify_required()
+        if isinstance(vr_p, dict) and vr_p.get("rc") == "pending":
+            return st.pending_burn_lock_hint, "red"
+        st.pending_burn_lock_hint = ""
+    if st._armed_or_cold_cycle_required():
+        return "Step 1: Press [C] for verified cold power cycle (45s off-wait floor, normal boot).", "yellow"
+    if st.verify_clear_refused and st._verify_owed():
+        ref_reason = st.verify_clear_refused_reason or "plan/snapshot mismatch"
+        if st.can_abandon_verify_required()[0]:
+            ab_card = st._abandon_card_label()
+            return (
+                "VERIFY CLEAR REFUSED: %s; verify_required still active "
+                "(restore matching files for [V], or press [A] ABANDON %s)." % (ref_reason, ab_card)
+            ), "red"
+        return (
+            "VERIFY CLEAR REFUSED: %s; verify_required still active "
+            "(run Stage 7 [V] with matching burned files)." % ref_reason
+        ), "red"
+    if st._verify_owed():
+        can_ab = st.can_abandon_verify_required()[0]
+        ab_card = st._abandon_card_label()
+        if can_ab and st._verify_failed_needs_abandon():
+            lvr = st._effective_last_verify_rc()
+            return (
+                "Cold verify failed (rc=%s) -> press [A] AbandonVerify (ABANDON %s) or ./cimp burn resolve --card %s."
+                % (lvr if lvr is not None else "?", ab_card, ab_card)
+            ), "red"
+        if st.cold_cycled and st.cycle_boot_id:
+            if can_ab:
+                return "Cold verify owed -> press [V] Capture cold post-burn snap & verify (or owner-only [A] ABANDON %s)." % ab_card, "yellow"
+            return "Cold verify owed -> press [V] Capture cold post-burn snap & verify.", "yellow"
+        return "Cold verify owed -> press [C] Cold Cycle, then [V] Capture cold post-burn snap & verify.", "yellow"
+    if (_media_acked(st) and not st._is_suspect()
+            and st.verify_rc in (getattr(vb, "RC_MEDIA_UNVERIFIED", 7), getattr(vb, "RC_MEDIA_PARTIAL_UNVERIFIED", 8))):
+        if st.verify_rc == getattr(vb, "RC_MEDIA_UNVERIFIED", 7):
+            return "Media acknowledged for %s (MEDIA OK); Yellow pass complete. Safe to press [Q] to quit." % st.media_acked_card, "green"
+        return "Media acknowledged for %s (MEDIA OK); Stage 1 [L] the verified post-burn snap for remaining rows." % st.media_acked_card, "green"
+    if st.verify_rc == getattr(vb, "RC_MEDIA_UNVERIFIED", 7):
+        if st._is_suspect():
+            return "Card SUSPECT after burn fault; run functional NVDEC / NVJPG / OFA media test & press [S] AckSuspect ([U] disabled).", "red"
+        return "Run functional NVDEC / NVJPG / OFA media decode test ([U] disabled); register bits alone do not prove healthy engines.", "yellow"
+    if st.verify_rc == getattr(vb, "RC_MEDIA_PARTIAL_UNVERIFIED", 8):
+        eff_burn_rc = st._effective_last_burn_rc()
+        if _is_clean_partial_burn_rc(eff_burn_rc) and not st._is_suspect():
+            return (
+                "[PARTIAL; MEDIA ENGINES NOT VERIFIED] Run functional NVDEC / NVJPG / OFA media test; "
+                "[U] disabled (load verified snap in Stage 1 [L] for a separate extended plan + sweep)."
+            ), "yellow"
+        rc_lbl = str(eff_burn_rc) if eff_burn_rc is not None else "unknown"
+        return (
+            "[PARTIAL AFTER FAULT (rc=%s); MEDIA ENGINES NOT VERIFIED] card suspect; [U] disabled; "
+            "no retries without owner review ([S] AckSuspect)." % rc_lbl
+        ), "red"
+    if st.verify_rc == vb.RC_PARTIAL and st.after_snap_path and st.after_info:
+        eff_burn_rc = st._effective_last_burn_rc()
+        if _is_clean_partial_burn_rc(eff_burn_rc) and not st._is_suspect():
+            _pc0 = _parse_partial_counts(st.verify_output)
+            if _pc0 and _pc0[0] == 0:
+                return "NOTHING PROGRAMMED (verified on cold boot): press [4] then [G] for a fresh hold with the same plan.", "yellow"
+            return "PARTIAL verified (no fault)! Press [U] to reload post-burn snap & plan remaining rows.", "yellow"
+        if st._is_burn_suspect_acked() and not st._is_suspect():
+            return "PARTIAL verified (SUSPECT acknowledged)! Press [U] to reload post-burn snap & plan remaining rows.", "yellow"
+        fault_tag = st._format_fault_burn_tag()
+        return (
+            "[PARTIAL AFTER FAULT (%s)] card suspect; no retries without owner review ([U] or [S] requires SUSPECT)."
+            % fault_tag
+        ), "red"
+    if st._is_suspect():
+        return "%s -> review journal with owner, then press [S] AckSuspect & type SUSPECT." % (
+            st._suspect_banner_prefix(),
+        ), "red"
+    if st._is_media_functional_owed():
+        mf_cur = st._get_media_functional_owed() or {}
+        mf_card = str(mf_cur.get("card") or st.card_label or "default").strip()
+        return (
+            "MEDIA TEST OWED (rc=%s) -> run functional NVDEC / NVJPG / OFA tests, then press [K] AckMedia (MEDIA OK %s)."
+            % (mf_cur.get("verify_rc", 7), mf_card)
+        ), "yellow"
+    if replan_needed:
+        return replan_txt, "red"
+    if st.verify_rc == vb.RC_OK:
+        return "ALL TARGETS VERIFIED ON COLD BOOT! Safe to press [Q] to quit.", "green"
+    if st.suspect_acked:
+        return "SUSPECT acknowledged and cleared. Capture a fresh cold snapshot (Stage 1 [R]) or press [4] for a fresh hunt.", "cyan"
+    if not st.cold_cycled or not st.cycle_boot_id:
+        return "Step 1: Press [C] for verified cold power cycle (45s off-wait floor, normal boot).", "yellow"
+    if st.last_clean_refusal_rc == vb.RC_WRONG_CARD:
+        return WRONG_CARD_NEXT, "red"
+    if st.last_clean_refusal_rc in (vb.RC_REFUSED, vb.RC_WINDOW):
+        return "Nothing was programmed; press [G] in Stage 4 for a fresh hold.", "green"
+    if st.last_cycle_cleared_arm_check:
+        return "Cold boot verified; arm-check cleared (no fuse verify owed). Press [G] in Stage 4 for a fresh hold.", "green"
+    if st.last_burn_rc_for_verify is None and not st.last_burn_is_legacy_unknown and st.burn_rc is None:
+        return "Cold boot verified; nothing owed (bench is clean). Press [1] to start over or [4] to hunt again.", "green"
+    return "Step 2: Cold boot verified! Press [V] to capture 512-row snapshot & verify fuses.", "green"
+
+
+def _paint_busy_status(scr, st: UIState, col: dict[str, int], msg: str) -> None:
+    """Log msg and immediately repaint the STATUS bar with a bright [WORKING] banner before blocking work."""
+    st.log(msg)
+    try:
+        h, w = scr.getmaxyx()
+        if h >= 2 and w >= 10:
+            banner = (" [WORKING] " + msg).ljust(max(1, w - 1))
+            attr = col.get("yellow", curses.A_BOLD) | curses.A_REVERSE
+            _safe_add(scr, h - 2, 0, banner, attr)
+        scr.refresh()
+    except curses.error:
+        pass
+
+
+def _draw_header_and_footer(scr, st: UIState, col: dict[str, int], hotkeys: str) -> tuple[int, int]:
+    h, w = scr.getmaxyx()
+    ws = st.watch_snap or {}
+    t = ws.get("temp")
+    tsrc = "LIVE" if ws.get("temp_source") == "live" else ("STALE" if ws.get("temp_stale") else "LOG")
+    t_str = ("%.1fC[%s]" % (t / 10.0, tsrc)) if t is not None else "--"
+    lt_str = _live_temp_status_str(st)
+    card_desc = st.card_label
+    if st.info and st.retired_snapshot_reason:
+        card_desc = "%s (snapshot REFUSED: retired)" % st.card_label
+    elif st.info:
+        s = st.info["summary"]
+        card_desc = "%s (SM %d->%d, %d->%dGB%s)" % (st.card_label, s["sm_now"], s["sm_ceiling"], s["gib_now"], s["gib_ceiling"],
+                                                  "; pre-burn, verify owed" if st._verify_owed() else "")
+    top = " CiMP AIO | %s | %s | %s | temp:%s | live-temp:%s " % (
+        st.profile, st.eff.get("bench_host") or "unset", card_desc, t_str, lt_str)
+    _safe_add(scr, 0, 0, top.ljust(w), col["hdr"])
+
+    x = 1
+    _safe_add(scr, 1, 0, " " * (w - 1), col["dim"])
+    for num, name in STAGES:
+        mark = "*" if num in st.done_stages else " "
+        tok = "[%d:%s%s]" % (num, name, mark)
+        attr = col["sel"] if num == st.stage else (col["green"] if num in st.done_stages else col["dim"])
+        _safe_add(scr, 1, x, tok, attr)
+        x += len(tok) + 1
+        if num < 7 and x < w - 3:
+            _safe_add(scr, 1, x, ">", col["dim"])
+            x += 2
+
+    _safe_add(scr, 2, 0, "-" * (w - 1), col["dim"])
+    next_txt, next_ckey = _next_step_text(st)
+    _safe_add(scr, h - 3, 0, (" NEXT:   " + next_txt).ljust(w - 1), col.get(next_ckey, col["green"]))
+    _safe_add(scr, h - 2, 0, (" STATUS: " + st.status_msg).ljust(w - 1), col["cyan"])
+    _draw_hotkey_bar(scr, h - 1, w, hotkeys, col)
+    return 3, h - 4
+
+
+def _draw_bench_conflict_panel(scr, st: UIState, col: dict[str, int], top: int, bot: int) -> None:
+    """Dedicated red panel rendered across Stages 1..7 on identity conflict, unidentified owed state, or extended-branch state."""
+    _h, w = scr.getmaxyx()
+    bw = max(24, w - 4)
+    y = top
+    kind = st.bench_conflict_kind or "conflict"
+    if kind == "unidentified_owed":
+        hdr = " UNIDENTIFIED OWED BENCH STATE (ALL BENCH ACTIONS BLOCKED) "
+        intro = (
+            "An identity-less profile or legacy bench-state file still owes armed/verify/suspect/replan state. "
+            "Set explicit bench_mac on the named profile (or run burnstate rebind) before continuing."
+        )
+    elif kind == "extended_state":
+        hdr = " EXTENDED-BRANCH STATE DETECTED (ALL BENCH ACTIONS BLOCKED) "
+        intro = (
+            "Extended-branch burnstate or sidecar state was detected on this bench. "
+            "This core build refuses to overwrite or ignore extended state."
+        )
+    else:
+        hdr = " BENCH IDENTITY CONFLICT (ALL BENCH ACTIONS BLOCKED) "
+        intro = (
+            "Multiple bench profiles or burnstate files disagree on bench identity. "
+            "This is NOT a bench lock-busy error and NOT a SUSPECT card."
+        )
+    _safe_add(scr, y, 2, hdr.ljust(min(bw, w - 3)), col["red"] | curses.A_REVERSE, bw)
+    y += 2
+    if y <= bot:
+        for ln in _wrap_text(intro, bw, max_lines=3):
+            if y > bot:
+                break
+            _safe_add(scr, y, 2, ln, col["yellow"], bw); y += 1
+        y += 1
+    if st.bench_conflict_profiles and y <= bot:
+        _safe_add(scr, y, 2, "Conflicting profiles: %s" % ", ".join(st.bench_conflict_profiles), col["title"], bw); y += 1
+    if st.bench_conflict_files and y <= bot:
+        _safe_add(scr, y, 2, "Conflicting files:", col["title"], bw); y += 1
+        for fp in st.bench_conflict_files[:6]:
+            if y > bot - 4:
+                break
+            _safe_add(scr, y, 4, _display_path(fp), col["red"], bw - 2); y += 1
+    if st.bench_conflict_msg and y <= bot - 3:
+        _safe_add(scr, y, 2, "Details:", col["title"], bw); y += 1
+        for ln in _wrap_text(st.bench_conflict_msg, bw - 2, max_lines=5):
+            if y > bot - 3:
+                break
+            _safe_add(scr, y, 4, ln, col["red"], bw - 2); y += 1
+        y += 1
+    if kind == "extended_state":
+        if y <= bot:
+            _safe_add(scr, y, 2, "HOW TO RESOLVE: exit UI with [Q] and clear/finish extended state on the extended build.", col["cyan"], bw)
+        return
+    rebind_cmd = st.bench_conflict_rebind_cmd or ("./cimp burnstate rebind --profile %s" % st.profile)
+    if y <= bot - 1:
+        _safe_add(scr, y, 2, "HOW TO RESOLVE (exit UI with [Q], then run on a real TTY):", col["cyan"], bw); y += 1
+    if kind == "unidentified_owed" and y <= bot - 1:
+        _safe_add(scr, y, 4, "./cimp --profile %s config --set bench_mac=<mac>" % st.profile, col["green"] | curses.A_REVERSE, bw - 2); y += 1
+    one_prof = _one_profile_exit_cmds(st.bench_conflict_msg) if kind != "unidentified_owed" else []
+    if one_prof:
+        for oc in one_prof:
+            if y > bot:
+                break
+            _safe_add(scr, y, 4, oc, col["green"] | curses.A_REVERSE, bw - 2); y += 1
+        if y <= bot:
+            _safe_add(scr, y, 4, "Run one of these (rebind cannot merge two profiles of one physical bench).", col["yellow"], bw - 2); y += 1
+        return
+    if y <= bot:
+        _safe_add(scr, y, 4, rebind_cmd, col["green"] | curses.A_REVERSE, bw - 2); y += 1
+    if y <= bot:
+        _safe_add(scr, y, 4, "Confirm with exact typed word: REBIND %s" % st.profile, col["yellow"], bw - 2); y += 1
+
+
+def _draw_stage1(scr, st: UIState, col: dict[str, int], top: int, bot: int) -> None:
+    h, w = scr.getmaxyx()
+    wide = (w >= 100)
+    split = w // 2 if wide else w
+    lw = max(20, split - 3)
+    y = top
+    _safe_add(scr, y, 2, "STAGE 1: WELCOME & BENCH CHECK", col["cyan"], lw); y += 1
+    _safe_add(scr, y, 2, "CMP 170HX 8 GB AIO Console (core + opt-in MIG/media; operator drives burns)", col["dim"], lw); y += 1
+    missing_id, _missing_msg = st._missing_bench_identity()
+    if st.profile_unconfigured():
+        _safe_add(scr, y, 2, "No bench profile configured yet: exit ([Q]) and run ./cimp config first.", col["yellow"], lw); y += 1
+    if missing_id and y <= bot:
+        _safe_add(scr, y, 2, "BENCH IDENTITY MISSING: bench actions blocked", col["red"] | curses.A_REVERSE, lw); y += 1
+        cfg_cmd = "Run: ./cimp --profile %s config --set bench_mac=<mac>" % st.profile
+        for cln in _wrap_text(cfg_cmd, lw, max_lines=2):
+            if y > bot:
+                break
+            _safe_add(scr, y, 2, cln, col["red"], lw); y += 1
+    elif not st.profile_unconfigured():
+        y += 1 if wide else 0
+
+    _safe_add(scr, y, 2, "Bench Profile", col["title"], lw); y += 1
+    _safe_add(scr, y, 4, "Host:  %s   MAC: %s" % (st.eff.get("bench_host") or "unset", st.eff.get("bench_mac") or "unset"), 0, lw - 2); y += 1
+    _safe_add(scr, y, 4, "Power: %s (%s)   HotPlugMask: %d   Pico: %s" % (
+        st.eff.get("power"), st.eff.get("ipmi_host") or "-", st.eff.get("mask_pciehp", 0),
+        _pico_label(st.eff.get("pico_port"))), 0, lw - 2); y += (2 if wide else 1)
+
+    _safe_add(scr, y, 2, "Live Bench Checks ([T] test, [F] MAC, [P] IPMI ON)", col["title"], lw); y += 1
+    max_check_y = (bot - 1) if wide else min(bot - 6, y + 4)
+    if not st.bench_checks:
+        if y <= max_check_y:
+            _safe_add(scr, y, 4, "(press [T] to verify bench SSH / Pico / HotPlug+)", col["dim"], lw - 2); y += 1
+    else:
+        shown = 0
+        for tag, detail in st.bench_checks:
+            if y > max_check_y:
+                rem = len(st.bench_checks) - shown
+                if rem > 0 and y <= bot - 5:
+                    _safe_add(scr, y, 4, "... (%d more checks; widen >=100x30 for full list)" % rem, col["dim"], lw - 2)
+                    y += 1
+                break
+            attr = col["green"] if tag == "PASS" else (col["red"] if tag == "FAIL" else col["yellow"])
+            _safe_add(scr, y, 4, "%-4s" % tag, attr, 5)
+            _safe_add(scr, y, 10, detail, 0, max(10, split - 12))
+            y += 1
+            shown += 1
+
+    rx = split + 2 if wide else 2
+    ry = top if wide else (y + 1)
+    rw = max(20, w - rx - 1)
+    if wide:
+        for ly in range(top, bot + 1):
+            _safe_add(scr, ly, split, "|", col["dim"])
+    if ry <= bot:
+        _safe_add(scr, ry, rx, "Cold Card Read (512-Row Snapshot)", col["title"], rw); ry += 1
+    if st.info:
+        s = st.info["summary"]
+        verify_owed_s1 = st._verify_owed()
+        if ry <= bot:
+            if st.retired_snapshot_reason:
+                _safe_add(scr, ry, rx + 2, "REFUSED (RETIRED): %s" % os.path.basename(st.snap_path), col["red"], rw - 2); ry += 1
+            elif verify_owed_s1:
+                _safe_add(scr, ry, rx + 2, "LAST VERIFIED (before the unverified burn): %s" % os.path.basename(st.snap_path),
+                          col["yellow"], rw - 2); ry += 1
+            else:
+                _safe_add(scr, ry, rx + 2, "LOADED: %s" % os.path.basename(st.snap_path), col["green"], rw - 2); ry += 1
+        if ry <= bot and wide:
+            _safe_add(scr, ry, rx + 2, "SHA256: %s..." % st.snap_sha[:24], col["dim"], rw - 2); ry += 1
+        if ry <= bot:
+            _safe_add(scr, ry, rx + 2, "Compute: SM %d -> %d (%+d SMs)  GPC %s->%s" % (
+                s["sm_now"], s["sm_ceiling"], s["sm_delta"], s["gpc_disable"], s["gpc_defective"]), 0, rw - 2); ry += 1
+        if ry <= bot:
+            _safe_add(scr, ry, rx + 2, "Memory:  %d/12 (%d GB) -> %d/12 (%d GB)  80GB-proven=%s" % (
+                s["active_fbp_now"], s["gib_now"], s["active_fbp_ceiling"], s["gib_ceiling"],
+                "yes" if s["memory_proven_80g"] else "no"), 0, rw - 2); ry += 1
+        if ry <= bot and verify_owed_s1:
+            _safe_add(scr, ry, rx + 2, "FF rows: stale until Stage 7 [V] verifies the last burn (rows burned since)",
+                      col["yellow"], rw - 2); ry += 1
+        elif ry <= bot:
+            _safe_add(scr, ry, rx + 2, "FF rows: %d used, next row %d, %d free (reserve %d)" % (
+                s["ff_used"], s["ff_next_row"], s["ff_rows_free"], fc.RESERVE_ROWS), 0, rw - 2); ry += 1
+        if st.retired_snapshot_reason and ry <= bot:
+            for rln in _wrap_text(
+                "[RETIRED SNAPSHOT] Snapshot retired/abandoned; press [R] for fresh cold capture.",
+                rw - 2, max_lines=2,
+            ):
+                if ry > bot:
+                    break
+                _safe_add(scr, ry, rx + 2, rln, col["red"] | curses.A_REVERSE, rw - 2); ry += 1
+        if ry <= bot:
+            pp_s1 = st._get_partial_pending()
+            if pp_s1:
+                for pln in _wrap_text(cp.format_partial_pending_warning(pp_s1[0], include_force_hint=False),
+                                      rw - 2, max_lines=3):
+                    if ry > bot:
+                        break
+                    _safe_add(scr, ry, rx + 2, pln, col["red"] | curses.A_REVERSE, rw - 2); ry += 1
+            elif st._armed_or_cold_cycle_required():
+                _safe_add(scr, ry, rx + 2, "COLD CYCLE REQUIRED (bench armed/burned) -> Stage 7 [C].", col["yellow"], rw - 2); ry += 1
+            elif st._is_suspect():
+                _safe_add(scr, ry, rx + 2, "%s: bench blocked -> %s." % (st._suspect_banner_prefix(), _stage7_suspect_hint(st)), col["red"] | curses.A_REVERSE, rw - 2); ry += 1
+            elif verify_owed_s1:
+                _safe_add(scr, ry, rx + 2, "VERIFY OWED: press [7] then [V] before planning.", col["yellow"], rw - 2); ry += 1
+            elif st.retired_snapshot_reason:
+                pass
+            elif st._replan_required_active() and not st._fresh_replan_ready():
+                for rln in _wrap_text(
+                    ("REPLAN REQUIRED: %s" % SAME_BOOT_REPLAN_TXT) if st._replan_capture_same_boot() else
+                    "REPLAN REQUIRED: press [R] for fresh cold capture -> Stage 2 -> Stage 3.",
+                    rw - 2, max_lines=3,
+                ):
+                    if ry > bot:
+                        break
+                    _safe_add(scr, ry, rx + 2, rln, col["red"] | curses.A_REVERSE, rw - 2); ry += 1
+            elif st.plan_already_completed:
+                _safe_add(scr, ry, rx + 2, "COMPLETE: plan already verified -> press [R] for fresh cold capture or [Q].", col["green"], rw - 2); ry += 1
+            else:
+                _safe_add(scr, ry, rx + 2, "Ready! Press [Enter] for Stage 2: Fuse Checkboxes.", col["green"], rw - 2); ry += 1
+    else:
+        if st._is_suspect() and ry <= bot:
+            _safe_add(scr, ry, rx + 2, "%s: bench blocked -> %s." % (st._suspect_banner_prefix(), _stage7_suspect_hint(st)), col["red"] | curses.A_REVERSE, rw - 2); ry += 1
+        if st.plan_already_completed and ry <= bot:
+            _safe_add(scr, ry, rx + 2, "COMPLETE: plan already verified -> press [R] for fresh cold capture or [Q].", col["green"], rw - 2); ry += 1
+        if ry <= bot:
+            _safe_add(scr, ry, rx + 2, "No cold snapshot loaded yet.", col["yellow"], rw - 2); ry += 1
+        if ry <= bot:
+            _safe_add(scr, ry, rx + 2, "Press [R] cold read ([E] with --ext for MIG/media), or [L] to load.", 0, rw - 2); ry += 1
+
+    suppress_last_burn = bool(
+        (st.plan_already_completed or st.retired_snapshot_reason)
+        and not st._armed_or_cold_cycle_required()
+        and not st._verify_owed()
+    )
+    if not suppress_last_burn and st.burn_note and ry <= bot:
+        for ln in _wrap_text("Last burn (%s): %s" % (st.card_label, st.burn_note), rw - 2, max_lines=2):
+            if ry > bot:
+                break
+            _safe_add(scr, ry, rx + 2, ln, col["yellow"], rw - 2)
+            ry += 1
+    elif not suppress_last_burn and st.persisted_burn_note and st.persisted_burn_card == st.card_label and ry <= bot:
+        for ln in _wrap_text("Earlier session (%s): %s" % (st.persisted_burn_card, st.persisted_burn_note), rw - 2, max_lines=2):
+            if ry > bot:
+                break
+            _safe_add(scr, ry, rx + 2, ln, col["dim"], rw - 2)
+            ry += 1
+
+    if wide and ry < bot - 2:
+        ry += 1
+        _safe_add(scr, ry, rx, "Recent Activity", col["title"], rw); ry += 1
+        for line in st.activity[-max(1, bot - ry):]:
+            if ry > bot:
+                break
+            _safe_add(scr, ry, rx + 2, line, col["dim"], rw - 2)
+            ry += 1
+    elif not wide and ry <= bot:
+        _safe_add(scr, bot, 2, "(widen to >=100x30 for side-by-side layout)", col["dim"], lw)
+
+
+def _draw_stage2(scr, st: UIState, col: dict[str, int], top: int, bot: int) -> None:
+    h, w = scr.getmaxyx()
+    wide = (w >= 100)
+    split = max(54, int(w * 0.54)) if wide else w
+    lw = max(20, split - 3)
+    y = top
+    _safe_add(scr, y, 2, "STAGE 2: CARD X-RAY & INTERACTIVE FUSE CHECKBOXES", col["cyan"], lw); y += 1
+    if not st.info or not st.ext_fuses:
+        _safe_add(scr, y + 1, 4, "No cold snapshot loaded. Press [1] to go back and read/load your card.", col["yellow"], lw)
+        return
+
+    ok_red_rdy, _ = st.red_unlock_ready()
+    red_locked_hdr = (
+        "RED - LOCKED (Green complete: press [R] to unlock Red FF + column)"
+        if (not st.red_unlocked and ok_red_rdy)
+        else "RED - LOCKED (NOT OFFERED: A100 MAGIC_D)"
+        if st.red_unlocked
+        else "RED - LOCKED (NOT OFFERED: NVLink, A100 MAGIC_D, A100 DevID)"
+    )
+    section_headers = {
+        ("green", False): ("GREEN - CORE (DEFAULT ON: Compute, Memory, PCIe)", col["green"]),
+        ("green", True): ("GREEN - OPT-IN (OFF BY DEFAULT: MIG/SYS_PIPE, NVDEC, NVJPG+OFA)", col["green"]),
+        ("red", True): ("RED - OPT-IN (FF + ONE-SHOT COLUMN: OFF BY DEFAULT; [R]=A100 preset)", col["red"]),
+        ("red", False): (red_locked_hdr, col["red"]),
+    }
+    # Build display rows so small terminals can scroll cleanly while keeping fuse_cursor visible
+    rows_to_draw: list[tuple[str, int | None, str, int]] = []
+    last_section = None
+    cur_row_idx = 0
+    for idx, item in enumerate(st.ext_fuses):
+        sec = (item["tier"], bool(item.get("opt_in")))
+        if sec != last_section:
+            last_section = sec
+            htxt, hattr = section_headers.get(sec, (item["tier"].upper(), col["title"]))
+            rows_to_draw.append(("hdr", None, htxt, hattr))
+        if item["burnable"]:
+            box = "[x]" if st.groups.get(item["key"], False) else "[ ]"
+        else:
+            box = "[!]"
+        is_cur = (idx == st.fuse_cursor)
+        line = " %s %-31s %s" % (box, item["label"][:31], item["current"])
+        if is_cur:
+            attr = col["sel"]
+            cur_row_idx = len(rows_to_draw)
+        elif item["burnable"]:
+            if st.groups.get(item["key"]):
+                if item["tier"] == "red":
+                    attr = col["yellow"] if item.get("live_regs_ok") is False else col["red"]
+                else:
+                    attr = col["yellow"] if (item.get("opt_in") and item.get("live_regs_ok") is False) else col["green"]
+            else:
+                attr = col["dim"]
+        else:
+            attr = col["red"]
+        rows_to_draw.append(("item", idx, line[:lw].ljust(min(lw, len(line))), attr))
+    # Informational only: never an item, so the cursor and toggles cannot reach it and no plan ever includes it.
+    try:
+        ecc_line = " [!] " + cp.decode_ecc_column_fuses(st.info["snap"]["rows"])["summary"]
+    except (KeyError, TypeError):
+        ecc_line = ""
+    if ecc_line and not st.red_unlocked:
+        rows_to_draw.append(("info", None, ecc_line[:lw], col["red"]))
+
+    detail_rows = 5 if wide else 6
+    avail_list = max(3, (bot - detail_rows) - y)
+    start_row = 0
+    if len(rows_to_draw) > avail_list and cur_row_idx >= avail_list:
+        start_row = min(len(rows_to_draw) - avail_list, cur_row_idx - avail_list + 2)
+    for _kind, _idx, txt, attr in rows_to_draw[start_row:start_row + avail_list]:
+        _safe_add(scr, y, 2, txt, attr, lw)
+        y += 1
+
+    cur = st.ext_fuses[st.fuse_cursor]
+    dy = max(y, bot - detail_rows + 1)
+    if dy <= bot:
+        _safe_add(scr, dy, 2, "-" * lw, col["dim"], lw); dy += 1
+    if dy <= bot:
+        _safe_add(scr, dy, 2, "Selected: %s  (%s)" % (cur["label"], cur["coords"]), col["title"], lw); dy += 1
+    if dy <= bot and cur["key"] in STAGE2_EXPLAIN:
+        btxt, bcol, bdesc = STAGE2_EXPLAIN[cur["key"]]
+        _safe_add(scr, dy, 2, "%s %s" % (btxt, bdesc), col.get(bcol, col["cyan"]), lw); dy += 1
+    if dy <= bot:
+        _safe_add(scr, dy, 2, "Replay:   %s  |  Target: %s" % (cur["raw_replay"], cur["target"]), col["dim"], lw); dy += 1
+    if dy <= bot:
+        if cur["lock_reason"]:
+            note = cur["lock_reason"]
+            attr = col["red"]
+        elif cur.get("live_regs_note"):
+            note = cur["live_regs_note"]
+            attr = col["yellow"]
+        else:
+            note = cur["detail"]
+            if cur["key"] in st.media_keep_off:
+                sw_bn = os.path.basename(st.media_sweep_path) if st.media_sweep_path else "<sweep>"
+                mv_s = ("%#04x" % st.media_keep_off[cur["key"]]) if cur["key"] == "nvdec" else str(st.media_keep_off[cur["key"]])
+                note = "media_keep_off.%s=%s (%s) | %s" % (cur["key"], mv_s, sw_bn, note)
+            attr = col["green"]
+        _safe_add(scr, dy, 2, note, attr, lw); dy += 1
+
+    if not wide and dy <= bot:
+        prev = st.preview or {}
+        if st.retired_snapshot_reason:
+            _safe_add(scr, dy, 2, "[RETIRED SNAPSHOT] Run Stage 1 [R] fresh cold capture before locking.", col["red"] | curses.A_REVERSE, lw)
+        elif prev.get("state") == "ok" and prev.get("plan"):
+            pl = prev["plan"]
+            n_ff = len(pl["records"])
+            n_col = len(pl.get("column_writes") or ())
+            ff_span = ("%d..%d" % (pl["records"][0]["row"], pl["records"][-1]["row"])) if n_ff else "none"
+            summary_s = "Plan: %d FF (%s), %d col | widen >=100x30 for full table" % (n_ff, ff_span, n_col)
+            _safe_add(scr, dy, 2, summary_s, col["cyan"], lw)
+        else:
+            _safe_add(scr, dy, 2, "(widen to >=100x30 for side-by-side plan preview)", col["dim"], lw)
+
+    if wide:
+        for ly in range(top, bot + 1):
+            _safe_add(scr, ly, split, "|", col["dim"])
+        rx = split + 2
+        rw = w - rx - 1
+        ry = top
+        _safe_add(scr, ry, rx, "LIVE COMPUTED PLAN PREVIEW (Python ffcheck + Node)", col["title"], rw); ry += 1
+        s = st.info["summary"]
+        gpc_line = " ".join("G%d:%d->%d" % (g["gpc"], g["sm_now"], g["sm_ceiling"]) for g in s["per_gpc"])
+        _safe_add(scr, ry, rx, gpc_line, col["dim"], rw); ry += 1
+        prev = st.preview or {}
+        pstate = prev.get("state", "empty")
+        if st.retired_snapshot_reason:
+            _safe_add(scr, ry, rx, "[RETIRED SNAPSHOT] Abandoned/retired snapshot cannot be locked.", col["red"] | curses.A_REVERSE, rw); ry += 1
+            if ry <= bot:
+                _safe_add(scr, ry, rx, "Press [1] then [R] for a fresh cold capture on a new boot.", col["red"], rw); ry += 1
+        elif pstate == "ok" and prev.get("plan") and prev.get("check"):
+            pl = prev["plan"]
+            cs = prev["check"]["summary"]
+            col_ws = pl.get("column_writes") or []
+            if pl["records"]:
+                hdr_s = "PLAN READY: %d FF (rows %d..%d)%s, %d free left" % (
+                    len(pl["records"]), pl["records"][0]["row"], pl["records"][-1]["row"],
+                    (" + %d col" % len(col_ws)) if col_ws else "",
+                    cs["rows_left"],
+                )
+            else:
+                hdr_s = "PLAN READY: %d one-shot column write(s), 0 FF rows consumed" % len(col_ws)
+            _safe_add(scr, ry, rx, hdr_s, col["green"], rw); ry += 1
+            _safe_add(scr, ry, rx, "SM %d->%d | FBP %#x->%#x (%d->%d GB) | Groups: %s" % (
+                cs["sm_ceiling_before"], cs["sm_ceiling_after"], cs["fbp_before"], cs["fbp_after"],
+                cs["gib_before"], cs["gib_after"], ",".join(pl["groups"])), col["cyan"], rw); ry += 2
+            for j, cw in enumerate(col_ws):
+                if ry >= bot - 1:
+                    break
+                cw_s = "C%d. r%3d b%2d wdata=%#010x %#010x->%#010x %s" % (
+                    j + 1, cw["row"], cw["bit"], cw["delta_mask"], cw["before"], cw["after"], cw["group"]
+                )
+                _safe_add(scr, ry, rx, cw_s, col["red"], rw)
+                ry += 1
+            for i, r in enumerate(pl["records"]):
+                if ry >= bot - 1:
+                    _safe_add(scr, ry, rx, "... (%d more records)" % (len(pl["records"]) - i), col["dim"], rw)
+                    break
+                tag = " <-TEST" if i == 0 else ""
+                rec_s = "%2d. r%3d %#010x c%db%2d %#06x->%#06x %s%s" % (
+                    i + 1, r["row"], r["word"], r["chain"], r["block"], r["old"], r["new"],
+                    ",".join(r["fields"])[:18], tag)
+                _safe_add(scr, ry, rx, rec_s, col["yellow"] if i == 0 else 0, rw)
+                ry += 1
+        elif pstate == "noop":
+            _safe_add(scr, ry, rx, "NO-OP: card already matches all selected green targets.", col["green"], rw); ry += 1
+        else:
+            _safe_add(scr, ry, rx, prev.get("detail", "Select green checkboxes to preview plan."), col["yellow"], rw); ry += 1
+        if st.red_unlocked and bot - ry >= 6:
+            gy = max(ry + 1, bot - 5)
+            _safe_add(scr, gy, rx, "A100 order (never flash A100 VBIOS before DEVIDA=0x20B5):", col["yellow"], rw); gy += 1
+            _safe_add(scr, gy, rx, "  1. Burn & verify Green + Yellow first on stock 0x20C2 VBIOS", col["dim"], rw); gy += 1
+            _safe_add(scr, gy, rx, "  2. Back up this card's stock .rom + .ifr (cimp a100 backup)", col["dim"], rw); gy += 1
+            _safe_add(scr, gy, rx, "  3. Burn Red + DEVIDA->0x20B5 (2-shot), THEN flash A100 VBIOS last", col["dim"], rw)
+        if bot - 1 > ry:
+            core_on = [g for g in cp.PROVEN_GROUPS if st.groups.get(g)]
+            ext_on = [g for g in cp.EXTENDED_GROUPS if st.groups.get(g)]
+            ok_g_done, _g_pend = cp.check_green_complete_for_ext(st.info)
+            core_s = ("Core: " + ",".join(core_on)) if core_on else "Core: OFF"
+            ext_s = ("Opt-in(unproven): " + ",".join(ext_on)) if ext_on else (
+                "Opt-in: ready (--ext)" if ok_g_done else "Opt-in: after Green (Red line 7)"
+            )
+            red_on = st.selected_red_groups()
+            red_s = ("Red: " + ",".join(red_on)) if red_on else (
+                "Red: unlocked ([R]=A100)" if st.red_unlocked else (
+                    "Red: [R] to unlock" if ok_g_done else "Red: locked."
+                )
+            )
+            _safe_add(scr, bot, rx, "%s | %s | %s" % (core_s, ext_s, red_s), col["dim"], rw)
+
+
+def _draw_stage3(scr, st: UIState, col: dict[str, int], top: int, bot: int) -> None:
+    h, w = scr.getmaxyx()
+    wide = (w >= 100)
+    split = w // 2 if wide else w
+    lw = max(20, split - 3)
+    y = top
+    _safe_add(scr, y, 2, "STAGE 3: PLAN LOCK & PRE-HUNT BRIEF", col["cyan"], lw); y += 2
+
+    if not st.prehunt_brief:
+        if st.retired_snapshot_reason:
+            _safe_add(scr, y, 4, "[RETIRED SNAPSHOT] Snapshot retired/abandoned; lock blocked.", col["red"] | curses.A_REVERSE, lw - 2); y += 1
+            _safe_add(scr, y, 4, "Return to Stage 1 ([1]) and press [R] for a fresh cold capture.", col["red"], lw - 2)
+            return
+        if st._replan_required_active() and not st._fresh_replan_ready():
+            _safe_add(scr, y, 4, "[REPLAN REQUIRED] Fresh cold capture required before locking.", col["red"] | curses.A_REVERSE, lw - 2); y += 1
+            _safe_add(scr, y, 4, "Return to Stage 1 ([1]) and press [R] on a new boot first.", col["red"], lw - 2)
+            return
+        _safe_add(scr, y, 4, "Press [S] to lock plan (0600) + sync to bench (recommended),", col["yellow"], lw - 2); y += 1
+        _safe_add(scr, y, 4, "or press [L] to lock locally first without touching the bench.", col["dim"], lw - 2)
+        return
+
+    b = st.prehunt_brief
+    checks = [
+        ("Python ffcheck + Node cross-check", b.get("crosscheck_passed"), False),
+        ("Plan saved 0600 + SHA-256 locked", bool(st.plan_sha), False),
+        ("Cold snapshot SHA-256 locked", bool(st.snap_sha), False),
+        ("Zero die IDs / local paths scrubbed", b["invariants"].get("die_id_omitted"), False),
+        ("Bench plan synced & SHA verified", st.plan_synced, True),
+    ]
+    for lbl, ok, is_sync_row in checks:
+        if y >= bot - 4:
+            break
+        tag = "PASS" if ok else "WAIT"
+        if is_sync_row and not ok:
+            _safe_add(scr, y, 4, "[WAIT]", col["yellow"] | curses.A_REVERSE, 7)
+            _safe_add(scr, y, 12, "Not synced yet -> Press [S] now to lock & sync to bench!", col["yellow"], max(10, split - 13))
+        else:
+            _safe_add(scr, y, 4, "[%-4s]" % tag, col["green"] if ok else col["yellow"], 7)
+            _safe_add(scr, y, 12, lbl, 0, max(10, split - 13))
+        y += 1
+
+    y += 1
+    if y <= bot:
+        _safe_add(scr, y, 2, "Locked Artifacts", col["title"], lw); y += 1
+    if y <= bot:
+        _safe_add(scr, y, 4, "Plan SHA:   %s" % (st.plan_sha[:36] + "..." if st.plan_sha else "-"), 0, lw - 2); y += 1
+    if y <= bot:
+        _safe_add(scr, y, 4, "Snap SHA:   %s" % (st.snap_sha[:36] + "..." if st.snap_sha else "-"), 0, lw - 2); y += 1
+    if y <= bot:
+        _safe_add(scr, y, 4, "Repo HEAD:  %s" % (b.get("repo_head", "-")[:36]), 0, lw - 2); y += 1
+    if st.prehunt_paths and y <= bot:
+        for ln in _wrap_text("Brief:      " + _display_path(st.prehunt_paths[1]), lw - 2, max_lines=2):
+            if y > bot:
+                break
+            _safe_add(scr, y, 4, ln, col["cyan"], lw - 2); y += 1
+        if y <= bot:
+            _safe_add(scr, y, 4, "JSON Brief: %s" % _display_path(st.prehunt_paths[0]), col["dim"], lw - 2); y += 1
+
+    y += 1
+    if y <= bot:
+        if not st.plan_synced:
+            _safe_add(scr, y, 4, "Press [S] to sync plan to bench (required before hunting).", col["yellow"], lw - 2); y += 1
+        else:
+            _safe_add(scr, y, 4, "Synced! Review Brief, then press [Enter] for Stage 4 Auto-Hunt.", col["green"], lw - 2); y += 1
+    if not wide and y <= bot:
+        _safe_add(scr, bot, 2, "(widen to >=100x30 for side-by-side brief)", col["dim"], lw)
+
+    if wide:
+        for ly in range(top, bot + 1):
+            _safe_add(scr, ly, split, "|", col["dim"])
+        rx = split + 2
+        rw = w - rx - 1
+        _safe_add(scr, top, rx, "PRE-HUNT VERIFICATION BRIEF (Up/Down scroll)", col["title"], rw)
+        lines = cp.format_brief_text(b, title=_brief_title("prehunt", card=st.card_label, brief=b), eff=st.eff).splitlines()
+        st.brief_scroll = max(0, min(st.brief_scroll, max(0, len(lines) - (bot - top))))
+        for idx, ln in enumerate(lines[st.brief_scroll:]):
+            ry = top + 1 + idx
+            if ry > bot:
+                break
+            _safe_add(scr, ry, rx, ln, col["dim"] if ln.startswith("  ") else 0, rw)
+
+
+def _draw_stage4(scr, st: UIState, col: dict[str, int], top: int, bot: int) -> None:
+    h, w = scr.getmaxyx()
+    wide = (w >= 100)
+    ws_raw = st.watch_snap or {}
+    stale_pre_cycle = st._watch_snap_is_stale_pre_cycle()
+    if stale_pre_cycle:
+        ws = {"phase": ("IDLE", "cleared by verified cold cycle"), "shots": [], "boots": [], "trips": [], "tally": {}}
+        if ws_raw.get("temp_source") == "live":
+            for _tk in ("temp", "temp_age", "temp_source", "temp_stale", "trend", "gate", "tmax", "live_temp_on", "live_temp_note"):
+                if _tk in ws_raw:
+                    ws[_tk] = ws_raw[_tk]
+    else:
+        ws = ws_raw
+    active_dir, hold_since = ("", st.session_start_t) if stale_pre_cycle else st._active_session_run_dir()
+    bucket, badge, frame_s = classify_compass_bucket(ws, run_dir=active_dir, session_start_t=hold_since)
+    foreign_cli_hold = False
+    if bucket in ("goldilocks", "stale_hold") and not active_dir and not st.goldilocks_seen:
+        foreign_cli_hold = _is_foreign_cli_hold(st, ws, active_dir)
+        bucket = "stale_hold"
+        badge = (
+            "HOLD from external CLI/other run (not started by this UI)"
+            if foreign_cli_hold else
+            "HOLD (earlier/other run, not verified)"
+        )
+    running = st.hunt_alive()
+    detached = st.detached_hunt_active()
+
+    y = top
+    _safe_add(scr, y, 2, "STAGE 4: LIVE GOLDILOCKS AUTO-HUNT DASHBOARD (0x55/0x57/0x44/0x00 & DSOV COMPASS)", col["cyan"]); y += 1
+
+    strip = format_compass_strip(bucket)
+    strip_attr = col["magenta"] if bucket == "goldilocks" else (col["red"] if bucket in ("over", "stall_hold") else col["yellow"])
+    _safe_add(scr, y, 2, strip, strip_attr); y += 1
+    badge_attr = col["magenta"] if bucket == "goldilocks" else (col["yellow"] if bucket == "stale_hold" else col["title"])
+    _safe_add(scr, y, 2, "COMPASS: %-57s  %s" % (badge[:57], frame_s), badge_attr); y += 1
+    if st._is_suspect() and y < bot:
+        _safe_add(
+            scr, y, 2,
+            "%s (hunts blocked) -> press [7] -> %s" % (st._suspect_banner_prefix(), _stage7_suspect_hint(st)),
+            col["red"] | curses.A_REVERSE, max(20, w - 4),
+        )
+        y += 1
+    _safe_add(scr, y, 2, "-" * max(10, w - 4), col["dim"]); y += 1
+
+    split = max(52, int(w * 0.54)) if wide else w
+    lw = max(20, split - 3)
+    ly = y
+    ph_name, ph_words = ws.get("phase", ("IDLE", "no logs"))
+    if bucket == "stale_hold":
+        ph_display = (
+            "HOLD (external CLI/other run, not this UI: [5]->[R])"
+            if foreign_cli_hold else
+            "HOLD (hold from before this UI session: [5]->[R])"
+        )
+        ph_attr = col["yellow"]
+    elif (not running and not detached and st.last_hunt_rc is not None
+            and ph_name in ("BENCH BOOTING", "POWER CYCLE", "SHOOTING", "PREFLIGHT", "TEMP GATE")):
+        ph_display = "%s (ended rc=%d)" % (ph_name, st.last_hunt_rc)
+        ph_attr = col["yellow"]
+    elif (running or detached) and ph_name == "IDLE":
+        ph_display = "STARTING  (waiting for the first runner log)"
+        ph_attr = col["yellow"]
+    else:
+        ph_display = "%s  (%s)" % (ph_name, ph_words)
+        ph_attr = col["magenta"] if ph_name == "HOLD" else (col["green"] if ph_name == "SHOOTING" else col["yellow"])
+    _safe_add(scr, ly, 2, "PHASE:   %s" % ph_display, ph_attr, lw); ly += 1
+
+    t = ws.get("temp")
+    tsrc = "LIVE" if ws.get("temp_source") == "live" else ("STALE" if ws.get("temp_stale") else "LOG")
+    tr = ws.get("trend")
+    tr_s = "" if tr is None else (" %+.1fC/m" % tr)
+    t_attr = col["green"] if tsrc == "LIVE" else (col["yellow"] if tsrc == "STALE" else col["title"])
+    lt_str = _live_temp_status_str(st)
+    _safe_add(scr, ly, 2, "TEMP:    %s [%s]%s  ([O] live-temp:%s)" % (
+        ("%.1f C" % (t / 10.0)) if t is not None else "--", tsrc, tr_s, lt_str), t_attr, lw); ly += 1
+
+    _fcol, fcue = st.cimp.fan_cue(ws) if ws else ("2", "no temperature reading yet")
+    _safe_add(scr, ly, 2, "FAN:     %s" % fcue, col["cyan"], lw); ly += 1
+
+    eff_trace, eff_desc = st.effective_hunt_plan_info()
+    pmode = (
+        "PROBE-ON / TRACE (%s; for calibration sessions)" % eff_desc
+        if eff_trace else
+        "PROBE-OFF (production hunts; probe lead shifts thresholds)"
+    )
+    _safe_add(scr, ly, 2, "PROBE:   %s" % pmode, col["yellow"] if eff_trace else col["green"], lw); ly += 1
+    if running:
+        r_txt = "RUNNING pid %d" % st.hunt_proc.pid
+        r_attr = col["green"]
+    elif detached:
+        r_txt = ("DETACHED (pid %d)" % st.detached_hunt_pid) if st.detached_hunt_pid else "DETACHED (active lock)"
+        r_attr = col["yellow"]
+    else:
+        r_txt = "IDLE"
+        r_attr = col["dim"]
+    _safe_add(scr, ly, 2, "RUNNER:  %s   NO_ON_HOLD=1 (hunting never burns)" % r_txt, r_attr, lw); ly += 1
+
+    sel_mode = HUNT_MODES[st.hunt_mode_idx]
+    shot_cap = st.hunt_plan_shot_cap if st.hunt_plan_custom else int(sel_mode.get("shot_cap") or 0)
+    cap_s = (" | cap=%d/boot" % shot_cap) if shot_cap else ""
+    if st.hunt_plan_error:
+        _safe_add(scr, ly, 2, "PLAN ERR: %s" % st.hunt_plan_error, col["red"], lw); ly += 1
+    elif st.hunt_plan_custom:
+        _safe_add(scr, ly, 2, "PLAN:    custom %s%s" % (os.path.basename(st.hunt_plan_custom), cap_s), col["cyan"], lw); ly += 1
+    elif not wide:
+        _safe_add(scr, ly, 2, "MODE:    [%d] %s%s" % (st.hunt_mode_idx + 1, sel_mode["label"], cap_s), col["cyan"], lw); ly += 1
+        _safe_add(scr, ly, 2, "DESC:    %s" % sel_mode["desc"], col["dim"], lw); ly += 1
+
+    if st.last_hunt_summary and ly < bot - 1:
+        _safe_add(scr, ly, 2, "LAST RUN: %s" % st.last_hunt_summary, col["yellow"], max(20, w - 4)); ly += 1
+
+    if wide:
+        ry = y
+        mode_panel_rows = 7
+        for ry_line in range(y, min(y + mode_panel_rows, bot)):
+            _safe_add(scr, ry_line, split, "|", col["dim"])
+        rx = split + 2
+        rw = w - rx - 1
+        _safe_add(scr, ry, rx, "HUNT MODE ([1-5] select, [G] launch, [T] probe/trace)", col["title"], rw); ry += 1
+        for i, m in enumerate(HUNT_MODES):
+            if ry >= y + 6:
+                break
+            mark = ">" if i == st.hunt_mode_idx else " "
+            _safe_add(scr, ry, rx, "%s [%d] %s" % (mark, i + 1, m["label"]),
+                      col["sel"] if i == st.hunt_mode_idx else col["dim"], rw)
+            ry += 1
+        if ry < bot:
+            _safe_add(scr, ry, rx, "Note: %s%s" % (sel_mode["desc"], cap_s), col["cyan"], rw)
+            ry += 1
+        y = max(ly, ry)
+    else:
+        y = ly
+
+    if y < bot - 2:
+        _safe_add(scr, y, 2, "-" * max(10, w - 4), col["dim"]); y += 1
+        shots = ws.get("shots") or []
+        ta = ws.get("tally") or {}
+        gl = ta.get("GOLDILOCKS", 0)
+        _safe_add(scr, y, 2, "SHOTS (%d fired, boots %d, trips %d)   GOLDILOCKS: %d" % (
+            len(shots), len(ws.get("boots", [])), len(ws.get("trips", [])), gl),
+            col["magenta"] if gl else col["title"]); y += 1
+        for s in shots[-max(1, bot - y - 1):]:
+            if y >= bot:
+                break
+            when = time.strftime("%H:%M:%S", time.localtime(s["seen"])) if s.get("seen") else "  earlier"
+            knob = "%d/vr%d/pw%d/d%d" % (s["v"], s["vr"], s["pw"], s["delay"])
+            fr_t = s.get("frame")
+            fr = ("DSOV=%s CRC=%s" % (fr_t[0], fr_t[1])) if (fr_t and len(fr_t) >= 2) else ""
+            ln = "  %-8s b%-2d %-22s %5sC %-18s %s" % (
+                when, s.get("boot", 0), knob,
+                ("%.1f" % (s["temp"] / 10.0)) if s.get("temp") else "--",
+                fr, s.get("words", ""),
+            )
+            sattr = col["magenta"] if s.get("key") == "GOLDILOCKS" else (
+                col["red"] if s.get("key") in ("lost", "poison") else (
+                    col["yellow"] if s.get("key") in ("CRC44", "crcfault", "over") else 0))
+            _safe_add(scr, y, 2, ln, sattr)
+            y += 1
+        if not shots and y < bot:
+            _safe_add(scr, y, 4, "(hunt running; waiting for the first shot)" if (running or detached) else
+                      "(no shots recorded yet; press [G] to start selected hunt mode)", col["dim"])
+
+    if st.goldilocks_seen and bot >= y:
+        _safe_add(scr, bot, 2, ">>> GOLDILOCKS HOLD DETECTED! Press [V] or [Enter] for Stage 5 Hold Gate! <<<", col["magenta"])
+    elif not wide and bot > y:
+        _safe_add(scr, bot, 2, "(widen to >=100x30 for full mode list)", col["dim"])
+
+
+def _draw_stage5(scr, st: UIState, col: dict[str, int], top: int, bot: int) -> None:
+    h, w = scr.getmaxyx()
+    wide = (w >= 100)
+    split = w // 2 if wide else w
+    lw = max(20, split - 3)
+    y = top
+    _safe_add(scr, y, 2, "STAGE 5: HOLD GATE & PRE-BURN BRIEF", col["cyan"], lw); y += 1
+    if st._is_suspect() and y < bot - 2:
+        _safe_add(
+            scr, y, 2,
+            "%s: bench blocked -> %s" % (st._suspect_banner_prefix(), _stage7_suspect_hint(st)),
+            col["red"] | curses.A_REVERSE, lw,
+        )
+        y += 1
+    else:
+        y += 1
+
+    ready, why = st.preburn_ready_for_stage6()
+    cs = st.ctrl_status or {}
+    probed = st.ctrl_status is not None
+    pp_s5 = bool(st._get_partial_pending())
+    consumed_txt = ("CONSUMED / PARTIAL ROW PENDING: owner decision; do NOT cold-boot" if pp_s5
+                    else "CONSUMED / cold-boot required (Stage 7 [C])")
+    ac_tail = "window consumed" if pp_s5 else "window consumed: cold-cycle before burn"
+    gates = [
+        ("Live Goldilocks Window (vfi_burn status)",
+         (False if (st.window_consumed or st.require_cold_cycle) else cs.get("window_open"))
+         if (probed or st.window_consumed or st.require_cold_cycle) else None,
+         consumed_txt if (st.window_consumed or st.require_cold_cycle) else (
+             "OPEN (window: open)" if cs.get("window_open") else (cs.get("error") or "not checked; press [R]"))),
+        ("Clean Burner/Wrapper Git Tree",
+         st.tree_clean,
+         "HEAD %s" % st.repo_head[:12] if st.tree_clean else ("DIRTY or non-git" if st.tree_clean is False else "unchecked; press [R]")),
+        ("Bench Burner Tools SHA-256 Pinned",
+         True if st.tool_shas else (False if probed else None),
+         "%d files verified" % len(st.tool_shas) if st.tool_shas else "press [R] to verify"),
+        ("Plan & Snapshot SHA-256 Cross-Checked",
+         True if st.preburn_local_ok else (False if probed else None),
+         ("plan %s...%s" % (
+             st.plan_sha[:12],
+             ("  opt-in:" + ",".join(g for g in cp.EXTENDED_GROUPS if st.groups.get(g)))
+             if any(st.groups.get(g) for g in cp.EXTENDED_GROUPS) else "",
+         )) if st.plan_sha else "lock plan in Stage 3 first"),
+        ("ArmCheck (USES UP THE HOLD!)",
+         st.arm_check_ok,
+         ("PASS (%s)" % ac_tail) if st.arm_check_ok else (
+             ("FAILED (%s)" % ac_tail) if st.arm_check_ok is False else "optional silicon dry-run; press [A] (uses hold!)")),
+        ("Operator & Brief Verification Sign-Off",
+         True if (st.ai_confirmed and st.ai_confirmed_sha == _brief_hash(st.preburn_brief, card=st.card_label, eff=st.eff)) else None,
+         "CONFIRMED (%s...)" % st.ai_confirmed_sha[:10] if st.ai_confirmed else "press [C] after reviewing brief"),
+    ]
+    compact_gates = (bot - y) < 16
+    for lbl, ok, detail in gates:
+        if y >= bot - 3:
+            break
+        tag = "PASS" if ok is True else ("FAIL" if ok is False else "WAIT")
+        attr = col["green"] if ok is True else (col["red"] if ok is False else col["yellow"])
+        _safe_add(scr, y, 2, "[%-4s]" % tag, attr, 7)
+        if compact_gates:
+            _safe_add(scr, y, 10, "%s: %s" % (lbl, detail), col["red"] if ok is False else 0, max(10, split - 11))
+            y += 1
+        else:
+            _safe_add(scr, y, 10, lbl, col["title"], max(10, split - 11))
+            y += 1
+            det_w = max(10, split - 13)
+            max_det_lines = 2 if (ok is False and y < bot - 4) else 1
+            for dln in _wrap_text(detail, det_w, max_lines=max_det_lines):
+                if y >= bot - 3:
+                    break
+                _safe_add(scr, y, 12, dln, col["red"] if ok is False else col["dim"], det_w)
+                y += 1
+
+    if st.preburn_paths and y < bot - 2:
+        brief_disp = _display_path(st.preburn_paths[1])
+        for bln in _wrap_text("Pre-Burn Brief: " + brief_disp, lw, max_lines=2):
+            if y >= bot - 2:
+                break
+            _safe_add(scr, y, 2, bln, col["cyan"], lw)
+            y += 1
+
+    if y <= bot:
+        gate_text = "READY: Press [B] for Stage 6 Interactive Burn." if ready else ("GATE: " + why)
+        gate_attr = col["green"] if ready else col["yellow"]
+        for gln in _wrap_text(gate_text, lw, max_lines=2):
+            if y > bot:
+                break
+            _safe_add(scr, y, 2, gln, gate_attr, lw)
+            y += 1
+    if not wide and y <= bot:
+        _safe_add(scr, bot, 2, "(widen to >=100x30 for side-by-side brief)", col["dim"], lw)
+
+    if wide:
+        for ly in range(top, bot + 1):
+            _safe_add(scr, ly, split, "|", col["dim"])
+        rx = split + 2
+        rw = w - rx - 1
+        _safe_add(scr, top, rx, "PRE-BURN VERIFICATION BRIEF (Up/Down scroll)", col["title"], rw)
+        if st.preburn_brief:
+            lines = cp.format_brief_text(
+                st.preburn_brief,
+                title=_brief_title("preburn", card=st.card_label, brief=st.preburn_brief),
+                eff=st.eff,
+            ).splitlines()
+            st.brief_scroll = max(0, min(st.brief_scroll, max(0, len(lines) - (bot - top))))
+            for idx, ln in enumerate(lines[st.brief_scroll:]):
+                ry = top + 1 + idx
+                if ry > bot:
+                    break
+                _safe_add(scr, ry, rx, ln, col["dim"] if ln.startswith("  ") else 0, rw)
+        else:
+            _safe_add(scr, top + 2, rx, "Press [R] to probe live controller status, pin tool SHA-256s,", col["yellow"], rw)
+            _safe_add(scr, top + 3, rx, "and generate verify-brief-<card>-preburn.txt/.json for review.", col["yellow"], rw)
+
+
+def _draw_stage6_launcher(scr, st: UIState, col: dict[str, int], top: int, bot: int) -> None:
+    h, w = scr.getmaxyx()
+    mw = max(20, w - 6)
+    y = top
+    _safe_add(scr, y, 2, "STAGE 6: INTERACTIVE OTP FUSE BURN LAUNCHER", col["cyan"], mw); y += 1
+    if st._is_suspect() and y < bot:
+        _safe_add(
+            scr, y, 4,
+            "%s (burn blocked) -> press [7] -> %s" % (st._suspect_banner_prefix(), _stage7_suspect_hint(st)),
+            col["red"] | curses.A_REVERSE, mw,
+        )
+        y += 2
+    else:
+        y += 1
+    ready, why = st.preburn_ready_for_stage6()
+    pp_s6 = bool(st._get_partial_pending())
+    recs = (st.preburn_brief or st.prehunt_brief or ((st.preview or {}).get("plan") or {})).get("records") or []
+    if not ready:
+        for ln in _wrap_text("BLOCKED: " + why, mw, max_lines=3 if pp_s6 else 2):
+            if y > bot:
+                break
+            _safe_add(scr, y, 4, ln, col["red"], mw); y += 1
+        y += 1
+        if y <= bot:
+            _safe_add(scr, y, 4, ("Stop here for an owner decision; [7] shows Stage 7 (no cold boot on your own)."
+                                  if pp_s6 else
+                                  "Press [Bksp] or [5] for Stage 5 Hold Gate, or [7] for Stage 7 Cold Cycle."),
+                      col["red"] if pp_s6 else col["yellow"], mw); y += 2
+    else:
+        _safe_add(scr, y, 4, "All pre-burn gates PASSED and verification sign-off bound to current brief.", col["green"], mw); y += 1
+        _safe_add(scr, y, 4, "Press [B] to launch step-by-step burn (--step; human GO <row> per row).", col["title"], mw); y += 1
+        if recs:
+            r0 = recs[0]["row"]
+            if len(recs) == 1:
+                _safe_add(scr, y, 4, "Press [X] Test Row 1 Only (burns row %d, the only row in this plan)." % r0,
+                          col["yellow"], mw); y += 2
+            else:
+                _safe_add(scr, y, 4, "Press [X] Test Row 1 Only (burns ONLY row %d; remaining rows need a cold cycle + NEW hold)." % r0,
+                          col["yellow"], mw); y += 2
+        else:
+            _safe_add(scr, y, 4, "Press [X] Test Row 1 Only (burns ONLY row 1; remaining rows need a cold cycle + NEW hold).",
+                      col["yellow"], mw); y += 2
+
+    ext_ordered = cb._ordered_extended_groups(st.allowed_extended_groups(require_preburn_brief=False))
+    mko_launch = st.selected_media_keep_off(require_preburn_brief=False)
+    if recs and y <= bot - 2:
+        n_recs = len(recs)
+        r0 = recs[0]["row"]
+        r_last = recs[-1]["row"]
+        step_no = 1
+        _safe_add(scr, y, 4, "What you will type on the burn screen (human-entered at TTY):", col["cyan"], mw); y += 1
+        en_fmt = cb._enable_prompt_format({"media_keep_off": mko_launch}, ext_ordered) if ext_ordered else ""
+        if en_fmt and y <= bot:
+            _safe_add(scr, y, 6, "%d) %s (exact mask from your media_sweep file; local & bench)" % (step_no, en_fmt),
+                      col["yellow"], mw - 2); y += 1
+            step_no += 1
+        if y <= bot:
+            _safe_add(scr, y, 6, "%d) BURN %-3d              (arms the window for rows %d..%d)" % (step_no, n_recs, r0, r_last),
+                      col["title"], mw - 2); y += 1
+            step_no += 1
+        if y <= bot:
+            if r0 == r_last:
+                _safe_add(scr, y, 6, "%d) GO %-3d                (confirms row %d; typos re-prompt)" % (step_no, r0, r0),
+                          col["title"], mw - 2); y += 2
+            else:
+                _safe_add(scr, y, 6, "%d) GO %d .. GO %d       (one per row; row %d is the test row; typos re-prompt)" % (
+                    step_no, r0, r_last, r0), col["title"], mw - 2); y += 2
+
+    if st.burn_rc is not None and st.burn_note and y <= bot:
+        for ln in _wrap_text("Last burn result (%s): %s" % (st.card_label, st.burn_note), mw, max_lines=2):
+            if y > bot:
+                break
+            _safe_add(scr, y, 4, ln, col["green"] if st.burn_rc == 0 else col["yellow"], mw); y += 1
+        if y <= bot and not pp_s6:
+            _safe_add(scr, y, 4, "Press [7] or [Enter] for Stage 7: Cold Power Cycle & Verification.", col["cyan"], mw)
+    elif st.persisted_burn_note and st.persisted_burn_card == st.card_label and y <= bot:
+        for ln in _wrap_text("Earlier session (%s): %s" % (st.persisted_burn_card, st.persisted_burn_note), mw, max_lines=2):
+            if y > bot:
+                break
+            _safe_add(scr, y, 4, ln, col["dim"], mw); y += 1
+        if y <= bot and not pp_s6:
+            _safe_add(scr, y, 4, "Press [7] or [Enter] for Stage 7: Cold Power Cycle & Verification.", col["cyan"], mw)
+
+
+def _stage7_owed_entry_lines(st: UIState, limit: int = 4) -> list[str]:
+    """One line per owed verify_required entry when more than one is owed or any has no card label."""
+    bs = _load_burnstate_safe(st.cimp, st.profile, st.card_label, cfg=st.eff)
+    if not isinstance(bs, dict) or _is_bad_sentinel_bid(str(bs.get("armed_boot_id") or "")):
+        return []
+    try:
+        entries = cp._extract_vr_list(bs)
+    except (AttributeError, TypeError, ValueError):
+        return []
+    if len(entries) < 2 and all(str(e.get("card") or "").strip() for e in entries):
+        return []
+    lines = ["   %d cold verify entr%s owed (each needs [V] or a typed ABANDON):"
+             % (len(entries), "y" if len(entries) == 1 else "ies")]
+    for e in entries[:limit]:
+        card = _sanitize_single_line(str(e.get("card") or "").strip()) or "<unlabeled legacy>"
+        psha = _sanitize_single_line(str(e.get("plan_sha256") or "").strip())[:12] or "?"
+        lines.append("     - %s plan %s rc %s" % (card, psha, _sanitize_single_line(str(e.get("rc", "?")))))
+    if len(entries) > limit:
+        lines.append("     - ... and %d more (./cimp burnstate show)" % (len(entries) - limit))
+    return lines
+
+
+def _draw_stage7(scr, st: UIState, col: dict[str, int], top: int, bot: int) -> None:
+    h, w = scr.getmaxyx()
+    wide = (w >= 100)
+    split = w // 2 if wide else w
+    lw = max(20, split - 3)
+    y = top
+    eff_off, off_over_cap, off_note = _offwait_info(st.eff)
+    _safe_add(scr, y, 2, "STAGE 7: COLD CYCLE & VERIFY RECEIPT", col["cyan"], lw); y += 1
+    pp_s7 = st._get_partial_pending()
+    if pp_s7:
+        for pln in _wrap_text(cp.format_partial_pending_warning(pp_s7[0]), lw - 2, max_lines=3):
+            if y > bot:
+                break
+            _safe_add(scr, y, 4, pln, col["red"] | curses.A_REVERSE, lw - 2); y += 1
+    else:
+        _safe_add(scr, y, 4, "In-session read-back is NOT a verify (cold boot required).", col["yellow"], lw - 2); y += 1
+    if off_over_cap:
+        warn_cyc = "1. [C] Cold cycle: WARNING offwait=%ds > %ds ceiling (cycle.sh will exit 2!)" % (
+            eff_off, OFFWAIT_CEILING_S)
+        for oln in _wrap_text(warn_cyc, lw - 2, max_lines=2):
+            if y > bot:
+                break
+            _safe_add(scr, y, 4, oln, col["red"], lw - 2); y += 1
+    else:
+        _safe_add(
+            scr, y, 4,
+            "1. [C] Cold cycle (offwait %ds; 45s post-burn floor)." % eff_off,
+            col["title"], lw - 2,
+        ); y += 1
+    cyc_status = (
+        "COLD CYCLED (boot_id %s...)" % st.cycle_boot_id[:12]
+        if (st.cold_cycled and st.cycle_boot_id)
+        else ("pending" if (st._armed_or_cold_cycle_required() or st._verify_owed()) else "idle")
+    )
+    _safe_add(scr, y, 4, "   Status: %s" % cyc_status,
+              col["green"] if (st.cold_cycled and st.cycle_boot_id) else col["dim"], lw - 2); y += 1
+    if st.a100_recovery_state and st.a100_recovery_state.get("in_recovery_mode") and y <= bot:
+        _safe_add(
+            scr, y, 4,
+            "[A100 RECOVERY MODE READY: 10de:20b5] Press [F] Flash VBIOS+InfoROM -> [C] -> [V]",
+            col.get("pill_cyan", col["cyan"] | curses.A_REVERSE), lw - 2,
+        ); y += 1
+    elif st.a100_recovery_state and st.a100_recovery_state.get("a100_vbios_active") and y <= bot:
+        _safe_add(
+            scr, y, 4,
+            "[A100 VBIOS ACTIVE: 10de:20b5, %.0f GiB BAR1] Ready for [V] Cold Verify." % float(st.a100_recovery_state.get("bar1_gib") or 128.0),
+            col["green"], lw - 2,
+        ); y += 1
+    elif st.plan_targets_a100_devid() and y <= bot:
+        _safe_add(scr, y, 4, "1b. [F] Flash A100 VBIOS + InfoROM (after 0x20B5 cold boot).", col["cyan"], lw - 2); y += 1
+    _safe_add(scr, y, 4, "2. [V] Capture cold post-burn snap & verify.", col["title"], lw - 2); y += 1
+
+    # Prominent LEFT-PANE verification verdict banner (works cleanly at 80 cols too!)
+    if st.verify_persist_failed and y <= bot:
+        _safe_add(
+            scr, y, 4,
+            "[PERSIST ERROR] verify-owed state failed to save; run [C] then [V]!",
+            col["red"] | curses.A_REVERSE, lw - 2,
+        )
+        y += 1
+    can_ab_s7 = st.can_abandon_verify_required()[0] if st._verify_owed() else False
+    ab_card_s7 = st._abandon_card_label()
+    if st.verify_clear_refused and st._verify_owed():
+        ref_reason_s7 = st.verify_clear_refused_reason or "plan/snapshot mismatch"
+        if y <= bot:
+            _safe_add(scr, y, 4, "[VERIFY CLEAR REFUSED] verify_required STILL ACTIVE", col["red"] | curses.A_REVERSE, lw - 2); y += 1
+        for rln in _wrap_text(ref_reason_s7, max(16, lw - 3), max_lines=3):
+            if y > bot:
+                break
+            _safe_add(scr, y, 5, rln, col["red"], lw - 3); y += 1
+        if y <= bot:
+            sub_txt = (
+                "Restore burned plan/snap for [V], or press [A] ABANDON %s." % ab_card_s7
+                if can_ab_s7 else
+                "Restore burned plan/snap and run [V]."
+            )
+            rec_loc_s7 = getattr(st, "verify_clear_recovery_loc", "")
+            if rec_loc_s7:
+                sub_txt += (" Recovery copy on bench: %s (copy it back; its SHA-256 must equal plan_sha256)."
+                            % rec_loc_s7)
+            for sln in _wrap_text(sub_txt, max(16, lw - 3), max_lines=5):
+                if y > bot:
+                    break
+                _safe_add(scr, y, 5, sln, col["red"], lw - 3); y += 1
+            y += 1
+    elif st.verify_rc is None:
+        if st._verify_owed():
+            if st.cold_cycled and st.cycle_boot_id:
+                st_txt = (
+                    "   Status: VERIFY OWED -> [V] or [A] ABANDON %s" % ab_card_s7
+                    if can_ab_s7 else
+                    "   Status: COLD VERIFY OWED -> press [V] now!"
+                )
+                for sln in _wrap_text(st_txt, max(16, lw - 2), max_lines=2):
+                    if y > bot:
+                        break
+                    _safe_add(scr, y, 4, sln, col["yellow"], lw - 2); y += 1
+                y += 1
+            else:
+                _safe_add(scr, y, 4, "   Status: COLD VERIFY OWED (run [C] first, then [V])", col["yellow"], lw - 2); y += 2
+            for oln in _stage7_owed_entry_lines(st):
+                if y > bot:
+                    break
+                _safe_add(scr, y, 4, oln, col["yellow"], lw - 2); y += 1
+        else:
+            if st.last_clean_refusal_rc == vb.RC_WRONG_CARD:
+                idle_v = "   Status: WRONG CARD (nothing programmed; check the card, Stage 1 [R])"
+            elif st.last_clean_refusal_rc in (vb.RC_REFUSED, vb.RC_WINDOW):
+                idle_v = "   Status: no verify owed (nothing was programmed; Stage 4 [G] for fresh hold)"
+            elif st.last_cycle_cleared_arm_check:
+                idle_v = "   Status: arm-check cleared (no fuse verify owed; Stage 4 [G] for fresh hold)"
+            elif st._replan_required_active():
+                idle_v = "   Status: no verify owed (replan required -> Stage 1 [R] fresh cold capture)"
+            elif st.suspect_acked:
+                idle_v = "   Status: no verify owed (SUSPECT acknowledged)"
+            else:
+                idle_v = "   Status: idle (no cold verify owed)"
+            _safe_add(scr, y, 4, idle_v, col["dim"], lw - 2); y += 2
+    elif st.verify_rc == vb.RC_OK:
+        _safe_add(scr, y, 4, "[COMPLETE] ALL TARGETS VERIFIED ON COLD BOOT!", col["green"] | curses.A_REVERSE, lw - 2); y += 2
+    elif st.verify_rc == getattr(vb, "RC_MEDIA_UNVERIFIED", 7) and _media_acked(st):
+        _safe_add(scr, y, 4, "[REGISTERS AT TARGET; MEDIA ACKNOWLEDGED (MEDIA OK %s)]" % st.media_acked_card,
+                  col["green"] | curses.A_REVERSE, lw - 2); y += 2
+    elif st.verify_rc == getattr(vb, "RC_MEDIA_UNVERIFIED", 7):
+        _safe_add(scr, y, 4, "[REGISTERS AT TARGET; ENGINES NOT VERIFIED]", col["yellow"] | curses.A_REVERSE, lw - 2); y += 1
+        for sln in _wrap_text(
+            "All planned rows are at target ([U] disabled); run functional NVDEC / NVJPG / OFA media decode test.",
+            lw - 3, max_lines=2,
+        ):
+            if y >= bot - 4:
+                break
+            _safe_add(scr, y, 5, sln, col["cyan"], lw - 3); y += 1
+        y += 1
+    elif st.verify_rc == getattr(vb, "RC_MEDIA_PARTIAL_UNVERIFIED", 8):
+        pc = _parse_partial_counts(st.verify_output)
+        eff_burn_rc = st._effective_last_burn_rc()
+        if _is_clean_partial_burn_rc(eff_burn_rc) and not st._is_suspect():
+            phead = ("[PARTIAL; MEDIA ENGINES NOT VERIFIED] %d of %d rows on card (NO FAULT)" % pc) if pc else (
+                "[PARTIAL; MEDIA ENGINES NOT VERIFIED] (NO FAULT)")
+            for pln in _wrap_text(phead, lw - 2, max_lines=2):
+                if y > bot:
+                    break
+                _safe_add(scr, y, 4, pln, col["yellow"] | curses.A_REVERSE, lw - 2); y += 1
+            steps = (
+                "1. Done rows touched media bits: run functional NVDEC / NVJPG / OFA media test.",
+                "2. [U] disabled (no Green-only resume); plan remaining rows separately with sweep.",
+            )
+            for sln in steps:
+                if y >= bot - 4:
+                    break
+                _safe_add(scr, y, 5, sln, col["cyan"], lw - 3); y += 1
+            y += 1
+        else:
+            rc_lbl = str(eff_burn_rc) if eff_burn_rc is not None else "unknown"
+            phead = "[PARTIAL AFTER FAULT (rc=%s); MEDIA ENGINES NOT VERIFIED] card suspect" % rc_lbl
+            for pln in _wrap_text(phead, lw - 2, max_lines=2):
+                if y > bot:
+                    break
+                _safe_add(scr, y, 4, pln, col["red"] | curses.A_REVERSE, lw - 2); y += 1
+            if pc and y < bot - 3:
+                _safe_add(scr, y, 5, "%d of %d rows on silicon (media bits touched); inspect journal first." % pc,
+                          col["yellow"], lw - 3); y += 1
+            if y < bot - 3:
+                _safe_add(scr, y, 5, "[U] disabled; no retries without owner review ([S] AckSuspect).",
+                          col["yellow"], lw - 3); y += 1
+            y += 1
+    elif st.verify_rc == vb.RC_PARTIAL:
+        pc = _parse_partial_counts(st.verify_output)
+        eff_burn_rc = st._effective_last_burn_rc()
+        is_clean_p = _is_clean_partial_burn_rc(eff_burn_rc)
+        if is_clean_p and pc and pc[0] == 0 and not st._is_suspect():
+            _safe_add(scr, y, 4, "NOTHING PROGRAMMED (verified on cold boot): 0 of %d rows on the card" % pc[1],
+                      col["yellow"] | curses.A_REVERSE, lw - 2); y += 1
+            if y < bot - 4:
+                _safe_add(scr, y, 5, "Hunt a fresh hold in Stage 4 ([G]) with the same plan.", col["cyan"], lw - 3); y += 1
+            y += 1
+        elif (is_clean_p or st._is_burn_suspect_acked()) and not st._is_suspect():
+            if is_clean_p:
+                phead = ("[PARTIAL] %d of %d rows cleanly burned & verified (NO FAULT)" % pc) if pc else (
+                    "[PARTIAL] Partial rows cleanly burned & verified (NO FAULT)")
+            else:
+                phead = ("[PARTIAL] %d of %d rows burned & verified (SUSPECT acknowledged)" % pc) if pc else (
+                    "[PARTIAL] Partial rows burned & verified (SUSPECT acknowledged)")
+            for pln in _wrap_text(phead, lw - 2, max_lines=2):
+                if y > bot:
+                    break
+                _safe_add(scr, y, 4, pln, col["yellow"] | curses.A_REVERSE, lw - 2); y += 1
+            steps = (
+                "1. Press [U] to load verified post-burn snap -> Stage 2 & re-plan remaining rows.",
+                "2. Sync remaining-rows plan in Stage 3 ([S]).",
+                "3. Hunt a fresh hold in Stage 4 ([G]) and burn the rest.",
+            )
+            for sln in steps:
+                if y >= bot - 4:
+                    break
+                _safe_add(scr, y, 5, sln, col["cyan"], lw - 3); y += 1
+            y += 1
+        else:
+            fault_tag = st._format_fault_burn_tag()
+            phead = "[PARTIAL AFTER FAULT (%s)] card suspect; no retries without owner review" % fault_tag
+            for pln in _wrap_text(phead, lw - 2, max_lines=2):
+                if y > bot:
+                    break
+                _safe_add(scr, y, 4, pln, col["red"] | curses.A_REVERSE, lw - 2); y += 1
+            if pc and y < bot - 3:
+                _safe_add(scr, y, 5, "%d of %d rows on silicon; inspect burn journal first." % pc, col["yellow"], lw - 3); y += 1
+            if y < bot - 3:
+                _safe_add(scr, y, 5, "No retries without owner review ([U] requires typing SUSPECT).", col["yellow"], lw - 3); y += 1
+            y += 1
+    elif st.verify_rc == vb.RC_REFUSED:
+        _safe_add(scr, y, 4, "[REFUSED] Verification refused (rc=1)", col["red"] | curses.A_REVERSE, lw - 2); y += 1
+        reason = _sanitize_single_line(_first_verify_reason(st.verify_output))
+        if reason:
+            for rln in _wrap_text(reason, lw - 3, max_lines=2):
+                if y > bot:
+                    break
+                _safe_add(scr, y, 5, rln, col["red"], lw - 3); y += 1
+        y += 1
+    else:
+        _safe_add(scr, y, 4, "[FAULT / FAILED (rc=%d)]" % st.verify_rc, col["red"] | curses.A_REVERSE, lw - 2); y += 1
+        reason = _sanitize_single_line(_first_verify_reason(st.verify_output))
+        if reason:
+            for rln in _wrap_text(reason, lw - 3, max_lines=2):
+                if y > bot:
+                    break
+                _safe_add(scr, y, 5, rln, col["red"], lw - 3); y += 1
+        if can_ab_s7 and st._verify_failed_needs_abandon() and y <= bot:
+            _safe_add(
+                scr, y, 5,
+                "Press [A] ABANDON %s or ./cimp burn resolve --card %s" % (ab_card_s7, ab_card_s7),
+                col["red"], lw - 3,
+            )
+            y += 1
+        y += 1
+
+    susp_list = st._get_suspect_list()
+    if susp_list and y <= bot - 1:
+        total_sp = len(susp_list)
+        for sp_idx, sp_cur in enumerate(susp_list, 1):
+            if y > bot:
+                break
+            sp_rc = sp_cur.get("burn_rc") if sp_cur.get("burn_rc") is not None else sp_cur.get("rc")
+            sp_rc_s = str(sp_rc) if sp_rc is not None else "?"
+            sp_reason = str(sp_cur.get("reason") or "post_fault_verify")
+            sp_card = str(sp_cur.get("card") or "").strip()
+            is_other_card = bool(sp_card and st.card_label and sp_card != st.card_label)
+            if total_sp > 1:
+                card_tag = ("card=%s%s " % (sp_card, " (other card)" if is_other_card else "")) if sp_card else ""
+                sp_head = "[SUSPECT %d/%d] %s(%s, rc=%s) -> %s" % (
+                    sp_idx, total_sp, card_tag, sp_reason, sp_rc_s, _stage7_suspect_hint(st)
+                )
+            elif is_other_card:
+                sp_head = "[OTHER CARD SUSPECT (%s)] bench blocked (%s, rc=%s) -> %s" % (
+                    sp_card, sp_reason, sp_rc_s, _stage7_suspect_hint(st)
+                )
+            else:
+                card_tag = ("card=%s " % sp_card) if sp_card else ""
+                sp_head = "[SUSPECT] %scard blocked (%s, rc=%s) -> %s" % (
+                    card_tag, sp_reason, sp_rc_s, _stage7_suspect_hint(st)
+                )
+            for sln in _wrap_text(sp_head, lw - 2, max_lines=2):
+                if y > bot:
+                    break
+                _safe_add(scr, y, 4, sln, col["red"] | curses.A_REVERSE, lw - 2); y += 1
+        y += 1
+
+    mf_cur = st._get_media_functional_owed()
+    if mf_cur is not None and not _is_conflict_sentinel(mf_cur) and not mf_cur.get("corrupt") and y <= bot - 1:
+        mf_card = str(mf_cur.get("card") or st.card_label or "default").strip()
+        mf_vrc = mf_cur.get("verify_rc", 7)
+        mf_head = (
+            "[MEDIA TEST OWED (rc=%s)] run functional NVDEC / NVJPG / OFA test -> press [K] AckMedia (MEDIA OK %s)"
+            % (mf_vrc, mf_card)
+        )
+        for sln in _wrap_text(mf_head, lw - 2, max_lines=2):
+            if y > bot:
+                break
+            _safe_add(scr, y, 4, sln, col["yellow"] | curses.A_REVERSE, lw - 2); y += 1
+        y += 1
+
+    # Show BEFORE -> AFTER UNLOCK RECEIPT on BOTH COMPLETE and PARTIAL whenever both infos exist
+    if st.info and st.after_info and y <= bot - 2:
+        b_s = st.info["summary"]
+        a_s = st.after_info["summary"]
+        hdr_attr = col["green"] if st.verify_rc == vb.RC_OK else col["yellow"]
+        _safe_add(scr, y, 4, "BEFORE -> AFTER UNLOCK RECEIPT", hdr_attr, lw - 2); y += 1
+        if y <= bot:
+            _safe_add(scr, y, 6, "Compute SMs:  %d -> %d (ceiling %d)" % (b_s["sm_now"], a_s["sm_now"], a_s["sm_ceiling"]), 0, lw - 4); y += 1
+        if y <= bot:
+            _safe_add(scr, y, 6, "Memory HBM:   %d GB (%d/12) -> %d GB (%d/12)" % (
+                b_s["gib_now"], b_s["active_fbp_now"], a_s["gib_now"], a_s["active_fbp_now"]), 0, lw - 4); y += 1
+        if y <= bot:
+            _safe_add(scr, y, 6, "PCIe bits:    %d/4 set -> %d/4 set" % (
+                sum(b_s["pcie_now"].values()), sum(a_s["pcie_now"].values())), 0, lw - 4); y += 1
+        if y <= bot:
+            _safe_add(scr, y, 6, "Cold dump:    %s (0600)" % os.path.basename(st.after_snap_path), 0, lw - 4); y += 1
+        if y <= bot:
+            _safe_add(scr, y, 6, "(counts this plan only: BEFORE is the snapshot this plan was built from)",
+                      col["dim"], lw - 4); y += 1
+
+    if not wide and y <= bot:
+        _safe_add(scr, bot, 2, "(widen to >=100x30 for full verify log)", col["dim"], lw)
+
+    if wide:
+        for ly in range(top, bot + 1):
+            _safe_add(scr, ly, split, "|", col["dim"])
+        rx = split + 2
+        rw = w - rx - 1
+        _safe_add(scr, top, rx, "COLD VERIFY OUTPUT", col["title"], rw)
+        for i, ln in enumerate(st.verify_output[:max(1, bot - top - 1)]):
+            clean_ln = _sanitize_single_line(ln)
+            lattr = col["yellow"] if ("REGISTERS AT TARGET" in clean_ln or "NOT VERIFIED" in clean_ln or "PARTIAL" in clean_ln) else (
+                col["green"] if ("OK" in clean_ln or "COMPLETE" in clean_ln) else (
+                    col["red"] if ("REFUSED" in clean_ln or "FAULT" in clean_ln or "MISMATCH" in clean_ln) else 0))
+            _safe_add(scr, top + 1 + i, rx, clean_ln, lattr, rw)
+
+
+def _draw_help_overlay(scr, st: UIState, col: dict[str, int]) -> None:
+    """Interactive [?] Help screen covering all 7 stages, current keys, typed words, and recovery."""
+    stage_keys = {
+        1: [
+            ("[T] Test", "Run bench SSH / Pico / HotPlug+ health checks."),
+            ("[F] MAC", "Find bench DHCP IP by MAC with strict SSH host-key check."),
+            ("[P] PowerON", "Send IPMI chassis power ON (typed POWERON / DISCARD HOLD)."),
+            ("[R] ReadCard", "Capture live 512-row cold snapshot from bench (~15s; core Green)."),
+            ("[E] ReadExt", "Capture 512-row cold snapshot with --ext (12 MIG/Media/NVLink regs)."),
+            ("[L] Load", "Load an existing cold snapshot JSON from disk."),
+            ("[O] LiveTemp", "Toggle opt-in Pico live temp polling (disabled while held or armed)."),
+            ("[Enter]", "Advance to Stage 2 once a cold snapshot is loaded."),
+        ],
+        2: [
+            ("[Up/Dn]", "Move highlight across Green Core / Green Opt-in / Red fuse catalog."),
+            ("[Space]", "Toggle Green group ON/OFF (opt-in MIG/media require typed confirm + keep-off)."),
+            ("[A] Core3", "Select the 3 proven Core Green unlock groups (compute, memory, pcie)."),
+            ("[M] HBM Repair", "Open HBM Memory Repair & Triage overlay (logs / HBM_DIAG / retirement kit)."),
+            ("[Enter]", "Compute, cross-check & lock plan locally -> Stage 3."),
+        ],
+        3: [
+            ("[S] Lock+Sync", "Lock plan + copy to bench + verify remote SHA-256 (required before hunt)."),
+            ("[L] LockLocal", "Save plan (0600) & write Pre-Hunt Brief locally only."),
+            ("[Up/Dn]", "Scroll the Pre-Hunt Verification Brief pane."),
+            ("[Enter]", "Advance to Stage 4 Auto-Hunt (prompts to sync if not synced)."),
+        ],
+        4: [
+            ("[1-5] Mode", "Select hunt preset (1:Slow 2:Train 3:Init 4:Overlap 5:Watch)."),
+            ("[G] LaunchHunt", "Launch hunt with NO_ON_HOLD=1 (typed HUNT / DISCARD HOLD)."),
+            ("[T] Probe", "Toggle TRACE/PROBE-ON (for calibration sessions only; off for prod)."),
+            ("[O] LiveTemp", "Toggle live Pico temp polling (disabled while held or armed)."),
+            ("[P/K] STOP", "Write STOP file so managed/detached hunter parks after this boot."),
+            ("[V/Enter]", "Enter Stage 5 Hold Gate (refused on CRC 0x44 / STALL holds)."),
+        ],
+        5: [
+            ("[R] VerifyAll", "Probe live window, git tree, tool SHAs & generate Pre-Burn Brief."),
+            ("[A] ArmCheck", "Non-destructive silicon arm-check (USES UP HOLD; typed ARM-CHECK)."),
+            ("[C] Confirm", "Bind operator verification sign-off to current Pre-Burn Brief SHA."),
+            ("[B/Enter]", "Enter Stage 6 Interactive Burn Launcher once all gates PASS."),
+            ("[Up/Dn]", "Scroll the Pre-Burn Verification Brief pane."),
+        ],
+        6: [
+            ("[B] StepBurn", "Hand TTY directly to vfi_burn --step (human BURN <n> + GO <row>)."),
+            ("[X] TestRow1", "Burn ONLY test row 1 (any remaining rows need cold cycle + NEW hold)."),
+            ("[Enter]", "Advance to Stage 7 Cold Cycle & Verify."),
+        ],
+        7: [
+            ("[C] ColdCycle", "Cold power-off (45..600s) + clean boot + boot_id verification."),
+            ("[V] Verify", "Capture 512-row post-burn cold snapshot & verify targets/no-op."),
+            ("[A] AbandonVerify", "Owner-only escape from verify_required -> SUSPECT (typed ABANDON <card>)."),
+            ("[S] AckSuspect", "Acknowledge & clear persisted SUSPECT after owner review (typed SUSPECT)."),
+            ("[K] AckMedia", "Acknowledge functional media tests passed after rc=7/8 (typed MEDIA OK <card>)."),
+            ("[U] UsePartial", "After verified PARTIAL: reload snap -> Stage 2 (SUSPECT if post-fault)."),
+            ("[M] HBM Repair", "Open HBM Memory Repair & Triage overlay (logs / HBM_DIAG / retirement kit)."),
+        ],
+    }
+    typed_words = [
+        "POWERON       Stage 1 [P]: IPMI power ON (exact uppercase).",
+        "SYS_PIPE/...  Stage 2 [Space]: opt-in group confirm (+ sweep JSON + mask for media; exact uppercase).",
+        "UPDATE        Stage 2 [Enter]: confirm profile card identity update (exact uppercase).",
+        "SYNC / SKIP   Stage 3 [Enter]: sync plan to bench or view Stage 4 (case-insensitive).",
+        "HUNT          Stage 4 [G]: launch auto-hunt, NO_ON_HOLD=1 (exact uppercase).",
+        "DISCARD HOLD  Stage 1 [P] / 4 [G] / 7 [C]: drop active hold (exact uppercase).",
+        "ARM-CHECK     Stage 5 [A]: silicon dry-run; USES UP HOLD (exact uppercase).",
+        "Yellow rows  Stage 6 TTY: covered by BURN <n> and GO <row> like Green (no separate ENABLE line).",
+        "Red rows     Stage 6 TTY: covered by BURN <n> and GO <row> like Green (auto A100 preflight for 0x20B5).",
+        "BURN <n>      Stage 6 TTY: arm OTP controller for <n> rows (exact uppercase).",
+        "GO <row>      Stage 6 TTY: confirm exact row number per row (case-insensitive spacing; typos re-prompt).",
+        "CYCLE         Stage 7 [C]: cold power cycle via cycle.sh, 45..600s (exact uppercase).",
+        "ABANDON <card> Stage 7 [A]: owner-only abandon verify_required -> SUSPECT (exact uppercase).",
+        "SUSPECT       Stage 7 [S]/[U]: acknowledge persisted SUSPECT / post-fault PARTIAL (exact uppercase).",
+        "MEDIA OK <card> Stage 7 [K]: acknowledge functional media tests passed after rc=7/8 (exact uppercase).",
+        "QUIT          [Q] while held/armed/verify-owed: exit UI (exact uppercase; running-hunt D/S/C case-insensitive).",
+    ]
+    scroll = 0
+    while True:
+        h, w = scr.getmaxyx()
+        scr.erase()
+        mw = max(20, w - 4)
+        _safe_add(scr, 0, 0, " CiMP AIO HELP | [Up/Dn] Scroll | [?]/[Esc]/[Enter]/[Q] Return ".ljust(w), col["hdr"])
+        ov = " ".join(("[%d:%s]" % (n, nm)) if n == st.stage else ("%d:%s" % (n, nm)) for n, nm in STAGES)
+        lines: list[tuple[str, int]] = [
+            ("STAGES: " + ov, col["cyan"]),
+            ("", 0),
+            ("CURRENT STAGE (%d: %s) KEYS" % (st.stage, dict(STAGES).get(st.stage, "")), col["title"]),
+        ]
+        for k, desc in stage_keys.get(st.stage, []):
+            lines.append(("  %-14s %s" % (k, desc), 0))
+        lines.append(("", 0))
+        lines.append(("TYPED CONFIRMATION WORDS (exact uppercase except SYNC/SKIP & [Q] D/S/C; Esc cancels)", col["title"]))
+        for tw in typed_words:
+            tattr = col["yellow"] if ("ARM-CHECK" in tw or "BURN" in tw or "GO " in tw or "SUSPECT" in tw or "ABANDON " in tw) else 0
+            lines.append(("  " + tw, tattr))
+        lines.append(("", 0))
+        lines.append(("NAVIGATION & RECOVERY", col["title"]))
+        lines.append(("  Back: [Backspace] (previous stage) or [1-7] (jump on Stages 1-3, 5-7; [7] on Stage 4 when armed/owed/suspect).", 0))
+        lines.append(("  Stop a detached hunt cleanly after its current boot: touch <run_dir>/STOP (or Stage 4 [P]).", col["dim"]))
+
+        body_h = max(1, h - 3)
+        max_scroll = max(0, len(lines) - body_h)
+        scroll = max(0, min(scroll, max_scroll))
+        for idx, (ln, lattr) in enumerate(lines[scroll:scroll + body_h]):
+            if ln:
+                _safe_add(scr, 2 + idx, 2, ln, lattr, mw)
+
+        _safe_add(scr, h - 1, 0, " [Up/Dn] Scroll | [?]/[Esc]/[Enter]/[Q] Close Help and return to Stage %d ".ljust(w - 1) % st.stage, col["bar"])
+        scr.refresh()
+        try:
+            ch = scr.getch()
+        except KeyboardInterrupt:
+            break
+        if ch == curses.KEY_RESIZE:
+            try:
+                curses.update_lines_cols()
+            except Exception:
+                pass
+            continue
+        if ch == curses.KEY_UP:
+            scroll = max(0, scroll - 1)
+            continue
+        if ch == curses.KEY_DOWN:
+            scroll = min(max_scroll, scroll + 1)
+            continue
+        if ch in (ord("?"), 27, 3, ord("q"), ord("Q"), 10, 13, curses.KEY_ENTER):
+            break
+
+
+def _hbm_next_step_text(st: UIState) -> tuple[str, str]:
+    if st.hbm_show_snippet:
+        return "Viewing HBM_DIAG kernel trace snippet. Press [S] for Triage Report or [D] to load dmesg log.", "cyan"
+    if st.hbm_error:
+        return "Fix input or mapping error above (or press [C] to clear, [S] for HBM_DIAG snippet).", "red"
+    if not st.hbm_report:
+        return "Press [L] to load memtest log (or [A] hex offset), [S] for HBM_DIAG snippet, [Esc/M/Bksp] to close.", "cyan"
+    verdict = st.hbm_report.get("verdict", "")
+    aspace = st.hbm_report.get("address_space", "")
+    if verdict == "CLEAN":
+        return "CLEAN: no failing HBM addresses found. Press [Esc/M/Bksp] to return.", "green"
+    if aspace == "mapping_failed":
+        return "Mapping failed! Re-capture memtest + HBM_DIAG in the SAME run ([S] for snippet).", "red"
+    if verdict == "WIDESPREAD_OR_SCATTERED":
+        return "Scattered faults (not fenceable): check HBM temp (<75C), clocks, HBMVDD, or FBP pair.", "red"
+    if aspace == "vulkan_buffer_offset":
+        return "Localized fault! Press [S] for HBM_DIAG snippet, then [D] load dmesg to map -> physical 64KiB pages.", "yellow"
+    if st.hbm_export_info:
+        return "Retirement kit exported! Follow INSTALL_AND_ROLLBACK.md; press [Esc/M/Bksp] to return.", "green"
+    return "Physical 64KiB pages ready! Press [E] to export per-card GA100 retirement kit + rollback checklist.", "green"
+
+
+def _draw_hbm_overlay(scr, st: UIState, col: dict[str, int]) -> int:
+    """Draw the Interactive HBM Memory Repair & Triage Overlay. Returns total scrollable line count."""
+    h, w = scr.getmaxyx()
+    mw = max(20, w - 4)
+    scr.erase()
+
+    mode_s = "PHYSICAL" if st.hbm_is_physical else ("HBM_DIAG->PHYS" if st.hbm_diag_files else "VULKAN-OFFSET")
+    hdr = " CiMP AIO | HBM MEMORY REPAIR & TRIAGE | Card:%s | VRAM:%.0fGiB | %s " % (
+        st.card_label, st.hbm_vram_gib, mode_s)
+    _safe_add(scr, 0, 0, hdr.ljust(w), col["hdr"])
+
+    view_lbl = "HBM_DIAG SNIPPET" if st.hbm_show_snippet else "TRIAGE REPORT"
+    in_s = " Logs:%d  Diag:%d  Addrs:%d  View:%s  ([S] toggle snippet/report)" % (
+        len(st.hbm_log_files), len(st.hbm_diag_files), len(st.hbm_addrs), view_lbl)
+    _safe_add(scr, 1, 0, in_s[:w - 1], col["dim"])
+    vram_s = " VRAM bound: %.0f GiB (%s; [G] toggle 64/80)" % (st.hbm_vram_gib, st._hbm_vram_source)
+    _safe_add(scr, 2, 0, vram_s[:w - 1], col["cyan"])
+
+    y = 3
+    if st.hbm_error:
+        for eln in _wrap_text("ERROR: " + st.hbm_error, mw, max_lines=2):
+            if y >= h - 4:
+                break
+            _safe_add(scr, y, 2, eln, col["red"] | curses.A_REVERSE, mw)
+            y += 1
+    elif st.hbm_report:
+        v = st.hbm_report.get("verdict", "?")
+        aspace = st.hbm_report.get("address_space", "?")
+        if v == "CLEAN":
+            vattr = col["green"] | curses.A_REVERSE
+        elif aspace == "mapping_failed" or v in ("WIDESPREAD_OR_SCATTERED", "NO_ADDRESSES_PARSED"):
+            vattr = col["red"] | curses.A_REVERSE
+        else:
+            vattr = col["yellow"] | curses.A_REVERSE
+        p64 = ((st.hbm_report.get("granularities") or {}).get("64k") or {}).get("unique_pages", 0)
+        banner = " VERDICT: %s | space=%s | 64KiB pages=%d | events=%d " % (
+            v, aspace, p64, int(st.hbm_report.get("event_count", 0)))
+        _safe_add(scr, y, 2, banner, vattr, mw)
+        y += 1
+        if st.hbm_export_info and y < h - 4:
+            ex = st.hbm_export_info
+            _safe_add(
+                scr, y, 2,
+                "EXPORTED (%d page(s), BDF %s): %s" % (
+                    ex["retired_page_count_64k"], ex["bdf"], _display_path(ex["export_dir"])),
+                col["green"], mw,
+            )
+            y += 1
+
+    _safe_add(scr, y, 0, "-" * max(1, w - 1), col["dim"])
+    y += 1
+
+    body_top = y
+    body_bot = h - 4
+    body_h = max(1, body_bot - body_top + 1)
+
+    display_lines: list[tuple[str, int]] = []
+    if st.hbm_show_snippet:
+        for raw_ln in bp.render_diag_snippet().splitlines():
+            if not raw_ln.strip():
+                display_lines.append(("", 0))
+                continue
+            lattr = col["cyan"] if raw_ln.startswith(("===", "Step ")) else (
+                col["yellow"] if "HBM_DIAG" in raw_ln else 0)
+            for wln in _wrap_text(raw_ln, mw, max_lines=4):
+                display_lines.append((wln, lattr))
+    elif st.hbm_report_lines:
+        for raw_ln in st.hbm_report_lines:
+            if not raw_ln.strip():
+                display_lines.append(("", 0))
+                continue
+            if raw_ln.startswith("==="):
+                lattr = col["cyan"]
+            elif "ERROR:" in raw_ln or "UNMAPPED:" in raw_ln:
+                lattr = col["red"]
+            elif "WARN:" in raw_ln or raw_ln.startswith("verdict:"):
+                lattr = col["yellow"]
+            elif "-> phys " in raw_ln or raw_ln.startswith("Physical address mapping"):
+                lattr = col["green"]
+            elif raw_ln.startswith("  "):
+                lattr = col["dim"]
+            else:
+                lattr = 0
+            for wln in _wrap_text(raw_ln, mw, max_lines=4):
+                display_lines.append((wln, lattr))
+    else:
+        guide = [
+            ("HBM BAD-BLOCK TRIAGE & STATIC PAGE RETIREMENT (ROOKIE + ADVANCED GUIDE)", col["cyan"]),
+            ("", 0),
+            ("1. Run memtest_vulkan or cuda_memtest on the unlocked card and save the output log.", col["title"]),
+            ("2. Press [L] to load a memtest log file (or [A] to enter a hex offset like 0xABA44677C).", col["title"]),
+            ("3. Press [S] to view the read-only HBM_DIAG kernel trace snippet, or [D] to load a", col["title"]),
+            ("   dmesg log containing HBM_DIAG lines to map Vulkan offsets -> physical 64 KiB PMA pages.", col["title"]),
+            ("4. Press [E] to export a per-card GA100 retirement kit + rollback checklist (asks target", col["title"]),
+            ("   BDF + output dir; strictly refuses unmapped Vulkan offsets or scattered faults).", col["title"]),
+            ("", 0),
+            ("Options:", col["cyan"]),
+            ("  [G] Toggle 64 / 80 GiB VRAM bound (auto-defaults from loaded snapshot current gib_now).", 0),
+            ("  [P] Toggle --physical ONLY when entered addresses are already verified physical HBM addresses.", 0),
+            ("  [S] Switch between Triage Report and the read-only HBM_DIAG kernel trace snippet.", 0),
+            ("  [C] Clear all loaded logs, offsets, and mapping state.", 0),
+            ("", 0),
+            ("Safety: Strictly read-only on bench & fuses; never installs kernel modules automatically.", col["green"]),
+        ]
+        for raw_ln, lattr in guide:
+            if not raw_ln:
+                display_lines.append(("", 0))
+            else:
+                for wln in _wrap_text(raw_ln, mw, max_lines=3):
+                    display_lines.append((wln, lattr))
+
+    max_scroll = max(0, len(display_lines) - body_h)
+    st.hbm_scroll = max(0, min(st.hbm_scroll, max_scroll))
+    for i, (ln, lattr) in enumerate(display_lines[st.hbm_scroll:st.hbm_scroll + body_h]):
+        _safe_add(scr, body_top + i, 2, ln, lattr, mw)
+
+    nxt_txt, nxt_ckey = _hbm_next_step_text(st)
+    _safe_add(scr, h - 3, 0, (" NEXT:   " + nxt_txt).ljust(max(1, w - 1)), col.get(nxt_ckey, col["cyan"]))
+    _safe_add(scr, h - 2, 0, (" STATUS: " + st.status_msg).ljust(max(1, w - 1)), col["cyan"])
+    bar = " [L]Log [A]Addr [D]DiagLog [S]Snippet/Rpt [G]64/80G [P]Phys [E]Export [C]Clear [Up/Dn]Scroll [Esc/M/Bksp]Close "
+    _safe_add(scr, h - 1, 0, bar.ljust(max(1, w - 1)), col["bar"])
+    scr.refresh()
+    return len(display_lines)
+
+
+def _run_hbm_overlay(scr, st: UIState, col: dict[str, int]) -> None:
+    """Interactive loop for the HBM Memory Repair & Triage overlay (Stage 2 / Stage 7 [M])."""
+    while True:
+        _draw_hbm_overlay(scr, st, col)
+        try:
+            ch = scr.getch()
+        except KeyboardInterrupt:
+            break
+        if ch == -1:
+            continue
+        if ch == curses.KEY_RESIZE:
+            try:
+                curses.update_lines_cols()
+            except Exception:
+                pass
+            continue
+        if ch in (27, 3, ord("m"), ord("M"), ord("q"), ord("Q"), curses.KEY_BACKSPACE, 127, 8):
+            break
+        if ch == curses.KEY_UP:
+            st.hbm_scroll = max(0, st.hbm_scroll - 1)
+        elif ch == curses.KEY_DOWN:
+            st.hbm_scroll += 1
+        elif ch == curses.KEY_PPAGE:
+            st.hbm_scroll = max(0, st.hbm_scroll - 10)
+        elif ch == curses.KEY_NPAGE:
+            st.hbm_scroll += 10
+        elif ch in (ord("l"), ord("L")):
+            p = _call_prompt(
+                scr,
+                "Memtest log file path",
+                "",
+                title="Load Memtest Log (HBM Triage)",
+                explain=[
+                    "What this does: parses memtest_vulkan / cuda_memtest error addresses from a log file.",
+                    "Reversible? Yes (read-only analysis; never touches bench or fuses).",
+                    "Cancel: press Esc or empty Enter to cancel safely.",
+                ],
+            )
+            if p:
+                st.hbm_load_log(p)
+        elif ch in (ord("a"), ord("A")):
+            a = _call_prompt(
+                scr,
+                "Hex offset/address (e.g. 0xABA44677C)",
+                "",
+                title="Add Failing HBM Address / Offset",
+                explain=[
+                    "What this does: adds a single failing hex offset or address to HBM triage.",
+                    "Note: raw Vulkan/CUDA buffer offsets need an HBM_DIAG dmesg log ([D]) before kit export.",
+                    "Reversible? Yes (in-memory analysis; press [C] to clear).",
+                    "Cancel: press Esc or empty Enter to cancel safely.",
+                ],
+            )
+            if a:
+                st.hbm_add_addr(a)
+        elif ch in (ord("d"), ord("D")):
+            p = _call_prompt(
+                scr,
+                "HBM_DIAG dmesg log path",
+                "",
+                title="Load HBM_DIAG dmesg Mapping Log",
+                explain=[
+                    "What this does: parses HBM_DIAG map/break lines captured in the SAME run as memtest_vulkan",
+                    "to convert logical Vulkan/CUDA offsets into exact 64 KiB physical HBM pages.",
+                    "Reversible? Yes (read-only mapping; never touches bench or installs modules).",
+                    "Cancel: press Esc or empty Enter to cancel safely.",
+                ],
+            )
+            if p:
+                st.hbm_load_diag(p)
+        elif ch in (ord("s"), ord("S")):
+            st.hbm_show_snippet = not st.hbm_show_snippet
+            st.hbm_scroll = 0
+        elif ch in (ord("g"), ord("G")):
+            st.hbm_toggle_vram_gib()
+        elif ch in (ord("p"), ord("P")):
+            st.hbm_toggle_physical()
+        elif ch in (ord("c"), ord("C")):
+            st.hbm_clear()
+        elif ch in (ord("e"), ord("E")):
+            if not st.hbm_report:
+                st.hbm_error = "Load a memtest log ([L]) or hex offset ([A]) before exporting a kit."
+                st.log("REFUSED: " + st.hbm_error)
+                continue
+            default_bdf = str(st.card_cfg.get("bdf") or "").strip()
+            bdf = _call_prompt(
+                scr,
+                "Target card PCI BDF (DDDD:BB:DD.F)",
+                default_bdf,
+                title="Export GA100 Retirement Kit (1/2: Target PCI BDF)",
+                explain=[
+                    "What this does: pins the generated per-card retirement snippet to one PCI BDF (e.g. 0000:41:00.0).",
+                    "Safety gates: refuses unmapped Vulkan offsets, scattered faults, or >1024 pages (64 MiB cap).",
+                    "Reversible? Yes (writes local files only; never touches bench or installs modules).",
+                    "Cancel: press Esc or empty Enter to cancel safely.",
+                ],
+            )
+            if not bdf:
+                st.log("HBM retirement kit export cancelled.")
+                continue
+            base_dir = st.card_cfg.get("plan_local") or os.path.dirname(st.plan_path or st.snap_path or "") or "."
+            default_out = os.path.join(base_dir, "%s-retirement-kit" % st.card_label)
+            out_dir = _call_prompt(
+                scr,
+                "Output directory for private kit",
+                default_out,
+                title="Export GA100 Retirement Kit (2/2: Output Directory)",
+                explain=[
+                    "What this does: writes private mode-0600 blacklist-ga100-*.c, retirement-manifest.json,",
+                    "and INSTALL_AND_ROLLBACK.md into a mode-0700 directory.",
+                    "Reversible? Yes (local files only; nothing is installed or flashed automatically).",
+                    "Cancel: press Esc to cancel safely (empty Enter uses the shown default directory).",
+                ],
+            )
+            if not out_dir:
+                st.log("HBM retirement kit export cancelled.")
+                continue
+            st.hbm_export_kit(out_dir, bdf)
+
+
+def _prompt_line(
+    scr,
+    prompt: str,
+    default: str = "",
+    title: str = "",
+    explain: list[str] | tuple[str, ...] | None = None,
+    strip: bool = True,
+) -> str:
+    """Real Esc-cancelling getch() line editor with optional plain-English explanation modal."""
+    curses.flushinp()
+    scr.timeout(-1)
+    curses.noecho()
+    try:
+        scr.keypad(True)
+    except Exception:
+        pass
+    if hasattr(curses, "set_escdelay"):
+        try:
+            curses.set_escdelay(25)
+        except curses.error:
+            pass
+    try:
+        curses.curs_set(1)
+    except curses.error:
+        pass
+
+    buf: list[str] = []
+    cancelled = False
+    val = ""
+    hint = " (Esc/empty cancels)" if not default else " (Enter=default, Esc cancels)"
+
+    def _render() -> None:
+        h, w = scr.getmaxyx()
+        if explain and h >= 16 and w >= 44:
+            inner_w = min(w - 6, 86)
+            wrapped: list[str] = []
+            for raw_ln in explain:
+                s = str(raw_ln or "").strip()
+                if not s:
+                    wrapped.append("")
+                else:
+                    wrapped.extend(_wrap_text(s, inner_w, max_lines=3))
+            max_body = max(2, min(len(wrapped), h - 8))
+            body = wrapped[:max_body]
+            box_w = inner_w + 4
+            box_h = len(body) + 2
+            y0 = max(3, h - 3 - box_h)
+            x0 = max(1, (w - box_w) // 2)
+            t_lbl = (" " + title[: max(4, inner_w - 2)] + " ") if title else ""
+            top_bar = "+-" + t_lbl + "-" * max(0, box_w - 3 - len(t_lbl)) + "+"
+            bot_bar = "+" + "-" * (box_w - 2) + "+"
+            _safe_add(scr, y0, x0, top_bar[:box_w], curses.A_BOLD)
+            for idx, bln in enumerate(body):
+                row_s = "| " + bln[:inner_w].ljust(inner_w) + " |"
+                battr = curses.A_BOLD if (bln.startswith("WARNING:") or "CONSUMES" in bln) else curses.A_NORMAL
+                _safe_add(scr, y0 + 1 + idx, x0, row_s, battr)
+            _safe_add(scr, y0 + 1 + len(body), x0, bot_bar[:box_w], curses.A_BOLD)
+
+        prefix = " " + prompt + (" [%s]" % default if default else "") + hint + ": "
+        typed = "".join(buf)
+        full = prefix + typed
+        max_vis = max(1, w - 2)
+        if len(full) <= max_vis:
+            vis = full
+        else:
+            vis = full[-max_vis:]
+        _safe_add(scr, h - 2, 0, vis.ljust(max(1, w - 1)), curses.A_REVERSE)
+        try:
+            scr.move(h - 2, min(max_vis, len(vis)))
+        except (curses.error, AttributeError):
+            pass
+        scr.refresh()
+
+    try:
+        while True:
+            _render()
+            ch = scr.getch()
+            if ch == -1:
+                continue
+            if ch == curses.KEY_RESIZE:
+                try:
+                    curses.update_lines_cols()
+                except Exception:
+                    pass
+                continue
+            if ch == 27:  # Esc (or bracketed-paste ESC[200~ ... ESC[201~)
+                is_paste, payload = _consume_bracketed_paste(scr, restore_timeout=-1)
+                if is_paste:
+                    dec = bytes(b for b in payload if 0 <= b <= 255).decode("utf-8", "replace")
+                    for c in dec:
+                        if c.isprintable() and c not in ("\r", "\n") and len(buf) < 240:
+                            buf.append(c)
+                    continue
+                cancelled = True
+                break
+            if ch == 3:  # Ctrl-C
+                cancelled = True
+                break
+            if ch in (10, 13, curses.KEY_ENTER):
+                break
+            if ch in (curses.KEY_BACKSPACE, 127, 8):
+                if buf:
+                    buf.pop()
+                continue
+            if ch == 21:  # Ctrl-U clears input buffer
+                buf.clear()
+                continue
+            if 32 <= ch <= 126:
+                if len(buf) < 240:
+                    buf.append(chr(ch))
+                continue
+            if 128 <= ch <= 255:
+                raw_bytes = bytearray([ch])
+                if hasattr(scr, "nodelay"):
+                    try:
+                        scr.nodelay(True)
+                        for _ in range(3):
+                            nxt = scr.getch()
+                            if 128 <= nxt <= 191:
+                                raw_bytes.append(nxt)
+                            else:
+                                if nxt != -1 and hasattr(curses, "ungetch"):
+                                    try:
+                                        curses.ungetch(nxt)
+                                    except curses.error:
+                                        pass
+                                break
+                    finally:
+                        scr.nodelay(False)
+                        scr.timeout(-1)
+                dec = raw_bytes.decode("utf-8", "replace")
+                for c in dec:
+                    if c.isprintable() and len(buf) < 240:
+                        buf.append(c)
+        raw_val = "" if cancelled else "".join(buf)
+        val = raw_val.strip() if strip else raw_val
+    except (curses.error, KeyboardInterrupt):
+        val = ""
+        cancelled = True
+    finally:
+        scr.timeout(1000)
+        curses.noecho()
+        try:
+            curses.curs_set(0)
+        except curses.error:
+            pass
+        if cancelled or not val:
+            curses.flushinp()
+    if cancelled:
+        return ""
+    return val or default
+
+
+def write_media_select_record(st, out_path: str) -> tuple[bool, str]:
+    """Write the media record for the loaded snapshot when NVDEC / NVJPG+OFA are selected in Stage 2.
+
+    No typed phrase: selecting the row is the acceptance. Keep-off masks are 0 (every engine on); the engines are
+    checked after the burn (Stage 7 [V] reports rc 7/8 until a decode test passes and [K] MEDIA OK is typed)."""
+    tool = os.path.join(REPO, "tools", "burn", "media_sweep.py")
+    cmd = [sys.executable, "-I", tool, "--snap", st.snap_path, "--out", out_path, "--card", st.card_label,
+           "--owner-attest", "--selected", "--nvdec-mask", "0", "--nvjpg-ofa", "0"]
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
+    except (OSError, subprocess.SubprocessError) as e:
+        return False, "media record not written (%s); nothing changed." % e
+    if r.returncode != 0 or not os.path.exists(out_path):
+        last = (r.stderr.strip().splitlines() or ["rc=%d" % r.returncode])[-1]
+        return False, "media record not written: %s; nothing changed." % last
+    return True, ""
+
+
+def _call_prompt(
+    scr,
+    prompt: str,
+    default: str = "",
+    title: str = "",
+    explain: list[str] | tuple[str, ...] | None = None,
+    strip: bool = True,
+) -> str:
+    """Call _prompt_line with modal title/explain/strip when supported (preserves 3-arg test mock compatibility)."""
+    fn = _prompt_line
+    target = getattr(fn, "side_effect", None)
+    check_fn = target if callable(target) else (None if getattr(fn, "_mock_name", None) else fn)
+    kwargs: dict = {}
+    if check_fn is not None:
+        try:
+            sig = inspect.signature(check_fn)
+            has_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
+            if has_kw or ("title" in sig.parameters and "explain" in sig.parameters):
+                kwargs["title"] = title
+                kwargs["explain"] = explain
+            if not strip and (has_kw or "strip" in sig.parameters):
+                kwargs["strip"] = False
+        except (TypeError, ValueError):
+            kwargs = {"title": title, "explain": explain}
+            if not strip:
+                kwargs["strip"] = False
+    else:
+        kwargs = {"title": title, "explain": explain}
+        if not strip:
+            kwargs["strip"] = False
+    return fn(scr, prompt, default, **kwargs)
+
+
+def _curses_main(scr, st: UIState) -> int:
+    prev_in_curses = os.environ.get("CIMP_IN_CURSES")
+    os.environ["CIMP_IN_CURSES"] = "1"
+    try:
+        return _curses_loop(scr, st)
+    finally:
+        if prev_in_curses is None:
+            os.environ.pop("CIMP_IN_CURSES", None)
+        else:
+            os.environ["CIMP_IN_CURSES"] = prev_in_curses
+
+
+def _curses_loop(scr, st: UIState) -> int:
+    curses.noecho()
+    curses.cbreak()
+    scr.keypad(True)
+    scr.timeout(1000)
+    if hasattr(curses, "set_escdelay"):
+        try:
+            curses.set_escdelay(25)
+        except curses.error:
+            pass
+    try:
+        curses.curs_set(0)
+    except curses.error:
+        pass
+    col = _init_colors()
+
+    hotkeys_by_stage = {
+        1: "[T]Test [F]MAC [P]PowerON [R]Read [E]ReadExt [L]Load [O]Temp [Enter]Next [?]Help [Q]Quit",
+        2: "[Spc]Tog [A]Core [Y]Yel [R]Red [M]HBM [Enter]Lock->3 [Bksp]Bk [?]Help [Q]Quit",
+        3: "[L]LockLocal [S]Lock+Sync [Up/Dn]Scroll [Enter]Hunt->4 [Bksp]Back [?]Help [Q]Quit",
+        4: "[1-5]Mode [G]Hunt [T]Probe [O]Temp [P/K]STOP [V/Enter]Gate [Bksp]Back [?]Help [Q]Quit",
+        5: "[R]VerifyAll [A]ArmCheck(USES HOLD) [C]Confirm [B]Burn->6 [Bksp]Back [?]Help [Q]Quit",
+        6: "[B]StepBurn [X]TestRow1 [Enter]Verify->7 [Bksp]Back [?]Help [Q]Quit",
+        7: "[C]ColdCycle [V]Verify [U]UsePartial->2 [M]HBM [Bksp]Back [1-7]Go [?]Help [Q]Quit",
+    }
+
+    def _stage2_hotkeys() -> str:
+        if st.red_unlocked:
+            return "[Spc]Tog [A]Grn [Y]Yel [R]A100 [D]Kit [K]Bkup [Enter]Lock->3 [?]Help [Q]Quit"
+        return hotkeys_by_stage[2]
+
+    def _stage7_hotkeys() -> str:
+        parts = ["[C]ColdCycle"]
+        vbios_active = bool(st.a100_recovery_state and st.a100_recovery_state.get("a100_vbios_active"))
+        in_rec = bool(st.a100_recovery_state and st.a100_recovery_state.get("in_recovery_mode"))
+        if in_rec or (st.plan_targets_a100_devid() and not vbios_active):
+            parts.append("[F]FlashA100")
+        parts.append("[V]Verify")
+        if st._verify_owed() and st.can_abandon_verify_required()[0]:
+            parts.append("[A]AbandonVerify")
+        if st._is_suspect():
+            parts.append("[S]AckSuspect")
+        if st._is_media_functional_owed():
+            parts.append("[K]AckMedia")
+        parts.extend(["[U]UsePartial->2", "[M]HBM", "[Bksp]Back"])
+        if not (st._verify_owed() or st._is_suspect()):
+            parts.append("[1-7]Go")
+        parts.extend(["[?]Help", "[Q]Quit"])
+        return " ".join(parts)
+
+    def _handle_quit() -> bool:
+        """Confirm quit when hunt/hold/armed state is active. Returns True to exit UI loop."""
+        running = st.hunt_alive()
+        detached = st.detached_hunt_active()
+        if running or detached:
+            run_dir = st.hunt_log_dir or st.detached_hunt_run_dir
+            stop_path = st.hunt_stop_file or (os.path.join(run_dir, "STOP") if run_dir else "")
+            tag = ("pid %d" % st.hunt_proc.pid) if running else (
+                ("detached pid %d" % st.detached_hunt_pid) if st.detached_hunt_pid else "detached")
+            ans = _call_prompt(
+                scr,
+                "Hunt %s running: type DETACH or STOP (anything else cancels)" % tag,
+                "",
+                title="Hunt Still Running - Confirm Quit",
+                explain=[
+                    "What this does: type DETACH to leave the hunt running in background, or STOP to write STOP (parks cleanly after this boot) and quit.",
+                    "Full word required so stray keypresses or pasted text cannot abort an active hunt.",
+                    "Cancel: press Esc or empty Enter to stay in the UI.",
+                ],
+            ).strip().upper()
+            if ans == "STOP":
+                st.pause_hunt_graceful()
+                return True
+            if ans == "DETACH":
+                if stop_path:
+                    st.detached_stop_hint = stop_path
+                return True
+            st.log("Quit cancelled; hunt continues.")
+            return False
+
+        live_session_hold = bool(
+            st.goldilocks_seen
+            or (st._active_session_run_dir()[0] and st.has_active_hold())
+        )
+        if _is_real_curses_window(scr) and (
+            live_session_hold or st._armed_or_cold_cycle_required() or st._verify_owed()
+        ):
+            pp_q = st._get_partial_pending()
+            if pp_q:
+                state_desc = cp.format_partial_pending_warning(pp_q[0]) + " Burnstate marker stays persisted on disk."
+            elif st._armed_or_cold_cycle_required():
+                state_desc = "Bench is armed/burned and still requires a cold cycle (Stage 7 [C] or ./cimp cycle). Burnstate marker stays persisted on disk."
+            elif st._verify_owed():
+                state_desc = "Cold post-burn verification is still owed (Stage 7 [V] or ./cimp burn verify). verify_required stays persisted on disk."
+            else:
+                state_desc = "A live hold is active on the bench. Quitting leaves the bench held."
+            ans = _call_prompt(
+                scr,
+                "Type QUIT to exit UI",
+                "",
+                title="Bench State Active - Confirm Quit",
+                explain=[
+                    "What this does: exits the terminal UI without changing bench state.",
+                    state_desc,
+                    "Reversible? Yes (bench state and markers stay safely preserved).",
+                    "Cancel: press Esc or empty Enter to stay in the UI.",
+                ],
+                strip=False,
+            )
+            if ans == "QUIT":
+                return True
+            st.log("Quit cancelled; staying in UI.")
+            return False
+        return True
+
+    last_watch_t = 0.0
+    prev_drawn_stage = 0
+    while True:
+        now = time.time()
+        if now - last_watch_t >= 1.5:
+            _ui_tick(st, on_beep=lambda: curses.beep() if hasattr(curses, "beep") else None)
+            last_watch_t = now
+
+        h, w = scr.getmaxyx()
+        if w < 72 or h < 18:
+            scr.erase()
+            msgs = (
+                "Terminal too small (%dx%d)." % (w, h),
+                "Enlarge to at least 80x24 (100x30 recommended).",
+                "Press Q to quit.",
+            )
+            mid = max(0, h // 2 - 1)
+            for idx, ln in enumerate(msgs):
+                if mid + idx < h:
+                    _safe_add(scr, mid + idx, max(0, (w - len(ln)) // 2), ln, col["yellow"] if idx < 2 else col["dim"])
+            scr.refresh()
+            try:
+                ch_small = scr.getch()
+            except KeyboardInterrupt:
+                if _handle_quit():
+                    break
+                continue
+            if ch_small in (ord("q"), ord("Q")):
+                if _handle_quit():
+                    break
+            continue
+
+        scr.erase()
+        if st.stage == 7 and prev_drawn_stage != 7:
+            st.reload_cold_cycle_from_burnstate()
+        prev_drawn_stage = st.stage
+        has_conflict = st._refresh_bench_conflict()
+        if has_conflict:
+            stage_hk = "[1-7]Go [?]Help [Q]Quit  (run: %s)" % (
+                st.bench_conflict_rebind_cmd or ("./cimp burnstate rebind --profile %s" % st.profile)
+            )
+        else:
+            stage_hk = _stage7_hotkeys() if st.stage == 7 else (_stage2_hotkeys() if st.stage == 2 else hotkeys_by_stage.get(st.stage, "[?]Help [Q]Quit"))
+        top, bot = _draw_header_and_footer(scr, st, col, stage_hk)
+        if has_conflict:
+            _draw_bench_conflict_panel(scr, st, col, top, bot)
+        elif st.stage == 1:
+            _draw_stage1(scr, st, col, top, bot)
+        elif st.stage == 2:
+            _draw_stage2(scr, st, col, top, bot)
+        elif st.stage == 3:
+            _draw_stage3(scr, st, col, top, bot)
+        elif st.stage == 4:
+            _draw_stage4(scr, st, col, top, bot)
+        elif st.stage == 5:
+            _draw_stage5(scr, st, col, top, bot)
+        elif st.stage == 6:
+            _draw_stage6_launcher(scr, st, col, top, bot)
+        elif st.stage == 7:
+            _draw_stage7(scr, st, col, top, bot)
+        scr.refresh()
+
+        try:
+            ch = _read_key_no_paste(scr)
+        except KeyboardInterrupt:
+            if _handle_quit():
+                break
+            continue
+        if ch == _PASTE_SWALLOWED:
+            st.log("Ignored pasted text burst (bracketed paste guard); hunt/bench untouched.")
+            continue
+        if ch == -1 or ch == curses.KEY_RESIZE:
+            continue
+        if ch == ord("?"):
+            _draw_help_overlay(scr, st, col)
+            continue
+        if ch in (ord("q"), ord("Q")):
+            if _handle_quit():
+                break
+            continue
+
+        # Global live-temp toggle (opt-in) in stages 1, 4, 5
+        if ch in (ord("o"), ord("O")) and st.stage in (1, 4, 5):
+            if st._live_temp_blocked_by_hold():
+                st._disable_live_temp()
+                st.log("REFUSED: live temp disabled while a hold is up or controller is armed (takes the Pico lock).")
+                continue
+            if st._live_temp_blocked_by_arm():
+                st._disable_live_temp()
+                st.log("REFUSED: live temp disabled while the controller is armed (takes the Pico lock). %s"
+                       % cp.LIVE_TEMP_ARMED_NEXT)
+                continue
+            if not st.live_temp_enabled:
+                _paint_busy_status(scr, st, col, "Checking bench identity and state before live temp...")
+                why_lt = st._live_temp_gate_on()
+                if why_lt:
+                    st._disable_live_temp()
+                    st.log(why_lt)
+                    continue
+            st.live_temp_enabled = not st.live_temp_enabled
+            st.live_temp_hold_optin = False
+            if not st.live_temp_enabled and st.watch is not None:
+                st.watch.o["live_temp"] = False
+            st.log("Opt-in live Pico temp polling: %s" % ("ON" if st.live_temp_enabled else "OFF"))
+            continue
+
+        # Global stage jumps (Stage 4 uses 1-5 for hunt modes and blocks direct 4->6/7)
+        if st.stage != 4 and ord("1") <= ch <= ord("7"):
+            st.stage = ch - ord("0")
+            st.brief_scroll = 0
+            continue
+
+        if st.stage == 1:
+            if ch in (ord("t"), ord("T")):
+                _paint_busy_status(scr, st, col, "Running bench health checks (SSH / Pico / HotPlug+)...")
+                st.run_bench_checks()
+            elif ch in (ord("f"), ord("F")):
+                _paint_busy_status(scr, st, col, "Scanning LAN for bench MAC & verifying strict SSH host key...")
+                st.find_bench_mac()
+            elif ch in (ord("p"), ord("P")):
+                ok_pf_p, why_pf_p = st._check_local_bench_preflight(check_extended=True)
+                if not ok_pf_p:
+                    st.log(why_pf_p)
+                elif st.hunt_alive():
+                    st.log("REFUSED: hunt is running; cannot power on bench.")
+                elif st._controller_lock_busy():
+                    st.log("REFUSED: controller bench lock busy (another cimp hunt or burn is active).")
+                elif st._armed_or_cold_cycle_required():
+                    st.log(st._no_cold_advice(
+                        "REFUSED: controller was armed/burned; run Stage 7 [C] cold power cycle before powering on."))
+                else:
+                    has_hold = st.has_active_hold()
+                    if has_hold:
+                        want = "DISCARD HOLD"
+                        prompt = "Type DISCARD HOLD to power on bench (anything else cancels)"
+                        modal_title = "WARNING: Active Hold - Power ON"
+                        explain = [
+                            "What this does: sends IPMI chassis power ON to the bench host.",
+                            "WARNING: an unburned hold is active; powering on/cycling drops that hold.",
+                            "Reversible? Yes (no fuses written).",
+                            "Cancel: press Esc or empty Enter to cancel safely.",
+                        ]
+                    else:
+                        want = "POWERON"
+                        prompt = "Type POWERON to send IPMI power ON (anything else cancels)"
+                        modal_title = "IPMI Chassis Power ON"
+                        explain = [
+                            "What this does: sends IPMI chassis power ON to the bench host (normal boot, no glitch).",
+                            "Reversible? Yes (no fuses written).",
+                            "Cancel: press Esc or empty Enter to cancel safely.",
+                        ]
+                    ans = _call_prompt(scr, prompt, "", title=modal_title, explain=explain, strip=False)
+                    if ans == want:
+                        _paint_busy_status(scr, st, col, "Sending IPMI chassis power ON...")
+                        st.power_on_bench(discard_hold=has_hold)
+                    else:
+                        st.log("Power ON cancelled.")
+            elif ch in (ord("r"), ord("R")):
+                if not (st.hunt_alive() or st._controller_lock_busy()
+                        or st.has_active_hold() or st._armed_or_cold_cycle_required() or st._verify_owed()):
+                    _paint_busy_status(scr, st, col, "Capturing live cold 512-row snapshot from bench (~15s)...")
+                st.capture_live_snapshot(ext=False)
+            elif ch in (ord("e"), ord("E")):
+                if not (st.hunt_alive() or st.cimp.controller_lock_busy(st.profile)
+                        or st.has_active_hold() or st._armed_or_cold_cycle_required()):
+                    _paint_busy_status(scr, st, col, "Capturing live cold 512-row --ext snapshot from bench (~15s)...")
+                st.capture_live_snapshot(ext=True)
+            elif ch in (ord("l"), ord("L")):
+                if st._verify_owed():
+                    st.log(st._verify_owed_replace_refusal())
+                else:
+                    p = _call_prompt(
+                        scr,
+                        "Cold snapshot JSON path",
+                        st.snap_path,
+                        title="Load Cold Snapshot JSON",
+                        explain=[
+                            "What this does: loads a 512-row cold vfi_snap.py --rows JSON file from disk.",
+                            "Expected file: a cold-boot snapshot (DSOV=0x1) captured before unlocking.",
+                            "Reversible? Yes (read-only inspection; no fuses or bench state modified).",
+                            "Cancel: press Esc to cancel safely (empty Enter uses the shown default path).",
+                        ],
+                    )
+                    if p:
+                        st.load_snapshot(p)
+            elif ch in (10, 13, curses.KEY_ENTER):
+                if st.info and st.retired_snapshot_reason:
+                    st.log("REFUSED: the loaded snapshot is retired and cannot be planned; press [R] for a fresh cold capture.")
+                elif st.info:
+                    st.stage = 2
+                else:
+                    st.log("Load or read a cold snapshot first ([R] or [L]).")
+
+        elif st.stage == 2:
+            if ch == curses.KEY_UP:
+                st.fuse_cursor = max(0, st.fuse_cursor - 1)
+            elif ch == curses.KEY_DOWN:
+                st.fuse_cursor = min(len(st.ext_fuses) - 1, st.fuse_cursor + 1)
+            elif ch == ord(" "):
+                if st.ext_fuses and 0 <= st.fuse_cursor < len(st.ext_fuses):
+                    cur_item = st.ext_fuses[st.fuse_cursor]
+                    cur_key = cur_item["key"]
+                    if cur_item.get("burnable") and cur_item.get("opt_in") and cur_item.get("tier") != "red" and not st.groups.get(cur_key, False):
+                        ok_green, pending_green = cp.check_green_complete_for_ext(st.info)
+                        if not ok_green:
+                            st.log(
+                                "REFUSED (Red line 7): extended group %s is a separate pass after Green "
+                                "(compute/memory/pcie) is complete and verified cold (%s)."
+                                % (cur_item["label"], ", ".join(pending_green[:3]) or "Green incomplete")
+                            )
+                            continue
+                        if cur_item.get("live_regs_ok") is False:
+                            st.log(
+                                "REFUSED: %s requires a cold --ext snapshot (capture via Stage 1 [E] or vfi_snap.py --rows --ext first)."
+                                % cur_item["label"]
+                            )
+                            continue
+                        mko_val = None
+                        ms_abs = ""
+                        if cur_key in cp.MEDIA_GROUPS:
+                            ms_abs = st.default_media_sweep_path()
+                            if not os.path.exists(ms_abs):
+                                ok_w, why_w = write_media_select_record(st, ms_abs)
+                                if not ok_w:
+                                    st.log("%s left OFF: %s" % (cur_item["label"], why_w))
+                                    continue
+                            ok_m, mko_or_err = st.media_mask_from_record(ms_abs, cur_key)
+                            if not ok_m:
+                                st.log(mko_or_err)
+                                continue
+                            mko_val = mko_or_err
+                        st.toggle_fuse_at_cursor(
+                            confirm_token=cur_key.upper(), media_keep_off_val=mko_val, media_sweep_path=ms_abs,
+                        )
+                    else:
+                        st.toggle_fuse_at_cursor()
+                else:
+                    st.toggle_fuse_at_cursor()
+            elif ch in (ord("a"), ord("A")):
+                st.select_all_green()
+            elif ch in (ord("y"), ord("Y")):
+                ok_y, why_y = st.yellow_all_ready()
+                if not ok_y:
+                    st.log(why_y)
+                else:
+                    ms_y = st.default_media_sweep_path()
+                    ok_w, why_w = (True, "") if os.path.exists(ms_y) else write_media_select_record(st, ms_y)
+                    if ok_w:
+                        st.enable_all_yellow(ms_y)
+                    else:
+                        st.log("All Yellow not turned on: %s" % why_w)
+            elif ch in (ord("r"), ord("R")):
+                if not st.red_unlocked:
+                    st.unlock_red()
+                else:
+                    st.enable_red_a100_preset()
+            elif ch in (ord("d"), ord("D")):
+                _paint_busy_status(scr, st, col, "Fetching & SHA-256 verifying A100 kit from cmp.wiki (~5s)...")
+                try:
+                    fk = ca.fetch_a100_kit()
+                    st.log("A100 kit ready in %s (autoload active; pinned SHA-256 verified)." % fk["kit_dir"])
+                except Exception as e:
+                    st.log("A100 fetch-kit failed: %s" % e)
+            elif ch in (ord("k"), ord("K")):
+                if st.hunt_alive():
+                    st.log("REFUSED: hunt is running; stop hunt before stock VBIOS backup.")
+                elif st._controller_lock_busy():
+                    st.log("REFUSED: controller bench lock busy.")
+                elif not st.snap_path or not os.path.isfile(st.snap_path):
+                    st.log("REFUSED: capture or load a cold snapshot in Stage 1 before backing up stock VBIOS.")
+                else:
+                    _paint_busy_status(scr, st, col, "Backing up stock CMP VBIOS + InfoROM from bench (~30s)...")
+                    try:
+                        bk_res = ca.run_remote_a100_backup(
+                            st.cimp, st.profile, st.eff, st.cards,
+                            card_label=st.card_label,
+                            snap_path=st.snap_path,
+                            log=st.log,
+                        )
+                        if bk_res.get("cached"):
+                            st.log("A100 stock backup already verified in %s." % bk_res["backup_dir"])
+                        else:
+                            st.log("A100 stock backup saved & verified in %s." % bk_res["backup_dir"])
+                    except (Exception, SystemExit) as e:
+                        st.log("A100 remote backup failed: %s" % e)
+            elif ch in (ord("m"), ord("M")):
+                _run_hbm_overlay(scr, st, col)
+            elif ch in (curses.KEY_BACKSPACE, 127, 8):
+                st.stage = 1
+            elif ch in (10, 13, curses.KEY_ENTER):
+                if st._refresh_bench_conflict():
+                    st.log(st._bench_conflict_refusal())
+                elif st._verify_owed():
+                    st.log(st._verify_owed_replace_refusal())
+                elif st.retired_snapshot_reason:
+                    st.log(
+                        st.retired_snapshot_reason
+                        if st.retired_snapshot_reason.upper().startswith("REFUSED:")
+                        else ("REFUSED: %s" % st.retired_snapshot_reason)
+                    )
+                else:
+                    prev_chk = st.recompute_preview()
+                    cand_psha = (
+                        hashlib.sha256(prev_chk["plan_bytes"]).hexdigest().lower()
+                        if (prev_chk and prev_chk.get("state") == "ok" and prev_chk.get("plan_bytes"))
+                        else ""
+                    )
+                    cand_ssha = ((st.info or {}).get("snap_sha") or st.snap_sha or "").strip().lower()
+                    ok_ab2, why_ab2 = st._check_plan_not_abandoned(
+                        plan_sha=cand_psha, snap_sha=cand_ssha, snap_path=st.snap_path,
+                        require_cleared_replan=False,
+                    )
+                    if not ok_ab2:
+                        st.log(why_ab2)
+                        continue
+                    diffs = _diff_card_identity_safe(st.card_cfg, st.info, st.snap_path)
+                    proceed_lock = True
+                    if diffs:
+                        diff_lines = ["  " + d for d in diffs]
+                        ans = _call_prompt(
+                            scr,
+                            "Card identity changes. Type UPDATE to confirm",
+                            "",
+                            title="Confirm Profile Card Identity Update",
+                            explain=[
+                                "What this does: locks the fuse plan and updates card '%s' profile identity:" % st.card_label,
+                            ] + diff_lines + [
+                                "Any existing plan file with different bytes will be backed up (.bak-*) first.",
+                                "Reversible? Yes (no fuses written).",
+                                "Cancel: press Esc or empty Enter to keep the current profile unchanged.",
+                            ],
+                            strip=False,
+                        )
+                        if ans != "UPDATE":
+                            st.log("Plan lock cancelled; card profile identity unchanged.")
+                            proceed_lock = False
+                    if proceed_lock:
+                        _paint_busy_status(scr, st, col, "Computing & cross-checking fuse plan (Python + Node)...")
+                        if st.lock_plan_and_brief(sync_bench=False):
+                            st.stage = 3
+                            st.brief_scroll = 0
+
+        elif st.stage == 3:
+            if ch == curses.KEY_UP:
+                st.brief_scroll = max(0, st.brief_scroll - 1)
+            elif ch == curses.KEY_DOWN:
+                st.brief_scroll += 1
+            elif ch in (ord("l"), ord("L")):
+                if not st._verify_owed():
+                    _paint_busy_status(scr, st, col, "Locking plan locally & running Python + Node cross-check...")
+                st.lock_plan_and_brief(sync_bench=False)
+            elif ch in (ord("s"), ord("S")):
+                if not st._verify_owed():
+                    _paint_busy_status(scr, st, col, "Locking plan, syncing to bench & verifying remote SHA-256...")
+                st.lock_plan_and_brief(sync_bench=True)
+            elif ch in (curses.KEY_BACKSPACE, 127, 8):
+                st.stage = 2
+            elif ch in (10, 13, curses.KEY_ENTER):
+                if st.plan_synced:
+                    st.stage = 4
+                else:
+                    ans = _call_prompt(
+                        scr,
+                        "Plan not synced yet. Type SYNC to sync now, or SKIP to view Stage 4",
+                        "",
+                        title="Bench Sync Required Before Hunting",
+                        explain=[
+                            "What this does: Stage 4 auto-hunt verifies that your plan & snapshot exist on the bench with matching SHA-256.",
+                            "Type SYNC to lock & sync to bench now (recommended), or SKIP to open Stage 4 view-only.",
+                            "Reversible? Yes (copies plan/snapshot JSON only; no fuses written).",
+                            "Cancel: press Esc or empty Enter to stay on Stage 3.",
+                        ],
+                    ).upper()
+                    if ans == "SYNC":
+                        _paint_busy_status(scr, st, col, "Locking plan, syncing to bench & verifying remote SHA-256...")
+                        if st.lock_plan_and_brief(sync_bench=True):
+                            st.stage = 4
+                    elif ans == "SKIP":
+                        st.stage = 4
+                        st.log("Opened Stage 4 without bench sync (press [Backspace] -> [S] before hunting).")
+                    else:
+                        st.log("Stayed on Stage 3. Press [S] to lock & sync plan to bench.")
+
+        elif st.stage == 4:
+            if ord("1") <= ch <= ord("5"):
+                idx = ch - ord("1")
+                if idx < len(HUNT_MODES):
+                    st.hunt_mode_idx = idx
+                    st.log("Hunt mode: %s" % HUNT_MODES[idx]["label"])
+            elif ch == ord("7"):
+                if st._armed_or_cold_cycle_required() or st._verify_owed() or st._is_suspect() or st._is_media_functional_owed() or st.has_active_hold():
+                    st.stage = 7
+                    st.brief_scroll = 0
+                else:
+                    st.log("Direct jump 4->7 is only available when cold cycle, verify, suspect ack, or hold discard is needed.")
+            elif ch in (ord("t"), ord("T")):
+                st.trace_probe_on = not st.trace_probe_on
+                st.log("Probe mode: %s" % (
+                    "TRACE/PROBE-ON (for calibration sessions; toggle [T] off for production hunts)"
+                    if st.trace_probe_on else
+                    "PROBE-OFF (production hunts)"))
+            elif ch in (ord("g"), ord("G")):
+                mode = HUNT_MODES[st.hunt_mode_idx]
+                if mode["key"] == "watch":
+                    st.start_hunt(check_locks=False, check_remote_plan=False)
+                elif not st._check_local_bench_preflight(check_extended=True)[0]:
+                    st.log(st._check_local_bench_preflight(check_extended=True)[1])
+                elif st.hunt_alive():
+                    st.log("REFUSED: hunt already running (pid %d)." % st.hunt_proc.pid)
+                elif st._controller_lock_busy():
+                    st.log("REFUSED: controller bench lock busy (another cimp hunt or burn is active).")
+                elif st._armed_or_cold_cycle_required():
+                    st.log(st._no_cold_advice(
+                        "REFUSED: controller was armed/burned; run Stage 7 [C] cold power cycle before starting a new hunt."))
+                elif st._verify_owed():
+                    _ok_v, why_v = st._check_verify_not_owed()
+                    st.log(why_v or "REFUSED: cold verify owed: run Stage 7 [V]")
+                elif st._has_bench_conflict():
+                    st.log(st._bench_conflict_refusal())
+                elif st._is_suspect():
+                    _ok_s, why_s = st._check_not_suspect()
+                    st.log(why_s or "REFUSED: card marked SUSPECT; clear via Stage 7 [S] or [U]")
+                elif not st._check_plan_not_abandoned()[0]:
+                    st.log(st._check_plan_not_abandoned()[1])
+                elif st.plan_already_completed:
+                    st.log(
+                        "REFUSED: plan already verified COMPLETE on silicon; "
+                        "capture a fresh cold snapshot in Stage 1 [R] before starting a new hunt."
+                    )
+                elif st.hunt_plan_custom and st.hunt_plan_error:
+                    st.log("REFUSED: %s" % st.hunt_plan_error)
+                else:
+                    _tr, desc = st.effective_hunt_plan_info()
+                    has_hold = st.has_active_hold()
+                    want = "DISCARD HOLD" if has_hold else "HUNT"
+                    shot_cap = st.hunt_plan_shot_cap if st.hunt_plan_custom else int(mode.get("shot_cap") or 120)
+                    tmin = float(st.eff.get("tmin_c", 39.5))
+                    tstart = float(st.eff.get("tstart_c", 40.6))
+                    explain = [
+                        "What this does: launches '%s' (%s)." % (
+                            os.path.basename(st.hunt_plan_custom) if st.hunt_plan_custom else mode["label"],
+                            desc if st.hunt_plan_custom else mode["desc"],
+                        ),
+                        "Limits: max %d shots/boot | temp band %.1f-%.1f C | NO_ON_HOLD=1 (hunting NEVER burns)." % (
+                            shot_cap, tmin, tstart),
+                    ]
+                    if has_hold:
+                        explain.append("WARNING: an active hold exists on the bench; launching a new hunt discards it.")
+                    explain.append("Reversible? Yes (glitch hunt only; pauses automatically on Goldilocks hold).")
+                    explain.append("Cancel: press Esc or empty Enter to cancel safely.")
+                    ans = _call_prompt(
+                        scr,
+                        "Launch %s (%s)? Type %s" % (mode["key"], desc, want),
+                        "",
+                        title="WARNING: Discard Hold & Hunt" if has_hold else "Launch Goldilocks Auto-Hunt",
+                        explain=explain,
+                        strip=False,
+                    )
+                    if ans == want:
+                        _paint_busy_status(scr, st, col, "Checking bench locks, remote plan SHA & launching hunt...")
+                        st.start_hunt(discard_hold=(want == "DISCARD HOLD"))
+                    else:
+                        st.log("Hunt launch cancelled.")
+            elif ch in (ord("p"), ord("P"), ord("k"), ord("K")):
+                st.pause_hunt_graceful()
+            elif ch in (ord("v"), ord("V"), 10, 13, curses.KEY_ENTER):
+                phase_k, phase_msg = (st.watch_snap.get("phase") or ("", ""))
+                if phase_k == "HOLD" and "NOT a burn window" in str(phase_msg):
+                    st.log("REFUSED: current hold is NOT a Goldilocks write window (CRC 0x44 / STALL); cannot enter Hold Gate.")
+                else:
+                    st.stage = 5
+                    st.brief_scroll = 0
+            elif ch in (curses.KEY_BACKSPACE, 127, 8):
+                st.stage = 3
+
+        elif st.stage == 5:
+            if ch == curses.KEY_UP:
+                st.brief_scroll = max(0, st.brief_scroll - 1)
+            elif ch == curses.KEY_DOWN:
+                st.brief_scroll += 1
+            elif ch in (ord("r"), ord("R")):
+                st._disable_live_temp()
+                if not st._verify_owed() and not st._is_suspect():
+                    _paint_busy_status(scr, st, col, "Probing live controller window, git tree, tool SHAs & plan...")
+                st.run_preburn_verification()
+            elif ch in (ord("a"), ord("A")):
+                ok_pf_a, why_pf_a = st._check_local_bench_preflight(check_extended=True)
+                if not ok_pf_a:
+                    st.log(why_pf_a)
+                elif not st.plan_path or not st.snap_path:
+                    st.log("REFUSED: lock plan and snapshot in Stage 3 before arm-check.")
+                elif st.hunt_alive():
+                    st.log("REFUSED: wait for active hunt to finish before arm-check.")
+                elif st._controller_lock_busy():
+                    st.log("REFUSED: controller bench lock busy (another cimp hunt or burn is active).")
+                else:
+                    blocked, why_b = st.persisted_boot_blocked()
+                    ok_v, why_v = st._check_verify_not_owed()
+                    ok_s, why_s = st._check_not_suspect()
+                    ok_abp, why_abp = st._check_plan_not_abandoned()
+                    ok_pp, why_pp = st._check_partial_pending_not_owed()
+                    if blocked:
+                        st.log(why_b)
+                    elif not ok_pp:
+                        st.log(why_pp)
+                    elif st.window_consumed:
+                        st.log(st._no_cold_advice("REFUSED: held window was already consumed; cold-cycle (Stage 7 [C]) first."))
+                    elif st.require_cold_cycle:
+                        st.log(st._no_cold_advice("REFUSED: cold power cycle required (Stage 7 [C]) before arm-check."))
+                    elif not ok_v:
+                        st.log(why_v)
+                    elif not ok_s:
+                        st.log(why_s)
+                    elif not ok_abp:
+                        st.log(why_abp)
+                    else:
+                        ans = _call_prompt(
+                            scr,
+                            "arm-check USES UP THE HOLD (cold cycle needed after). Type ARM-CHECK",
+                            "",
+                            title="Non-Destructive Silicon Arm-Check (USES UP HOLD)",
+                            explain=[
+                                "What this does: arms & senses the fuse controller with PROGRAM/FUSEWDATA blocked.",
+                                "Reversible? NO FUSES WRITTEN, BUT CONSUMES THIS HOLD WINDOW.",
+                                "After arm-check: Stage 6 stays locked until Stage 7 [C] cold cycle + fresh Stage 4 hunt.",
+                                "Cancel: press Esc or empty Enter to keep this hold ready for burning.",
+                            ],
+                            strip=False,
+                        )
+                        if ans == "ARM-CHECK":
+                            st._disable_live_temp()
+                            curses.flushinp()
+                            _set_bracketed_paste(False)
+                            curses.endwin()
+                            try:
+                                run_interactive_arm_check_screen(st)
+                            finally:
+                                curses.flushinp()
+                                scr.refresh()
+                                _set_bracketed_paste(True)
+                        else:
+                            st.log("arm-check cancelled; hold unchanged.")
+            elif ch in (ord("c"), ord("C")):
+                st.confirm_ai_signoff()
+            elif ch in (ord("b"), ord("B"), 10, 13, curses.KEY_ENTER):
+                ok, why = st.preburn_ready_for_stage6()
+                if ok:
+                    st.stage = 6
+                else:
+                    st.log(why)
+            elif ch in (curses.KEY_BACKSPACE, 127, 8):
+                st.stage = 4
+
+        elif st.stage == 6:
+            if ch in (ord("b"), ord("B"), ord("x"), ord("X")):
+                ok, why = st.preburn_ready_for_stage6()
+                if not ok:
+                    st.log(why)
+                else:
+                    test_only = ch in (ord("x"), ord("X"))
+                    st._disable_live_temp()
+                    curses.flushinp()
+                    _set_bracketed_paste(False)
+                    curses.endwin()
+                    try:
+                        rc = run_interactive_burn_screen(st, test_row_only=test_only)
+                    finally:
+                        curses.flushinp()
+                        scr.refresh()
+                        _set_bracketed_paste(True)
+                    if rc == vb.RC_OK and not test_only:
+                        st.stage = 7
+            elif ch in (10, 13, curses.KEY_ENTER):
+                st.stage = 7
+            elif ch in (curses.KEY_BACKSPACE, 127, 8):
+                st.stage = 5
+
+        elif st.stage == 7:
+            if ch in (ord("c"), ord("C")):
+                ok_pf_c, why_pf_c = st._check_local_bench_preflight(check_extended=True, for_cycle=True)
+                if not ok_pf_c:
+                    st.log(why_pf_c)
+                elif st.hunt_alive():
+                    st.log("REFUSED: hunt is running; stop hunt before cold power cycle.")
+                elif st._controller_lock_busy():
+                    st.log("REFUSED: controller bench lock busy (another cimp hunt or burn is active).")
+                else:
+                    curses.flushinp()
+                    _set_bracketed_paste(False)
+                    curses.endwin()
+                    try:
+                        run_cold_ipmi_cycle_screen(st)
+                    finally:
+                        curses.flushinp()
+                        scr.refresh()
+                        _set_bracketed_paste(True)
+            elif ch in (ord("f"), ord("F")):
+                if st.hunt_alive():
+                    st.log("REFUSED: hunt is running; stop hunt before flashing VBIOS.")
+                elif st._controller_lock_busy():
+                    st.log("REFUSED: controller bench lock busy.")
+                else:
+                    paths = ca.resolve_a100_paths(st.profile, st.card_label, card_cfg=st.card_cfg, eff=st.eff)
+                    if not (paths["flasher"] and paths["rom"] and paths["backup_dir"]):
+                        st.log("A100 kit or backup missing (flasher=%s rom=%s backup=%s); use Stage 2 [D] Kit and [K] Backup (or `cimp a100 fetch-kit` / `remote-backup`)."
+                               % (bool(paths["flasher"]), bool(paths["rom"]), bool(paths["backup_dir"])))
+                    else:
+                        curses.flushinp()
+                        _set_bracketed_paste(False)
+                        curses.endwin()
+                        try:
+                            rc_f = ca.run_remote_a100_flash(
+                                st.cimp, st.profile, st.eff, st.cards,
+                                card_label=st.card_label,
+                                snap_path=st.snap_path,
+                                flasher_path=paths["flasher"],
+                                rom_path=paths["rom"],
+                                backup_dir=paths["backup_dir"],
+                                nvflash_path=paths["nvflash"],
+                                enable_ecc=True,
+                            )
+                            if rc_f == 0:
+                                st.a100_recovery_state = None
+                                st.log("A100 VBIOS + InfoROM flash complete! Next: press [C] Cold Cycle (45s), then [V] Cold Verify.")
+                            else:
+                                st.log("A100 flash exited rc=%d; inspect output before proceeding." % rc_f)
+                            if sys.stdin.isatty():
+                                try:
+                                    input("\nPress Enter to return to CiMP Stage 7...")
+                                except (EOFError, KeyboardInterrupt):
+                                    pass
+                        except (Exception, SystemExit) as e:
+                            st.log("A100 VBIOS flash error: %s" % e)
+                        finally:
+                            curses.flushinp()
+                            scr.refresh()
+                            _set_bracketed_paste(True)
+            elif ch in (ord("v"), ord("V")):
+                st._disable_live_temp()
+                st.reload_cold_cycle_from_burnstate()
+                ver_ms_path = ""
+                vr_v = st._get_verify_required()
+                v_plan_path = st.plan_path
+                if isinstance(vr_v, dict) and not _is_raw_corrupt_vr(vr_v) and str(vr_v.get("plan_path") or "").strip():
+                    v_plan_path = str(vr_v.get("plan_path") or "").strip()
+                plan_media = [g for g in cp.MEDIA_GROUPS if g in st._plan_file_groups(plan_path=v_plan_path)]
+                if (
+                    plan_media
+                    and not (st.hunt_alive() or st._controller_lock_busy()
+                             or st.has_active_hold() or not st.cold_cycled or not st.cycle_boot_id)
+                ):
+                    resolved_ms = st._resolve_verify_media_sweep(plan_path=v_plan_path)
+                    if not resolved_ms:
+                        ans_ms = _call_prompt(
+                            scr,
+                            "Path to ga100-media-sweep-v1 JSON for verify",
+                            st.media_sweep_path or st.card_cfg.get("media_sweep") or "",
+                            title="Media Sweep Artifact Required for Stage 7 Verify",
+                            explain=[
+                                "This locked plan includes media group(s): %s." % ", ".join(plan_media),
+                                "Enter the path to the ga100-media-sweep-v1 JSON file matching plan.media_sweep.",
+                                "Cancel: press Esc or empty Enter to stay on Stage 7.",
+                            ],
+                        )
+                        if not ans_ms:
+                            st.log("Cold verify cancelled (media sweep JSON path not provided).")
+                            continue
+                        ver_ms_path = ans_ms
+                    else:
+                        ver_ms_path = resolved_ms
+                if not (st.hunt_alive() or st._controller_lock_busy()
+                        or st.has_active_hold() or not st.cold_cycled or not st.cycle_boot_id):
+                    _paint_busy_status(scr, st, col, "Capturing 512-row post-burn cold snapshot & verifying (~15s)...")
+                st.run_cold_verify_capture(media_sweep_path=ver_ms_path)
+            elif ch in (ord("a"), ord("A")):
+                _flush_modal_input()
+                ok_can, why_can = st.can_abandon_verify_required()
+                if not ok_can:
+                    _call_prompt(
+                        scr,
+                        "Abandon verify REFUSED (press Esc or Enter to dismiss)",
+                        "",
+                        title="Abandon Owed Cold Verify: REFUSED",
+                        explain=[
+                            why_can,
+                            "No changes were made to burnstate.",
+                            "Press Esc or Enter to return to Stage 7 (any typed text is ignored safely).",
+                        ],
+                        strip=False,
+                    )
+                    _flush_modal_input()
+                    st.log(why_can)
+                else:
+                    vr = st._get_verify_required() or {}
+                    vr_card = str(vr.get("card") or "").strip()
+                    tok_card = vr_card or (st.card_label or "").strip() or "default"
+                    vr_rc = vr.get("rc")
+                    vr_rc_s = str(vr_rc) if vr_rc is not None else "unknown"
+                    vr_bid = str(vr.get("burn_boot_id") or st.burn_boot_id or "unknown")[:16]
+                    eff_lvr = st._effective_last_verify_rc()
+                    last_vrc_s = str(eff_lvr) if eff_lvr is not None else "none"
+                    want_tok = "ABANDON %s" % tok_card
+                    ans = _call_prompt(
+                        scr,
+                        "Owner-only escape: type %s to abandon verify_required" % want_tok,
+                        "",
+                        title="WARNING: Abandon Owed Cold Verify (Owner-Only)",
+                        explain=[
+                            "Stored verify_required: card=%s  burn_rc=%s  burn_boot_id=%s  last_verify_rc=%s"
+                            % (tok_card, vr_rc_s, vr_bid, last_vrc_s),
+                            "What this does: replaces verify_required with a persisted SUSPECT record and appends a 0600 journal entry.",
+                            "Card stays blocked on Stages 4-6 until owner review + Stage 7 [S] AckSuspect (or [U] after verified PARTIAL).",
+                            "Also retires this plan and snapshot permanently; after SUSPECT you must cold cycle (Stage 7 [C]) and "
+                            "take a fresh Stage 1 [R] read on the new boot to make a new plan.",
+                            "Use ONLY if cold verify cannot complete (e.g. card unresponsive or plan/snapshot SHA mismatch).",
+                            "Type exact '%s' to proceed (Esc or empty Enter cancels safely)." % want_tok,
+                        ],
+                        strip=False,
+                    )
+                    _flush_modal_input()
+                    if not ans:
+                        st.log("Abandon verify cancelled; verify_required still active.")
+                    else:
+                        st.abandon_verify_required(ans)
+            elif ch in (ord("s"), ord("S")):
+                if st._refresh_bench_conflict():
+                    st.log(st._bench_conflict_refusal())
+                    continue
+                sp = st._get_suspect()
+                if sp is None:
+                    st.log("No persisted SUSPECT marker is active.")
+                elif isinstance(sp, dict) and _is_conflict_sentinel(sp):
+                    st.log("REFUSED: bench identity conflict: %s" % sp.get("conflict"))
+                elif isinstance(sp, dict) and sp.get("corrupt"):
+                    st.log(_CORRUPT_BURNSTATE_MSG)
+                elif st.hunt_alive():
+                    st.log("REFUSED: hunt is running; cannot acknowledge suspect.")
+                elif st._controller_lock_busy():
+                    st.log("REFUSED: controller bench lock busy (another cimp hunt or burn is active).")
+                else:
+                    sp_card = str(sp.get("card") or st.card_label or "default").strip()
+                    sp_rc = sp.get("burn_rc") if sp.get("burn_rc") is not None else sp.get("rc")
+                    sp_rc_s = str(sp_rc) if sp_rc is not None else "unknown"
+                    sp_reason = str(sp.get("reason") or "post_fault_verify").strip()
+                    sp_bid = str(sp.get("burn_boot_id") or "")[:16]
+                    _flush_modal_input()
+                    ans = _call_prompt(
+                        scr,
+                        "Card %s marked SUSPECT (%s, rc=%s). Type SUSPECT to acknowledge & clear"
+                        % (sp_card, sp_reason, sp_rc_s),
+                        "",
+                        title="WARNING: Acknowledge Persisted SUSPECT Marker",
+                        explain=[
+                            "Persisted suspect: card=%s  reason=%s  burn_rc=%s%s"
+                            % (sp_card, sp_reason, sp_rc_s, ("  burn_boot_id=%s" % sp_bid) if sp_bid else ""),
+                            "What this does: appends a 0600 journal entry and clears the persisted SUSPECT block on Stages 4-6.",
+                            "Review the burn journal and cold verify output with the owner BEFORE clearing SUSPECT.",
+                            "Type exact 'SUSPECT' to acknowledge and clear (Esc or empty Enter cancels safely).",
+                        ],
+                        strip=False,
+                    )
+                    if not ans:
+                        st.log("Ack suspect cancelled; card remains SUSPECT.")
+                    else:
+                        st.ack_suspect(ans)
+            elif ch in (ord("k"), ord("K")):
+                if st._refresh_bench_conflict():
+                    st.log(st._bench_conflict_refusal())
+                    continue
+                mf = st._get_media_functional_owed()
+                if mf is None:
+                    st.log("No persisted media_functional_owed marker is active.")
+                elif isinstance(mf, dict) and _is_conflict_sentinel(mf):
+                    st.log("REFUSED: bench identity conflict: %s" % mf.get("conflict"))
+                elif isinstance(mf, dict) and mf.get("corrupt"):
+                    st.log(_CORRUPT_BURNSTATE_MSG)
+                elif st.hunt_alive():
+                    st.log("REFUSED: hunt is running; cannot acknowledge media verification.")
+                elif st._controller_lock_busy():
+                    st.log("REFUSED: controller bench lock busy (another cimp hunt or burn is active).")
+                else:
+                    mf_card = str(mf.get("card") or st.card_label or "default").strip()
+                    mf_vrc = mf.get("verify_rc", 7)
+                    mf_bid = str(mf.get("after_boot_id") or "")[:16]
+                    want_tok = "MEDIA OK %s" % mf_card
+                    _flush_modal_input()
+                    ans = _call_prompt(
+                        scr,
+                        "Card %s has unverified media engines (rc=%s). Type %s to acknowledge & clear"
+                        % (mf_card, mf_vrc, want_tok),
+                        "",
+                        title="Acknowledge Functional Media Verification (Owner-Only)",
+                        explain=[
+                            "Stored media_functional_owed: card=%s  verify_rc=%s%s"
+                            % (mf_card, mf_vrc, ("  after_boot_id=%s" % mf_bid) if mf_bid else ""),
+                            "What this does: appends a 0600 journal entry and clears the media_functional_owed block.",
+                            "Confirm that functional NVDEC / NVJPG / OFA decode tests passed on the bench BEFORE clearing.",
+                            "Type exact '%s' to acknowledge and clear (Esc or empty Enter cancels safely)." % want_tok,
+                        ],
+                        strip=False,
+                    )
+                    _flush_modal_input()
+                    if not ans:
+                        st.log("Ack media cancelled; media_functional_owed remains active.")
+                    else:
+                        st.ack_media_functional(ans)
+            elif ch in (ord("u"), ord("U")):
+                if st._verify_owed() or st.verify_rc != vb.RC_PARTIAL or not st.after_snap_path or not st.after_info:
+                    st.use_verified_postburn_snapshot()
+                elif st.partial_requires_suspect_confirm() or st._is_suspect():
+                    eff_rc = st._effective_last_burn_rc()
+                    rc_lbl = str(eff_rc) if eff_rc is not None else "unknown"
+                    _flush_modal_input()
+                    ans = _call_prompt(
+                        scr,
+                        "Prior burn fault (rc=%s). Type SUSPECT to acknowledge & reload" % rc_lbl,
+                        "",
+                        title="WARNING: Partial After Fault - Card Suspect",
+                        explain=[
+                            "WARNING: the burn that led to this PARTIAL exited with fault/unknown rc=%s." % rc_lbl,
+                            "Do NOT retry burning remaining rows without reviewing the burn journal with the owner.",
+                            "What this does: acknowledges & journals persisted SUSPECT and reloads the verified cold post-burn snapshot into Stage 2.",
+                            "Type exact SUSPECT to acknowledge the card fault (Esc or empty cancels safely).",
+                        ],
+                        strip=False,
+                    )
+                    if ans == "SUSPECT":
+                        st.use_verified_postburn_snapshot(confirm_suspect=True)
+                    else:
+                        st.log("Post-fault reload cancelled; card snapshot unchanged.")
+                else:
+                    st.use_verified_postburn_snapshot()
+            elif ch in (ord("m"), ord("M")):
+                _run_hbm_overlay(scr, st, col)
+            elif ch in (curses.KEY_BACKSPACE, 127, 8):
+                st.stage = 6
+    return 0
+
+
+def print_headless_summary(st: UIState) -> int:
+    """Non-curses text summary for small terminals, scripts, or quick inspection."""
+    print("=== CiMP AIO SUMMARY (profile=%s, card=%s, bench=%s) ===" % (
+        st.profile, st.card_label, st.eff.get("bench_host") or "unset"))
+    if not st.info:
+        print("snapshot: none loaded (pass --snapshot <cold.json> or run interactively with `cimp start`)")
+        return 0
+    cp.print_inspection(st.info, st.snap_path)
+    cp.print_extended_fuse_table(st.info)
+    prev = st.preview or {}
+    print("\nLive green-tier plan preview (%s):" % prev.get("state", "none"))
+    if prev.get("state") == "ok" and prev.get("plan"):
+        for i, r in enumerate(prev["plan"]["records"]):
+            tag = "  <- test row" if i == 0 else ""
+            print("  %2d. row %3d  %#010x  c%d b%2d  %#06x -> %#06x  %s%s" % (
+                i + 1, r["row"], r["word"], r["chain"], r["block"], r["old"], r["new"],
+                ",".join(r["fields"]), tag))
+    elif prev.get("detail"):
+        print("  %s" % prev["detail"])
+    return 0
+
+
+def build_parser():
+    ap = argparse.ArgumentParser(
+        prog="cimp start",
+        description="Unified single-screen AIO terminal UI: card read -> fuse checkboxes -> auto-hunt -> verify -> burn.",
+    )
+    ap.add_argument("--card", default=None, help="card label in the CiMP profile (default: profile card)")
+    ap.add_argument("--snapshot", default="", help="cold vfi_snap.py --rows snapshot JSON to pre-load")
+    ap.add_argument("--plan", default="", help="existing burn plan JSON path")
+    ap.add_argument("--hunt-plan", default="", help="optional custom hunt plan JSON for Stage 4")
+    ap.add_argument("--stage", type=int, default=1, choices=range(1, 8), help="initial stage 1..7 (default: 1)")
+    ap.add_argument("--summary", "--no-curses", dest="summary", action="store_true",
+                    help="print a non-interactive text summary (all 9 fuses + live plan preview) and exit")
+    return ap
+
+
+def _clear_exit_screen(st: UIState) -> None:
+    """Clear stale primary-screen direct-TTY output (e.g. cycle/burn text) cleanly when quitting the UI."""
+    if not getattr(st, "_used_direct_tty", False):
+        return
+    try:
+        if sys.stdout.isatty():
+            sys.stdout.write("\033[2J\033[H")
+            sys.stdout.flush()
+    except (OSError, ValueError):
+        pass
+
+
+def main(cimp_mod, profile: str, argv: list[str]) -> int:
+    ap = build_parser()
+    a = ap.parse_args(argv)
+    eff, _src, _cards = cimp_mod.resolve(profile)
+    sess_pw = ""
+    if (
+        not a.summary
+        and sys.stdin.isatty() and sys.stdout.isatty()
+        and eff.get("ssh_auth") == "password"
+        and not cimp_mod.ssh_password(profile)
+    ):
+        try:
+            sess_pw = getpass.getpass("ssh password for %s@%s (held in memory for this session only): " % (
+                eff.get("bench_user"), eff.get("bench_host")))
+        except (EOFError, KeyboardInterrupt):
+            sess_pw = ""
+    if sess_pw:
+        cimp_mod.set_session_ssh_password(profile, sess_pw)
+    st = UIState(
+        cimp_mod, profile,
+        card_label=a.card or "",
+        snap_path=a.snapshot or "",
+        plan_path=a.plan or "",
+        hunt_plan=a.hunt_plan or "",
+        start_stage=a.stage,
+        session_sshpass=sess_pw,
+    )
+    if a.summary or not (sys.stdin.isatty() and sys.stdout.isatty()):
+        return print_headless_summary(st)
+    os.environ.setdefault("ESCDELAY", "25")
+    prev_in_curses = os.environ.get("CIMP_IN_CURSES")
+    os.environ["CIMP_IN_CURSES"] = "1"
+    rc = 0
+    try:
+        _set_bracketed_paste(True)
+        rc = curses.wrapper(_curses_main, st)
+    finally:
+        _set_bracketed_paste(False)
+        if prev_in_curses is None:
+            os.environ.pop("CIMP_IN_CURSES", None)
+        else:
+            os.environ["CIMP_IN_CURSES"] = prev_in_curses
+    _clear_exit_screen(st)
+    if st.detached_stop_hint:
+        print("Hunt detached. To stop it after the current boot: touch %s" % st.detached_stop_hint)
+    return rc

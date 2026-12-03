@@ -41,7 +41,9 @@ and H (section "The goldilocks hunter").
 9. **Goldilocks**: the runner holds the state (no park). In this repository `bootrun.sh` then runs the `ON_HOLD`
    command if you set one, and otherwise stops and reports. In the lab the hold went to a separately reviewed burn
    script, and only for a card whose planned rows the owner had already approved; that script checked again before
-   it wrote anything. No burn tooling is published here. Only a cold boot and a new read verify a burn.
+   it wrote anything. The burner core (`tools/burn/`, wrapped by `./cimp burn` and `./cimp start`) is arm-checked and
+   partial-burn verified on silicon; only a person at an interactive terminal can run it (`cimp hunt` never burns,
+   `NO_ON_HOLD=1`). Only a cold boot and a new read verify a burn.
 
 ## The hunter loop (`tools/planner/`)
 
@@ -86,7 +88,8 @@ The loop:
 Stop rules: end the loop and report to the owner, with the log path, on
 
 - **a goldilocks hold** (`>>> GOLDILOCKS HELD`, or a goldilocks signature in a stall). Leave the card as it is: no
-  park, no shot, no power cycle. The owner runs the active sense, the window check and any burn, with their own tools.
+  park, no shot, no power cycle. The owner runs Stage 5 verification, any arm-check, and the interactive burn at a
+  terminal (`./cimp start` or `./cimp burn run`).
   Never burn, and never run a sense yourself;
 - **a partial or stall hold** (`>>> PARTIAL HELD`, `>>> STALL DSOV0 HELD`): read it, do not sense it;
 - **poison** (`run` stops on it by default; `--on-poison continue` only if the owner set the night up that way:

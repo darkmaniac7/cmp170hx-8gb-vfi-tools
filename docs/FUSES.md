@@ -7,7 +7,9 @@ each value from a card's own read, and check a plan before anything is burned.
 > **Burns are permanent.** A wrong record can cost a feature, the whole PCIe link or the card. Compute every value
 > from your own card's cold read, never from another card's plan or from the examples on this page. Check the plan
 > with a simulator (cmp170hx-ffcalc `sim`, or the [fuse planner](../tools/fuseplan/fuseplan.html)) and have
-> someone else review it. This repository reads and glitches; it never burns.
+> someone else review it. `tools/fuseplan/` and `cimp hunt` never burn (`NO_ON_HOLD=1`); the burner core (`tools/burn/`,
+> wrapped by `./cimp burn` and `./cimp start`) is arm-checked and partial-burn verified on silicon, and only a person at
+> an interactive terminal can run it.
 
 Field map and record format: [cmp170hx-ffcalc](https://github.com/sayhellotojungle/cmp170hx-ffcalc) (positions checked
 against its master of 2026-11-25, `3d157f2`). Lab results:
@@ -300,8 +302,11 @@ hardware decode; OFA API 5.0. The two single bits map onto NVJPG and OFA as a pa
 - **Those words are that card's blocks.** Its block 8 held only the NVDEC bits (its GPC and FBPA bits there were 0),
   so `0x00000201` cleared everything. On the lab's cards block 8 also carries GPC and FBPA bits: that word would
   switch them on. Build block 8 and block 23 from your own replay, keeping the GPC, FBPA and NVLink bits as planned.
-- **Targets.** `SYS_PIPE_DISABLE` targets its defective word (`0x8203AC`), like the other floorsweep fields. Clear the
-  NVDEC, NVJPG and OFA bits only when their status registers show no defect beyond the disable.
+- **Targets.** `SYS_PIPE_DISABLE` targets its defective word (`0x8203AC`) ORed with the final `GPC_DISABLE` mask so
+  pipes belonging to defective GPCs stay disabled. For NVDEC, NVJPG and OFA, there is no pre-burn hardware defect
+  register: on stock cards `OPT_*_DISABLE` is all ones, so `OPT_*_STATUS == OPT_*_DISABLE` is a consistency check only
+  and does not prove the engines are defect-free. Determine the keep-off mask for NVDEC (`0..0x1F`) and the NVJPG/OFA
+  pair (`0` or `1`) with a volatile functional sweep before burning, and verify engine output functionally afterwards.
 - **MIG mode toggles reset the memory layout.** `nvidia-smi -mig 1` (or 0) runs an in-driver reset that drops the 64
   GiB geometry back to 8 GiB until a reboot; reboot right after toggling MIG mode.
 - Chain 1 bits 78 to 82 (display and display heads) are left alone: GA100 has no display hardware.
@@ -332,7 +337,9 @@ already 1 on two cards, so that "the only state reachable by burning more bits i
 a plan that burned `ECC_EN_CONTROL`: "Never do this". IFF writes to ECC are reset by FWSEC at startup (Zagitta). In
 the lab's volatile test on a 10 GB card `OPT_ECC_EN` = 1 applied in hardware but ECC mode stayed N/A: the fuse alone
 did not turn ECC on. Members report ECC through software (cmpunlocker or gpu-unlock). Read your own rows 2 to 7 and 48 and 49 and the wiki's
-[ECC](https://cmp.wiki/wiki/ECC) page before you consider any column burn. The lab has burned none.
+[ECC](https://cmp.wiki/wiki/ECC) page before you consider any column burn. The lab has burned none. CiMP shows these
+bits read-only (`cimp plan --inspect-only --all-fuses` and a RED line in Stage 2), with the raw words of rows 6, 7, 48
+and 49; it never offers or plans a column burn.
 
 Out of reach by any fuse, per the Allspark guide: 10-bit PCIe tags (no undo bit), NVENC, display and RT cores (not on
 the GA100 die).

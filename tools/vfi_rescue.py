@@ -19,7 +19,7 @@ import vfi_common as vc  # noqa: E402
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     vc.add_bench_args(ap)
-    ap.add_argument("--expect", type=lambda s: int(s, 0), default=vc.DEVICE_8GB)
+    ap.add_argument("--expect", type=lambda s: int(s, 0), default=None, help="config dword 0 of a healthy card (default: 0x20c210de or 0x20b510de)")
     ap.add_argument("--wait", type=float, default=6.0, help="seconds to poll config space while the rail is held")
     a = ap.parse_args()
     vc.check_card(a.bdf)
@@ -29,7 +29,8 @@ def main() -> int:
         print(f"before: E1={e1:#06x} ({mode}), READ_VOUT {mv} mV, z: {card.cmd('z').strip()}")
         if e1 == vc.E1_GPU and mv < vc.HEALTHY_MV:
             print(f"the GPU is asking for {mv} mV: brown-out loop, as expected after a crash")
-        r = vc.park(card, a.bdf, a.expect, settle_s=0.2, extra_s=a.wait, log=print)
+        expect = a.expect if a.expect is not None else vc.ALLOWED_8GB_CFG_IDS
+        r = vc.park(card, a.bdf, expect, settle_s=0.2, extra_s=a.wait, log=print)
         e1, mv = vc.rail(card)
         print(f"after: E1={e1:#06x}, READ_VOUT {mv} mV, z: {card.cmd('z').strip()}")
     print(r.line())

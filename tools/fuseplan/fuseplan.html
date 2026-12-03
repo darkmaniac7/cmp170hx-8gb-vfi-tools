@@ -200,16 +200,49 @@ footer ul { padding-left: 20px; }
     '10gb': { id: '10gb', label: '10 GB', pci: '10de:2082', device: 0x2082, gibPerFbp: 4 }
   };
 
-  var GROUP_ORDER = ['compute', 'memory', 'pcie', 'nvlink', 'sys_pipe'];
+  var GROUP_ORDER = ['compute', 'memory', 'pcie', 'nvdec', 'nvjpg_ofa', 'sys_pipe', 'nvlink'];
+  var CORE_GROUPS = ['compute', 'memory', 'pcie'];
+  var EXTENDED_GROUPS = ['sys_pipe', 'nvdec', 'nvjpg_ofa'];
+  var RED_FF_GROUPS = ['speed_select', 'reconfig', 'nvlink', 'a100_devid'];
+  var RED_COL_GROUPS = ['col_ecc', 'col_row_remap', 'col_fp64', 'col_opengl'];
+  var RED_GROUPS = RED_FF_GROUPS.concat(RED_COL_GROUPS);
+  var ALL_GROUP_ORDER = ['compute', 'memory', 'pcie', 'nvdec', 'nvjpg_ofa', 'sys_pipe', 'speed_select', 'reconfig', 'nvlink', 'a100_devid'];
+  var DEVID_MIN_BLANK_ROWS = 12;
+  var ALLOWED_DEVID_TARGETS = [0x20b5, 0x20c2];
+  var COLUMN_ALLOWLIST = {
+    col_fp64:      { key: 'col_fp64',      name: 'OPT_SM_SPEED_SELECT_DP_CONTROL', rows: [6, 7],   bit: 27, deltaMask: 0x08000000 },
+    col_ecc:       { key: 'col_ecc',       name: 'OPT_ECC_EN',                     rows: [6, 7],   bit: 28, deltaMask: 0x10000000 },
+    col_row_remap: { key: 'col_row_remap', name: 'OPT_ROW_REMAPPER_EN',            rows: [48, 49], bit: 5,  deltaMask: 0x00000020 },
+    col_opengl:    { key: 'col_opengl',    name: 'OPT_OPENGL_EN',                  rows: [6, 7],   bit: 18, deltaMask: 0x00040000 }
+  };
+  var COLUMN_ORDER = ['col_fp64', 'col_ecc', 'col_row_remap', 'col_opengl'];
   var GROUPS = {
     compute: { id: 'compute', label: 'Compute', detail: 'TPC, PES and GPC disables', def: true },
     memory: { id: 'memory', label: 'Memory', detail: 'FBIO, FBPA, ROP_L2 and FBP disables', def: true },
     pcie: { id: 'pcie', label: 'PCIe link speed', def: true,
       detail: 'Gen3 speed (block 39 bit 9), MAGIC_D bit 25, BOOT_GEN3, BOOT_GEN23' },
-    nvlink: { id: 'nvlink', label: 'NVLink', def: false,
-      detail: 'Clearing these bits has not been shown to turn NVLink on. NVLink also needs board parts and bridges.' },
+    nvdec: { id: 'nvdec', label: 'NVDEC', def: false,
+      detail: 'Hardware video decode engines (chain 1 bits 139 to 143, block 8 bits 11 to 15; no defect register, requires media_keep_off.nvdec and media_sweep from a functional sweep)' },
+    nvjpg_ofa: { id: 'nvjpg_ofa', label: 'NVJPG / OFA', def: false,
+      detail: 'Hardware JPEG and optical flow pair (chain 1 bit 146 block 9 bit 2, bit 371 block 23 bit 3; no defect register, requires media_keep_off.nvjpg_ofa and media_sweep from a functional sweep)' },
     sys_pipe: { id: 'sys_pipe', label: 'SYS_PIPE', def: false,
-      detail: 'Clearing these bits has not been shown to turn the feature on.' }
+      detail: 'MIG system pipes (chain 1 bits 372 to 379, block 23 bits 4 to 11; targets OPT_SYS_PIPE_DEFECTIVE | final GPC_DISABLE)' },
+    nvlink: { id: 'nvlink', label: 'NVLink', def: false,
+      detail: 'CMP 170HX boards lack physical NVLink fingers; opt-in for full A100 parity or testing only.' },
+    speed_select: { id: 'speed_select', label: 'Speed Selects', def: false, red: true,
+      detail: 'Native compute speed selects (C2/O78 + C2/O79[7:0]); preserves die-private C2/O79[15:8].' },
+    reconfig: { id: 'reconfig', label: 'RECONFIG Clear', def: false, red: true,
+      detail: 'Clears non-zero OPT_TPC_GPC0..7_RECONFIG bytes across C1/O24..O28 dynamically.' },
+    a100_devid: { id: 'a100_devid', label: 'A100 DevID', def: false, red: true,
+      detail: 'Rebrands DEVIDA/DEVIDB to A100 80GB PCIe (0x20B5 / 0x20F5) or rolls back to 0x20C2.' },
+    col_ecc: { id: 'col_ecc', label: 'Column ECC Enable', def: false, red: true, column: true,
+      detail: 'One-shot column fuse OPT_ECC_EN (rows 6/7 bit 28; delta-only 0x10000000).' },
+    col_row_remap: { id: 'col_row_remap', label: 'Column Row Remapper', def: false, red: true, column: true,
+      detail: 'One-shot column fuse OPT_ROW_REMAPPER_EN (rows 48/49 bit 5; delta-only 0x00000020).' },
+    col_fp64: { id: 'col_fp64', label: 'Column FP64 Undo', def: false, red: true, column: true,
+      detail: 'One-shot column fuse OPT_SM_SPEED_SELECT_DP_CONTROL (rows 6/7 bit 27; delta-only 0x08000000).' },
+    col_opengl: { id: 'col_opengl', label: 'Column OpenGL Enable', def: false, red: true, column: true,
+      detail: 'One-shot column fuse OPT_OPENGL_EN (rows 6/7 bit 18; delta-only 0x00040000).' }
   };
   /* Within a group, this block is written last (the lab's order). */
   var LAST_BLOCK = { compute: '1:8', memory: '1:19' };
@@ -224,7 +257,9 @@ footer ul { padding-left: 20px; }
   var FIELDS = [
     Field('fbio_disable', 'OPT_FBIO_DISABLE', 1, 83, 24, 'memory', 'fbio_defective'),
     Field('fbpa_disable', 'OPT_FBPA_DISABLE', 1, 107, 24, 'memory', 'fbpa_defective'),
-    Field('gpc_disable', 'OPT_GPC_DISABLE', 1, 131, 8, 'compute', 'gpc_defective')
+    Field('gpc_disable', 'OPT_GPC_DISABLE', 1, 131, 8, 'compute', 'gpc_defective'),
+    Field('nvdec_disable', 'OPT_NVDEC_DISABLE', 1, 139, 5, 'nvdec', ''),
+    Field('nvjpg_ofa_bit146', 'OPT_NVJPG_OFA_BIT146', 1, 146, 1, 'nvjpg_ofa', '')
   ];
   (function () {
     for (var i = 0; i < TOTAL_GPC; i++) {
@@ -237,6 +272,7 @@ footer ul { padding-left: 20px; }
     Field('fbp_disable', 'OPT_FBP_DISABLE', 1, 307, 12, 'memory', 'fbp_defective'),
     Field('rop_l2_disable', 'OPT_ROP_L2_DISABLE', 1, 319, 24, 'memory', 'rop_l2_defective'),
     Field('nvlink_disable', 'OPT_NVLINK_DISABLE', 1, 368, 3, 'nvlink', 'nvlink_defective'),
+    Field('nvjpg_ofa_bit371', 'OPT_NVJPG_OFA_BIT371', 1, 371, 1, 'nvjpg_ofa', ''),
     Field('sys_pipe_disable', 'OPT_SYS_PIPE_DISABLE', 1, 372, 8, 'sys_pipe', 'sys_pipe_defective'),
     Field('disable_gen3_speed_bit9', 'OPT_DISABLE_GEN3_SPEED', 2, 39 * 16 + 9, 1, 'pcie', '',
       { reg: '0x820250', regBit: 0, loc: 'chain 2 block 39 bit 9' }),
@@ -253,13 +289,39 @@ footer ul { padding-left: 20px; }
     Field('keep_c2_609_16', 'chain 2 bits 609 to 624', 2, 609, 16, 'keep'),
     Field('keep_c2_b39_bit1', 'chain 2 block 39 bit 1', 2, 39 * 16 + 1, 1, 'keep')
   ];
+  var RED_FIELDS = [
+    Field('speed_select_o78', 'OPT_SM_SPEED_SELECT_O78', 2, 78 * 16, 16, 'speed_select', ''),
+    Field('speed_select_o79', 'OPT_SM_SPEED_SELECT_O79_LO', 2, 79 * 16, 8, 'speed_select', ''),
+    Field('reconfig_gpc0', 'OPT_TPC_GPC0_RECONFIG', 1, 392, 8, 'reconfig', ''),
+    Field('reconfig_gpc1', 'OPT_TPC_GPC1_RECONFIG', 1, 400, 8, 'reconfig', ''),
+    Field('reconfig_gpc2', 'OPT_TPC_GPC2_RECONFIG', 1, 408, 8, 'reconfig', ''),
+    Field('reconfig_gpc3', 'OPT_TPC_GPC3_RECONFIG', 1, 416, 8, 'reconfig', ''),
+    Field('reconfig_gpc4', 'OPT_TPC_GPC4_RECONFIG', 1, 424, 8, 'reconfig', ''),
+    Field('reconfig_gpc5', 'OPT_TPC_GPC5_RECONFIG', 1, 432, 8, 'reconfig', ''),
+    Field('reconfig_gpc6', 'OPT_TPC_GPC6_RECONFIG', 1, 440, 8, 'reconfig', ''),
+    Field('reconfig_gpc7', 'OPT_TPC_GPC7_RECONFIG', 1, 448, 8, 'reconfig', ''),
+    Field('pcie_devida', 'OPT_PCIE_DEVIDA', 2, 593, 16, 'a100_devid', ''),
+    Field('pcie_devidb', 'OPT_PCIE_DEVIDB', 2, 609, 16, 'a100_devid', '')
+  ];
   var BY_KEY = {};
   var BIT_OWNER = {};
+  var RED_BY_KEY = {};
+  var RED_BIT_OWNER = {};
   FIELDS.forEach(function (f) {
     BY_KEY[f.key] = f;
     for (var i = 0; i < f.width; i++) { BIT_OWNER[f.chain + ':' + (f.bit + i)] = { field: f, index: i }; }
   });
+  RED_FIELDS.forEach(function (f) {
+    RED_BY_KEY[f.key] = f;
+    for (var i = 0; i < f.width; i++) { RED_BIT_OWNER[f.chain + ':' + (f.bit + i)] = { field: f, index: i }; }
+  });
   var PCIE_KEYS = FIELDS.filter(function (f) { return f.group === 'pcie'; }).map(function (f) { return f.key; });
+  var REG_GROUP = {
+    OPT_SYS_PIPE_DISABLE: 'sys_pipe', OPT_SYS_PIPE_DEFECTIVE: 'sys_pipe', OPT_SYS_PIPE_STATUS: 'sys_pipe',
+    OPT_NVDEC_DISABLE: 'nvdec', OPT_NVDEC_STATUS: 'nvdec',
+    OPT_NVJPG_DISABLE: 'nvjpg_ofa', OPT_NVJPG_STATUS: 'nvjpg_ofa',
+    OPT_OFA_DISABLE: 'nvjpg_ofa', OPT_OFA_STATUS: 'nvjpg_ofa'
+  };
 
   /* ---------- small helpers ---------- */
 
@@ -492,6 +554,10 @@ footer ul { padding-left: 20px; }
     if (typeof obj.uuid === 'string') { card.ids.uuid = obj.uuid; }
     if (typeof obj.fingerprint === 'string') { card.ids.fingerprint = obj.fingerprint; }
     card.pcieLive = null;
+    card.mediaLive = null;
+    card.watched = null;
+    var ffTs = typeof obj.utc === 'string' ? obj.utc : (typeof obj.timestamp === 'string' ? obj.timestamp : null);
+    card.snapUtcMs = ffTs ? parseSnapUtcMs(ffTs) : null;
     return card;
   }
 
@@ -527,9 +593,10 @@ footer ul { padding-left: 20px; }
     var vendor = parseUInt(ident.vendor, 'identity.vendor');
     var device = parseUInt(ident.device, 'identity.device');
     if (vendor !== 0x10de) { throw FPError('sku', 'identity.vendor ' + pyHex(vendor) + ' is not NVIDIA (0x10de)'); }
-    if (device === SKUS['8gb'].device) { card.sku = '8gb'; } else if (device === SKUS['10gb'].device) { card.sku = '10gb'; } else {
-      throw FPError('sku', 'identity.device ' + pyHex(device) + ' is not a CMP 170HX (0x20c2 for 8 GB, 0x2082 for 10 GB)');
+    if (device === SKUS['8gb'].device || device === 0x20b5) { card.sku = '8gb'; } else if (device === SKUS['10gb'].device) { card.sku = '10gb'; } else {
+      throw FPError('sku', 'identity.device ' + pyHex(device) + ' is not a CMP 170HX (0x20c2 for 8 GB, 0x2082 for 10 GB) or A100 80GB rebrand (0x20b5)');
     }
+    card.pciDid = device;
     card.skuFromInput = true;
     var regs = obj.regs;
     if (!regs || typeof regs !== 'object') { throw FPError('shape', 'snapshot has no regs block'); }
@@ -556,11 +623,46 @@ footer ul { padding-left: 20px; }
     var tStatus = gpcList('tpc_status');
     var tFused = gpcList('tpc_disable');
     var tDef = gpcList('tpc_defective');
+    card.tpcReconfig = gpcList('tpc_reconfig');
+    card.devidaReg = reg('DEVIDA');
     for (var i = 0; i < TOTAL_GPC; i++) {
       put('tpc_gpc' + i + '_disable', tStatus ? tStatus[i] : undefined, tFused ? tFused[i] : undefined);
       if (tDef) { words['tpc_gpc' + i + '_defective'] = tDef[i]; }
     }
+    var sysDis = reg('OPT_SYS_PIPE_DISABLE');
+    var sysDef = reg('OPT_SYS_PIPE_DEFECTIVE');
+    var sysSt = reg('OPT_SYS_PIPE_STATUS');
+    if (sysDis !== undefined) { put('sys_pipe_disable', sysSt, sysDis); }
+    if (sysDef !== undefined) { words['sys_pipe_defective'] = sysDef; }
+    var mediaLive = {};
+    if (sysDis !== undefined || sysDef !== undefined || sysSt !== undefined) {
+      mediaLive.sys_pipe = { fused: sysDis, defective: sysDef, status: sysSt };
+    }
+    var nvdecDis = reg('OPT_NVDEC_DISABLE');
+    var nvdecSt = reg('OPT_NVDEC_STATUS');
+    if (nvdecDis !== undefined || nvdecSt !== undefined) {
+      mediaLive.nvdec = { fused: nvdecDis, status: nvdecSt };
+      if (nvdecDis !== undefined) { put('nvdec_disable', nvdecSt, nvdecDis); }
+    }
+    var nvjpgDis = reg('OPT_NVJPG_DISABLE');
+    var nvjpgSt = reg('OPT_NVJPG_STATUS');
+    var ofaDis = reg('OPT_OFA_DISABLE');
+    var ofaSt = reg('OPT_OFA_STATUS');
+    if (nvjpgDis !== undefined || nvjpgSt !== undefined || ofaDis !== undefined || ofaSt !== undefined) {
+      mediaLive.nvjpg_ofa = {
+        nvjpg_fused: nvjpgDis, nvjpg_status: nvjpgSt,
+        ofa_fused: ofaDis, ofa_status: ofaSt
+      };
+    }
+    var nvlinkDis = reg('OPT_NVLINK_DISABLE');
+    var nvlinkDef = reg('OPT_NVLINK_DEFECTIVE');
+    var nvlinkSt = reg('OPT_NVLINK_STATUS');
+    if (nvlinkDis !== undefined || nvlinkDef !== undefined || nvlinkSt !== undefined) {
+      mediaLive.nvlink = { fused: nvlinkDis, defective: nvlinkDef, status: nvlinkSt };
+    }
     card.words = words;
+    card.mediaLive = mediaLive;
+    card.watched = Array.isArray(obj.row_read_watch) ? obj.row_read_watch.slice() : null;
     var live = {};
     var haveLive = false;
     VFI_PCIE.forEach(function (m) {
@@ -600,7 +702,13 @@ footer ul { padding-left: 20px; }
     if (isInt(obj.sm_status_now) && isInt(obj.sm_ceiling_nondefective)) {
       card.snapCheck = { smNow: obj.sm_status_now, smCeiling: obj.sm_ceiling_nondefective };
     }
-    card.notes.push('NVLink and SYS_PIPE masks are not in a vfi_snap snapshot, so those groups cannot be planned from it.');
+    var vsTs = typeof obj.utc === 'string' ? obj.utc : (typeof obj.timestamp === 'string' ? obj.timestamp : null);
+    card.snapUtcMs = vsTs ? parseSnapUtcMs(vsTs) : null;
+    if (sysDis !== undefined && sysDef !== undefined && sysSt !== undefined) {
+      card.notes.push('NVLink is not planned from a vfi_snap snapshot.');
+    } else {
+      card.notes.push('NVLink and SYS_PIPE masks are not in a vfi_snap snapshot, so those groups cannot be planned from it.');
+    }
     return card;
   }
 
@@ -621,7 +729,8 @@ footer ul { padding-left: 20px; }
     }
     var rows = parseRowsText(t);
     return { format: 'rows', formatLabel: 'rows file', sku: null, skuFromInput: false, rows: rows, words: null,
-      pcieLive: null, notes: ['A rows file has no defective masks: this is a decoded view of the current FF records only, with no targets.'],
+      pcieLive: null, mediaLive: null, watched: null,
+      notes: ['A rows file has no defective masks: this is a decoded view of the current FF records only, with no targets.'],
       inputRefusals: [], ids: {} };
   }
 
@@ -758,50 +867,410 @@ footer ul { padding-left: 20px; }
 
   /* ---------- planning ---------- */
 
-  function normGroups(groups) {
+  function normGroups(groups, allowRed) {
     var g = {};
     GROUP_ORDER.forEach(function (id) {
       g[id] = groups && Object.prototype.hasOwnProperty.call(groups, id) ? !!groups[id] : GROUPS[id].def;
     });
+    if (allowRed) {
+      RED_GROUPS.forEach(function (id) {
+        g[id] = groups && Object.prototype.hasOwnProperty.call(groups, id) ? !!groups[id] : false;
+      });
+    }
     return g;
   }
 
-  /* Targets by ffcalc's rule: each floorsweep field's target is its defective word; the four PCIe fields go to 0. */
-  function resolveTargets(card, groups) {
+  function isDeniedColumnWrite(row, bit, deltaMask) {
+    if (!isInt(row) || !isInt(bit) || bit < 0 || bit > 31) { return true; }
+    if (row === 0 || row === 1 || (row >= 16 && row <= 47)) { return true; }
+    if ((row === 6 || row === 7) && (bit === 29 || (((deltaMask >>> 29) & 1) === 1))) { return true; }
+    if (deltaMask !== ((1 << bit) >>> 0)) { return true; }
+    return false;
+  }
+
+  function parseAllowRedGroups(opts, groups, card, refusals) {
+    var raw = opts.allow_red_groups !== undefined ? opts.allow_red_groups : opts.allowRedGroups;
+    var allowSet = {};
+    if (raw === true) {
+      RED_GROUPS.forEach(function (g) { if (groups[g]) { allowSet[g] = true; } });
+    } else if (Array.isArray(raw)) {
+      raw.forEach(function (g) {
+        if (RED_GROUPS.indexOf(g) < 0) {
+          refusals.push('allow_red_groups contains unknown red group: ' + String(g) + '.');
+        } else {
+          allowSet[g] = true;
+        }
+      });
+    } else if (raw !== undefined && raw !== null && raw !== false) {
+      refusals.push('allow_red_groups must be an array of red group names.');
+    }
+    var redSelected = RED_GROUPS.filter(function (g) {
+      if (!groups[g]) { return false; }
+      if (g === 'nvlink' && card.format !== 'vfi_snap' && !allowSet.nvlink) { return false; }
+      return true;
+    });
+    var redOnVfi = redSelected.filter(function (g) {
+      if (g === 'nvlink' && card.format === 'vfi_snap' && !(card.mediaLive && card.mediaLive.nvlink) && !allowSet.nvlink) {
+        return false;
+      }
+      return true;
+    });
+    if (redOnVfi.length) {
+      redOnVfi.forEach(function (g) {
+        if (!allowSet[g]) {
+          refusals.push('red group ' + g + ' requires explicit allow_red_groups authorization.');
+        }
+      });
+    }
+    return { allowSet: allowSet, redSelected: redOnVfi };
+  }
+
+  function parseDevidOptions(opts, groups, refusals) {
+    var hasTarget = opts.devid_target !== undefined || opts.devidTarget !== undefined;
+    var rawTarget = opts.devid_target !== undefined ? opts.devid_target : opts.devidTarget;
+    var target = 0x20b5;
+    if (hasTarget && rawTarget !== null && rawTarget !== '') {
+      try {
+        target = parseUInt(rawTarget, 'devid_target', 0xffff);
+      } catch (e) {
+        refusals.push('devid_target invalid: ' + e.message);
+        target = 0x20b5;
+      }
+      if (ALLOWED_DEVID_TARGETS.indexOf(target) < 0) {
+        refusals.push('devid_target ' + pyHex(target) + ' is not supported (only 0x20b5 or 0x20c2).');
+      }
+      if (!groups.a100_devid) {
+        refusals.push('devid_target is set without a100_devid selected.');
+      }
+    }
+    var includeDevidb = true;
+    if (opts.include_devidb === false || opts.includeDevidb === false) {
+      includeDevidb = false;
+    }
+    return { devidTarget: target, includeDevidb: includeDevidb };
+  }
+
+  var HEX64_LOWER_RE = /^[0-9a-f]{64}$/;
+  var UTC_ISO_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$/;
+  var SWEEP_UTC_FUTURE_SKEW_MS = 300 * 1000;
+  var SNAP_TS_RE = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,9}))?(Z|[+-]\d{2}:\d{2})$/;
+
+  function parseUtcIsoMs(s) {
+    if (typeof s !== 'string' || !UTC_ISO_RE.test(s)) { return null; }
+    var ms = Date.parse(s);
+    if (isNaN(ms)) { return null; }
+    if (new Date(ms).toISOString().slice(0, 19) + 'Z' !== s) { return null; }
+    return ms;
+  }
+
+  function isValidUtcIso(s) {
+    return parseUtcIsoMs(s) !== null;
+  }
+
+  function parseSnapUtcMs(s) {
+    if (typeof s !== 'string') { return null; }
+    var m = SNAP_TS_RE.exec(s.trim());
+    if (!m) { return null; }
+    var y = parseInt(m[1], 10), mo = parseInt(m[2], 10), d = parseInt(m[3], 10);
+    var hh = parseInt(m[4], 10), mm = parseInt(m[5], 10), ss = parseInt(m[6], 10);
+    var tz = m[8];
+    var offsetMs = 0;
+    if (tz !== 'Z') {
+      var sign = tz.charAt(0) === '+' ? 1 : -1;
+      var tzh = parseInt(tz.slice(1, 3), 10), tzm = parseInt(tz.slice(4, 6), 10);
+      if (tzh > 23 || tzm > 59) { return null; }
+      offsetMs = sign * (tzh * 3600 + tzm * 60) * 1000;
+    }
+    var utcMs = Date.UTC(y, mo - 1, d, hh, mm, ss);
+    var chk = new Date(utcMs);
+    if (chk.getUTCFullYear() !== y || chk.getUTCMonth() !== mo - 1 || chk.getUTCDate() !== d ||
+        chk.getUTCHours() !== hh || chk.getUTCMinutes() !== mm || chk.getUTCSeconds() !== ss) {
+      return null;
+    }
+    return utcMs - offsetMs;
+  }
+
+  function isCleanSingleLine(s) {
+    return typeof s === 'string' && s.trim().length > 0 && !/[\x00-\x1f\x7f]/.test(s);
+  }
+
+  function isValidDieId(s) {
+    if (typeof s !== 'string' || !HEX64_LOWER_RE.test(s)) { return false; }
+    if (s === '0000000000000000000000000000000000000000000000000000000000000000') { return false; }
+    for (var i = 0; i < 64; i += 8) {
+      if (s.slice(i, i + 8) === 'ffffffff') { return false; }
+    }
+    return true;
+  }
+
+  function dieIdFromRows(rows) {
+    if (!rows) { return null; }
+    var out = '';
+    for (var r = 8; r <= 15; r++) {
+      if (!rows.has(r)) { return null; }
+      var v = rows.get(r);
+      if (!isInt(v) || v < 0 || v > 0xffffffff) { return null; }
+      out += (v >>> 0).toString(16).padStart(8, '0');
+    }
+    return isValidDieId(out) ? out : null;
+  }
+
+  function parseMediaKeepOff(opts, groups, refusals) {
+    var hasRaw = opts.media_keep_off !== undefined || opts.mediaKeepOff !== undefined;
+    var raw = opts.media_keep_off !== undefined ? opts.media_keep_off : opts.mediaKeepOff;
+    var obj = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : null;
+    var out = {};
+    var anyMedia = !!(groups.nvdec || groups.nvjpg_ofa);
+    if (!anyMedia) {
+      if (hasRaw) {
+        refusals.push('media_keep_off is set without nvdec or nvjpg_ofa selected.');
+      }
+      return out;
+    }
+    if (obj) {
+      var allowed = [];
+      if (groups.nvdec) { allowed.push('nvdec'); }
+      if (groups.nvjpg_ofa) { allowed.push('nvjpg_ofa'); }
+      var extra = Object.keys(obj).filter(function (k) { return allowed.indexOf(k) < 0; }).sort();
+      if (extra.length) {
+        refusals.push('media_keep_off has unknown or unselected key(s): ' + extra.join(', ') + '.');
+      }
+    }
+    if (groups.nvdec) {
+      var nv = obj ? obj.nvdec : undefined;
+      if (!isInt(nv) || nv < 0 || nv > 0x1f) {
+        refusals.push('NVDEC requires an explicit integer media_keep_off.nvdec (0 to 31) from a volatile functional sweep; refusing to assume 0.');
+      } else {
+        out.nvdec = nv;
+      }
+    }
+    if (groups.nvjpg_ofa) {
+      var jo = obj ? obj.nvjpg_ofa : undefined;
+      if (!isInt(jo) || (jo !== 0 && jo !== 1)) {
+        refusals.push('NVJPG / OFA requires an explicit integer media_keep_off.nvjpg_ofa (0 or 1) from a volatile functional sweep; refusing to assume 0.');
+      } else {
+        out.nvjpg_ofa = jo;
+      }
+    }
+    return out;
+  }
+
+  function parseMediaSweep(opts, groups, mediaKeepOff, cardRows, refusals, snapUtcMs) {
+    var hasRaw = opts.media_sweep !== undefined || opts.mediaSweep !== undefined;
+    var raw = opts.media_sweep !== undefined ? opts.media_sweep : opts.mediaSweep;
+    var anyMedia = !!(groups.nvdec || groups.nvjpg_ofa);
+    if (!anyMedia) {
+      if (hasRaw) {
+        refusals.push('media_sweep is set without nvdec or nvjpg_ofa selected.');
+      }
+      return null;
+    }
+    var obj = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : null;
+    if (!obj) {
+      refusals.push('media_sweep is required for nvdec/nvjpg_ofa (object with die_id, snapshot_sha256, sha256, utc, tool, mode and matching mask keys from tools/burn/media_sweep.py).');
+      return null;
+    }
+    var allowed = ['die_id', 'mode', 'sha256', 'snapshot_sha256', 'tool', 'utc'];
+    if (obj.mode === 'log') { allowed.push('log_sha256'); }
+    else if (obj.mode === 'owner_attestation') { allowed.push('attested_card'); }
+    if (groups.nvdec) { allowed.push('nvdec_mask'); }
+    if (groups.nvjpg_ofa) { allowed.push('nvjpg_ofa'); }
+    var extra = Object.keys(obj).filter(function (k) {
+      return obj[k] !== undefined && allowed.indexOf(k) < 0;
+    }).sort();
+    if (extra.length) {
+      refusals.push('media_sweep has unknown or unselected key(s): ' + extra.join(', ') + '.');
+    }
+    var out = {};
+    var expectedDieId = dieIdFromRows(cardRows);
+    if (!expectedDieId) {
+      refusals.push('snapshot lacks valid fuse rows 8 to 15 needed to verify media_sweep.die_id from tools/burn/media_sweep.py.');
+    }
+    if (!isValidDieId(obj.die_id)) {
+      refusals.push('media_sweep.die_id must be a 64-character lowercase hex die ID (non-zero, no 0xffffffff word) from tools/burn/media_sweep.py.');
+    } else {
+      if (expectedDieId && obj.die_id !== expectedDieId) {
+        refusals.push('media_sweep.die_id does not match this card\'s die ID (fuse rows 8 to 15); re-run tools/burn/media_sweep.py on this card.');
+      }
+      out.die_id = obj.die_id;
+    }
+    if (typeof obj.snapshot_sha256 !== 'string' || !HEX64_LOWER_RE.test(obj.snapshot_sha256)) {
+      refusals.push('media_sweep.snapshot_sha256 must be a 64-character lowercase hex SHA-256 digest from tools/burn/media_sweep.py.');
+    } else {
+      out.snapshot_sha256 = obj.snapshot_sha256;
+    }
+    if (typeof obj.sha256 !== 'string' || !HEX64_LOWER_RE.test(obj.sha256)) {
+      refusals.push('media_sweep.sha256 must be a 64-character lowercase hex SHA-256 digest.');
+    } else {
+      out.sha256 = obj.sha256;
+    }
+    var sweepUtcMs = parseUtcIsoMs(obj.utc);
+    if (sweepUtcMs === null) {
+      refusals.push('media_sweep.utc must be a valid ISO-8601 UTC timestamp (YYYY-MM-DDTHH:MM:SSZ).');
+    } else {
+      var nowMs = (opts && typeof opts.nowUtcMs === 'number' && !isNaN(opts.nowUtcMs)) ? opts.nowUtcMs : Date.now();
+      if (sweepUtcMs > nowMs + SWEEP_UTC_FUTURE_SKEW_MS) {
+        refusals.push('media_sweep.utc is in the future (more than 300s ahead of current UTC time).');
+      }
+      var skipSnapUtc = !!(opts && (opts.allow_postburn_snap_sha || opts.allowPostburnSnapSha));
+      if (!skipSnapUtc && typeof snapUtcMs === 'number' && !isNaN(snapUtcMs) && sweepUtcMs < snapUtcMs) {
+        refusals.push('media_sweep.utc is earlier than the snapshot UTC timestamp; re-run tools/burn/media_sweep.py after taking the snapshot.');
+      }
+      out.utc = obj.utc;
+    }
+    if (!isCleanSingleLine(obj.tool)) {
+      refusals.push('media_sweep.tool must be a non-empty single-line string from tools/burn/media_sweep.py.');
+    } else {
+      out.tool = obj.tool.trim();
+    }
+    if (obj.mode === 'log') {
+      out.mode = 'log';
+      if (typeof obj.log_sha256 !== 'string' || !HEX64_LOWER_RE.test(obj.log_sha256)) {
+        refusals.push('media_sweep.log_sha256 must be a 64-character lowercase hex SHA-256 digest when mode is "log".');
+      } else {
+        out.log_sha256 = obj.log_sha256;
+      }
+    } else if (obj.mode === 'owner_attestation') {
+      out.mode = 'owner_attestation';
+      if (!isCleanSingleLine(obj.attested_card) || obj.attested_card !== obj.attested_card.trim()) {
+        refusals.push('media_sweep.attested_card must be a non-empty single-line string without surrounding whitespace when mode is "owner_attestation".');
+      } else {
+        out.attested_card = obj.attested_card;
+      }
+    } else {
+      refusals.push('media_sweep.mode must be "log" or "owner_attestation" (from tools/burn/media_sweep.py).');
+    }
+    if (groups.nvdec) {
+      var nm = obj.nvdec_mask;
+      if (!isInt(nm) || nm < 0 || nm > 0x1f) {
+        refusals.push('media_sweep.nvdec_mask must be an integer in 0 to 31.');
+      } else {
+        if (mediaKeepOff && mediaKeepOff.nvdec !== undefined && nm !== mediaKeepOff.nvdec) {
+          refusals.push('media_sweep.nvdec_mask (' + pyHex(nm) + ') does not match media_keep_off.nvdec (' + pyHex(mediaKeepOff.nvdec) + ').');
+        }
+        out.nvdec_mask = nm;
+      }
+    }
+    if (groups.nvjpg_ofa) {
+      var jo = obj.nvjpg_ofa;
+      if (!isInt(jo) || (jo !== 0 && jo !== 1)) {
+        refusals.push('media_sweep.nvjpg_ofa must be 0 or 1.');
+      } else {
+        if (mediaKeepOff && mediaKeepOff.nvjpg_ofa !== undefined && jo !== mediaKeepOff.nvjpg_ofa) {
+          refusals.push('media_sweep.nvjpg_ofa (' + jo + ') does not match media_keep_off.nvjpg_ofa (' + mediaKeepOff.nvjpg_ofa + ').');
+        }
+        out.nvjpg_ofa = jo;
+      }
+    }
+    return out;
+  }
+
+  function finalGpcDisableOf(card, groups, current) {
+    var w = card.words || {};
+    if (groups.compute) {
+      var gd = wordOr(w, 'gpc_defective');
+      return gd !== undefined ? (gd & 0xff) : 0;
+    }
+    if (current && current.gpc_disable !== undefined) {
+      return current.gpc_disable & 0xff;
+    }
+    var gl = liveWord(w, 'gpc_disable');
+    return gl !== undefined ? (gl & 0xff) : 0;
+  }
+
+  /* Targets by ffcalc's rule: floorsweep fields target their defective word, SYS_PIPE ORs final GPC_DISABLE, PCIe goes to 0, media uses media_keep_off. */
+  function resolveTargets(card, groups, current, mediaKeepOff) {
     var targets = {};
     var missing = [];
     var w = card.words || {};
+    var ml = card.mediaLive || {};
+    var mko = mediaKeepOff || {};
     FIELDS.forEach(function (f) {
       if (!groups[f.group]) { return; }
       if (f.group === 'pcie') { targets[f.key] = 0; return; }
+      if (f.group === 'nvdec') {
+        if (card.format !== 'vfi_snap') {
+          missing.push('OPT_NVDEC_DISABLE', 'OPT_NVDEC_STATUS');
+          return;
+        }
+        var nv = ml.nvdec || {};
+        if (nv.fused === undefined) { missing.push('OPT_NVDEC_DISABLE'); }
+        if (nv.status === undefined) { missing.push('OPT_NVDEC_STATUS'); }
+        if (nv.fused !== undefined && nv.status !== undefined && mko.nvdec !== undefined) {
+          targets[f.key] = mko.nvdec;
+        }
+        return;
+      }
+      if (f.group === 'nvjpg_ofa') {
+        var jo = ml.nvjpg_ofa || {};
+        if (f.key === 'nvjpg_ofa_bit146') {
+          if (card.format !== 'vfi_snap') {
+            missing.push('OPT_NVJPG_DISABLE', 'OPT_NVJPG_STATUS', 'OPT_OFA_DISABLE', 'OPT_OFA_STATUS');
+            return;
+          }
+          if (jo.nvjpg_fused === undefined) { missing.push('OPT_NVJPG_DISABLE'); }
+          if (jo.nvjpg_status === undefined) { missing.push('OPT_NVJPG_STATUS'); }
+          if (jo.ofa_fused === undefined) { missing.push('OPT_OFA_DISABLE'); }
+          if (jo.ofa_status === undefined) { missing.push('OPT_OFA_STATUS'); }
+        }
+        if (card.format === 'vfi_snap' && jo.nvjpg_fused !== undefined && jo.nvjpg_status !== undefined &&
+            jo.ofa_fused !== undefined && jo.ofa_status !== undefined && mko.nvjpg_ofa !== undefined) {
+          targets[f.key] = mko.nvjpg_ofa;
+        }
+        return;
+      }
+      if (f.group === 'sys_pipe' && card.format === 'vfi_snap') {
+        var sp = ml.sys_pipe || {};
+        if (sp.fused === undefined) { missing.push('OPT_SYS_PIPE_DISABLE'); }
+        if (sp.defective === undefined) { missing.push('OPT_SYS_PIPE_DEFECTIVE'); }
+        if (sp.status === undefined) { missing.push('OPT_SYS_PIPE_STATUS'); }
+        if (sp.fused !== undefined && sp.defective !== undefined && sp.status !== undefined) {
+          targets[f.key] = (sp.defective | finalGpcDisableOf(card, groups, current)) & 0xff;
+        }
+        return;
+      }
+      if (f.group === 'nvlink' && card.format === 'vfi_snap') {
+        var nl = ml.nvlink || {};
+        if (nl.defective !== undefined && nl.fused !== undefined && nl.status !== undefined) {
+          targets[f.key] = nl.defective & 0x7;
+          return;
+        }
+      }
       var def = wordOr(w, f.defectKey);
       var cur = wordOr(w, f.key);
       if (def === undefined) { missing.push(f.defectKey); }
       if (cur === undefined) { missing.push(f.key); }
-      if (def !== undefined) { targets[f.key] = def; }
+      if (def !== undefined) {
+        targets[f.key] = f.key === 'sys_pipe_disable'
+          ? ((def | finalGpcDisableOf(card, groups, current)) & 0xff)
+          : def;
+      }
     });
     return { targets: targets, missing: missing };
   }
 
-  function ownerOf(chain, bitIndex) { return BIT_OWNER[chain + ':' + bitIndex] || null; }
+  function ownerOf(chain, bitIndex, includeRed) {
+    var k = chain + ':' + bitIndex;
+    return BIT_OWNER[k] || (includeRed ? (RED_BIT_OWNER[k] || null) : null);
+  }
 
-  function describeChanges(chain, block, oldV, newV) {
+  function describeChanges(chain, block, oldV, newV, includeRed) {
     var out = [];
     for (var b = 0; b < 16; b++) {
       var o = (oldV >>> b) & 1;
       var n = (newV >>> b) & 1;
       if (o === n) { continue; }
-      var own = ownerOf(chain, block * 16 + b);
+      var own = ownerOf(chain, block * 16 + b, includeRed);
       out.push({ bit: b, from: o, to: n, field: own ? own.field.key : null, fieldName: own ? own.field.name : null,
         fieldBit: own ? own.index : null, group: own ? own.field.group : null });
     }
     return out;
   }
 
-  function orderBlocks(changed) {
+  function orderBlocks(changed, groupOrder) {
     var seq = [];
     var placed = {};
-    GROUP_ORDER.forEach(function (g) {
+    (groupOrder || GROUP_ORDER).forEach(function (g) {
       var inG = changed.filter(function (c) { return c.groups.indexOf(g) >= 0; });
       inG.sort(function (x, y) { return x.chain - y.chain || x.block - y.block; });
       var last = LAST_BLOCK[g];
@@ -828,11 +1297,12 @@ footer ul { padding-left: 20px; }
       ' set (its earlier position), with all of those changes; the later set does not repeat it.';
   }
 
-  function checkLive(card, current, blocks, refusals, warnings, info) {
+  function checkLive(card, groups, current, blocks, refusals, warnings, info) {
     var w = card.words;
     if (w) {
       FIELDS.forEach(function (f) {
         if (f.group === 'pcie') { return; }
+        if (card.format === 'vfi_snap' && EXTENDED_GROUPS.indexOf(f.group) >= 0 && !groups[f.group]) { return; }
         var live = liveWord(w, f.key);
         if (live === undefined) { return; }
         if (live > fieldMask(f.width)) {
@@ -874,8 +1344,12 @@ footer ul { padding-left: 20px; }
   function checkDefective(card, groups, targets, current, refusals, warnings) {
     var w = card.words || {};
     FIELDS.forEach(function (f) {
-      if (!groups[f.group] || f.group === 'pcie' || targets[f.key] === undefined) { return; }
+      if (!groups[f.group] || !f.defectKey || targets[f.key] === undefined) { return; }
       var def = w[f.defectKey];
+      if (def === undefined && f.key === 'nvlink_disable' && card.mediaLive && card.mediaLive.nvlink) {
+        def = card.mediaLive.nvlink.defective;
+      }
+      if (def === undefined) { return; }
       var tgt = targets[f.key];
       var cur = current[f.key];
       if (def > fieldMask(f.width)) {
@@ -935,8 +1409,325 @@ footer ul { padding-left: 20px; }
     }
   }
 
+  function checkGreenComplete(card, groups, current, refusals) {
+    var anyExt = EXTENDED_GROUPS.some(function (g) { return groups[g]; });
+    if (!anyExt) { return; }
+    var coreSelected = CORE_GROUPS.filter(function (g) { return groups[g]; });
+    if (coreSelected.length) {
+      refusals.push('extended groups must be planned in a separate pass after Green is verified cold (uncheck core groups compute/memory/pcie)');
+    }
+    var w = card.words || {};
+    FIELDS.forEach(function (f) {
+      if (CORE_GROUPS.indexOf(f.group) < 0) { return; }
+      var greenTarget;
+      if (f.group === 'pcie') {
+        greenTarget = 0;
+      } else {
+        var def = wordOr(w, f.defectKey);
+        if (def === undefined) {
+          refusals.push('extended groups need a completed Green burn verified cold: snapshot lacks ' + f.defectKey + ' for ' + f.key);
+          return;
+        }
+        if (def > fieldMask(f.width)) {
+          refusals.push(f.defectKey + ' reads ' + pyHex(def) + ', wider than the ' + f.width + '-bit ' + f.name + ' field.');
+          return;
+        }
+        greenTarget = (def & fieldMask(f.width)) >>> 0;
+      }
+      if (current[f.key] !== greenTarget) {
+        refusals.push('extended groups need a completed Green burn verified cold: ' +
+          f.key + ' is ' + pyHex(current[f.key]) + ', Green target ' + pyHex(greenTarget));
+      }
+    });
+  }
+
+  function checkWatched(card, label, reqRegs, refusals) {
+    if (card.format !== 'vfi_snap') { return; }
+    if (!Array.isArray(card.watched)) {
+      refusals.push(label + ': snapshot lacks row_read_watch, so stability of ' + reqRegs.join(', ') +
+        ' during the row read is not proved. Re-capture with current vfi_snap.py --rows --ext.');
+      return;
+    }
+    var unwatched = reqRegs.filter(function (r) { return card.watched.indexOf(r) < 0; });
+    if (unwatched.length) {
+      refusals.push(label + ': row_read_watch does not include ' + unwatched.join(', ') +
+        '. Re-capture with current vfi_snap.py --rows --ext.');
+    }
+  }
+
+  function checkExtended(card, groups, targets, current, refusals, warnings, info, mediaKeepOff) {
+    var mko = mediaKeepOff || {};
+    if (card.format !== 'vfi_snap') { return; }
+    var ml = card.mediaLive || {};
+    if (groups.sys_pipe) {
+      checkWatched(card, 'SYS_PIPE', ['OPT_SYS_PIPE_DISABLE', 'OPT_SYS_PIPE_DEFECTIVE', 'OPT_SYS_PIPE_STATUS'], refusals);
+      var sp = ml.sys_pipe;
+      if (sp && sp.fused !== undefined && sp.defective !== undefined && sp.status !== undefined) {
+        if (sp.status > 0xff) {
+          refusals.push('OPT_SYS_PIPE_STATUS reads ' + pyHex(sp.status) + ', outside the 8-bit SYS_PIPE field.');
+        } else if (sp.fused <= 0xff && sp.status !== sp.fused) {
+          refusals.push('OPT_SYS_PIPE_STATUS (' + pyHex(sp.status) + ') differs from OPT_SYS_PIPE_DISABLE (' +
+            pyHex(sp.fused) + '): live status and disable disagree.');
+        }
+        if (sp.defective <= 0xff && sp.fused <= 0xff && andNot(sp.defective, sp.fused) !== 0) {
+          refusals.push('OPT_SYS_PIPE_DEFECTIVE (' + pyHex(sp.defective) + ') marks pipes defective that OPT_SYS_PIPE_DISABLE (' +
+            pyHex(sp.fused) + ') leaves enabled.');
+        }
+      }
+    }
+    if (groups.nvdec) {
+      checkWatched(card, 'NVDEC', ['OPT_NVDEC_DISABLE', 'OPT_NVDEC_STATUS'], refusals);
+      var nv = ml.nvdec;
+      if (nv && nv.fused !== undefined && nv.status !== undefined) {
+        if (nv.status > 0x1f) {
+          refusals.push('OPT_NVDEC_STATUS reads ' + pyHex(nv.status) + ', outside the 5-bit NVDEC field.');
+        } else if (nv.fused <= 0x1f && nv.status !== nv.fused) {
+          refusals.push('OPT_NVDEC_STATUS (' + pyHex(nv.status) + ') differs from OPT_NVDEC_DISABLE (' +
+            pyHex(nv.fused) + '): live status and disable disagree.');
+        }
+        if (nv.fused === 0x1f) {
+          warnings.push('NVDEC: OPT_NVDEC_DISABLE is 0x1f (all 5 engines disabled), so OPT_NVDEC_STATUS == OPT_NVDEC_DISABLE is a consistency check only and cannot read hardware defects before burning; media_keep_off.nvdec (' +
+            (mko.nvdec !== undefined ? 'set; value not shown' : 'unset') + ') must come from a volatile functional sweep.');
+        }
+      }
+    }
+    if (groups.nvjpg_ofa) {
+      checkWatched(card, 'NVJPG / OFA',
+        ['OPT_NVJPG_DISABLE', 'OPT_NVJPG_STATUS', 'OPT_OFA_DISABLE', 'OPT_OFA_STATUS'], refusals);
+      var jo = ml.nvjpg_ofa;
+      if (jo && jo.nvjpg_fused !== undefined && jo.nvjpg_status !== undefined &&
+          jo.ofa_fused !== undefined && jo.ofa_status !== undefined) {
+        var badRange = false;
+        if (jo.nvjpg_fused > 1) { refusals.push('OPT_NVJPG_DISABLE reads ' + pyHex(jo.nvjpg_fused) + ', outside the 1-bit field.'); badRange = true; }
+        if (jo.nvjpg_status > 1) { refusals.push('OPT_NVJPG_STATUS reads ' + pyHex(jo.nvjpg_status) + ', outside the 1-bit field.'); badRange = true; }
+        if (jo.ofa_fused > 1) { refusals.push('OPT_OFA_DISABLE reads ' + pyHex(jo.ofa_fused) + ', outside the 1-bit field.'); badRange = true; }
+        if (jo.ofa_status > 1) { refusals.push('OPT_OFA_STATUS reads ' + pyHex(jo.ofa_status) + ', outside the 1-bit field.'); badRange = true; }
+        if (!badRange) {
+          if (jo.nvjpg_status !== jo.nvjpg_fused) {
+            refusals.push('OPT_NVJPG_STATUS (' + pyHex(jo.nvjpg_status) + ') differs from OPT_NVJPG_DISABLE (' +
+              pyHex(jo.nvjpg_fused) + '): live status and disable disagree.');
+          }
+          if (jo.ofa_status !== jo.ofa_fused) {
+            refusals.push('OPT_OFA_STATUS (' + pyHex(jo.ofa_status) + ') differs from OPT_OFA_DISABLE (' +
+              pyHex(jo.ofa_fused) + '): live status and disable disagree.');
+          }
+          info.checked.push('nvjpg_ofa_bit146', 'nvjpg_ofa_bit371');
+          var repPair = [current.nvjpg_ofa_bit146, current.nvjpg_ofa_bit371].sort().join(',');
+          var livePair = [jo.nvjpg_fused, jo.ofa_fused].sort().join(',');
+          if (repPair !== livePair) {
+            refusals.push('NVJPG / OFA: live disable pair [' + jo.nvjpg_fused + ', ' + jo.ofa_fused +
+              '] does not match replayed FF bits [bit146=' + current.nvjpg_ofa_bit146 +
+              ', bit371=' + current.nvjpg_ofa_bit371 + '].');
+          }
+          if (jo.nvjpg_fused === 1 || jo.ofa_fused === 1) {
+            warnings.push('NVJPG / OFA: OPT_NVJPG_DISABLE or OPT_OFA_DISABLE is 1, so OPT_*_STATUS == OPT_*_DISABLE is a consistency check only and cannot read hardware defects before burning; media_keep_off.nvjpg_ofa (' +
+              (mko.nvjpg_ofa !== undefined ? 'set; value not shown' : 'unset') + ') must come from a volatile functional sweep.');
+          }
+        }
+      }
+    }
+    if (groups.sys_pipe || groups.nvjpg_ofa) {
+      var nvlinkRegs = ['OPT_NVLINK_DISABLE', 'OPT_NVLINK_DEFECTIVE', 'OPT_NVLINK_STATUS'];
+      var nl = ml.nvlink || {};
+      var missNl = [];
+      if (nl.fused === undefined) { missNl.push('OPT_NVLINK_DISABLE'); }
+      if (nl.defective === undefined) { missNl.push('OPT_NVLINK_DEFECTIVE'); }
+      if (nl.status === undefined) { missNl.push('OPT_NVLINK_STATUS'); }
+      if (missNl.length) {
+        refusals.push('Block 23 (NVLink keep bits): snapshot lacks ' + missNl.join(', ') +
+          '. Re-capture with current vfi_snap.py --rows --ext.');
+      }
+      checkWatched(card, 'Block 23 (NVLink keep bits)', nvlinkRegs, refusals);
+      if (!missNl.length) {
+        var badNl = false;
+        if (nl.fused > 0x7) { refusals.push('OPT_NVLINK_DISABLE reads ' + pyHex(nl.fused) + ', outside the 3-bit NVLink field.'); badNl = true; }
+        if (nl.defective > 0x7) { refusals.push('OPT_NVLINK_DEFECTIVE reads ' + pyHex(nl.defective) + ', outside the 3-bit NVLink field.'); badNl = true; }
+        if (nl.status > 0x7) { refusals.push('OPT_NVLINK_STATUS reads ' + pyHex(nl.status) + ', outside the 3-bit NVLink field.'); badNl = true; }
+        if (!badNl) {
+          info.checked.push('nvlink_disable');
+          if (nl.fused !== current.nvlink_disable) {
+            refusals.push('OPT_NVLINK_DISABLE: the card reports ' + pyHex(nl.fused) +
+              ' but the FF rows replay bits 368 to 370 to ' + pyHex(current.nvlink_disable) +
+              '. Block 23 cannot be rewritten safely.');
+          }
+        }
+      }
+    }
+    if (groups.nvlink && !(groups.sys_pipe || groups.nvjpg_ofa)) {
+      var nvlinkRegs2 = ['OPT_NVLINK_DISABLE', 'OPT_NVLINK_DEFECTIVE', 'OPT_NVLINK_STATUS'];
+      var nl2 = ml.nvlink || {};
+      var missNl2 = [];
+      if (nl2.fused === undefined) { missNl2.push('OPT_NVLINK_DISABLE'); }
+      if (nl2.defective === undefined) { missNl2.push('OPT_NVLINK_DEFECTIVE'); }
+      if (nl2.status === undefined) { missNl2.push('OPT_NVLINK_STATUS'); }
+      if (missNl2.length) {
+        refusals.push('NVLink: snapshot lacks ' + missNl2.join(', ') +
+          '. Re-capture with current vfi_snap.py --rows --ext.');
+      }
+      checkWatched(card, 'NVLink', nvlinkRegs2, refusals);
+      if (!missNl2.length) {
+        if (nl2.fused > 0x7) { refusals.push('OPT_NVLINK_DISABLE reads ' + pyHex(nl2.fused) + ', outside the 3-bit NVLink field.'); }
+        else if (nl2.defective > 0x7) { refusals.push('OPT_NVLINK_DEFECTIVE reads ' + pyHex(nl2.defective) + ', outside the 3-bit NVLink field.'); }
+        else if (nl2.status > 0x7) { refusals.push('OPT_NVLINK_STATUS reads ' + pyHex(nl2.status) + ', outside the 3-bit NVLink field.'); }
+        else if (nl2.fused !== current.nvlink_disable) {
+          refusals.push('OPT_NVLINK_DISABLE: the card reports ' + pyHex(nl2.fused) +
+            ' but the FF rows replay bits 368 to 370 to ' + pyHex(current.nvlink_disable) + '.');
+        }
+      }
+    }
+  }
+
+  function resolveAndCheckRed(card, groups, redSelected, base, current, devidOpts, targets, refusals, warnings) {
+    if (!redSelected.length) { return { columnWrites: [], redCurrent: {} }; }
+    var coreSelected = CORE_GROUPS.filter(function (g) { return groups[g]; });
+    if (coreSelected.length) {
+      refusals.push('Red groups must be planned in a separate pass after Green is verified cold (uncheck core groups compute/memory/pcie).');
+    }
+    var w = card.words || {};
+    FIELDS.forEach(function (f) {
+      if (CORE_GROUPS.indexOf(f.group) < 0) { return; }
+      var greenTarget;
+      if (f.group === 'pcie') {
+        greenTarget = 0;
+      } else {
+        var def = wordOr(w, f.defectKey);
+        if (def === undefined) {
+          refusals.push('Red groups require a completed Green burn verified cold: snapshot lacks ' + f.defectKey + '.');
+          return;
+        }
+        greenTarget = (def & fieldMask(f.width)) >>> 0;
+      }
+      if (current[f.key] !== greenTarget) {
+        refusals.push('Red groups require a completed Green burn verified cold: ' +
+          f.key + ' is ' + pyHex(current[f.key]) + ', Green target ' + pyHex(greenTarget) + '.');
+      }
+    });
+
+    var redCurrent = decodeAll(base, RED_FIELDS);
+    if (groups.nvlink) {
+      warnings.push('NVLink: CMP 170HX boards lack physical NVLink fingers; clearing OPT_NVLINK_DISABLE is opt-in for full A100 parity or testing.');
+    }
+
+    var o78Has = hasBlock(base, 2, 78);
+    var o79Has = hasBlock(base, 2, 79);
+    var oldO78 = getBlock(base, 2, 78);
+    var oldO79 = getBlock(base, 2, 79);
+    var speedAlreadyCleared = o78Has && o79Has && oldO78 === 0x0000 && (oldO79 & 0xff) === 0x00;
+
+    if (groups.speed_select) {
+      if (!o78Has || !o79Has) {
+        refusals.push('speed_select: snapshot FF replay lacks C2/O78 or C2/O79; cannot safely clear speed selects.');
+      } else if (speedAlreadyCleared) {
+        targets.speed_select_o78 = 0x0000;
+        targets.speed_select_o79 = 0x00;
+      } else if (oldO78 !== 0xdb6d || (oldO79 & 0xff) !== 0xb6) {
+        refusals.push('speed_select: expected C2/O78=0xdb6d and C2/O79[7:0]=0xb6 (or already cleared 0x0000/0x00); got C2/O78=' +
+          hex(oldO78, 4) + ', C2/O79=' + hex(oldO79, 4) + '.');
+      } else {
+        targets.speed_select_o78 = 0x0000;
+        targets.speed_select_o79 = 0x00;
+      }
+    }
+
+    var reconfigAllZero = true;
+    for (var rg = 0; rg < TOTAL_GPC; rg++) {
+      var rkey = 'reconfig_gpc' + rg;
+      if (redCurrent[rkey] !== 0) { reconfigAllZero = false; }
+      if (groups.reconfig) {
+        if (card.tpcReconfig) {
+          var liveRc = card.tpcReconfig[rg];
+          if (liveRc > 0xff) {
+            refusals.push('OPT_TPC_GPC' + rg + '_RECONFIG reads ' + pyHex(liveRc) + ', outside the 8-bit field.');
+          } else if (liveRc !== redCurrent[rkey]) {
+            refusals.push('OPT_TPC_GPC' + rg + '_RECONFIG: card reports ' + pyHex(liveRc) +
+              ' but FF rows replay to ' + pyHex(redCurrent[rkey]) + '.');
+          }
+        }
+        targets[rkey] = 0x00;
+      }
+    }
+
+    if (groups.a100_devid) {
+      if (!hasBlock(base, 2, 37) || !hasBlock(base, 2, 38)) {
+        refusals.push('a100_devid: snapshot FF replay lacks C2/O37 or C2/O38.');
+      }
+      if (card.devidaReg !== undefined && (card.devidaReg & 0xffff) !== redCurrent.pcie_devida) {
+        refusals.push('OPT_PCIE_DEVIDA: card reports ' + pyHex(card.devidaReg & 0xffff) +
+          ' but FF rows replay to ' + pyHex(redCurrent.pcie_devida) + '.');
+      }
+      if (devidOpts.devidTarget === 0x20b5) {
+        if (!speedAlreadyCleared && !groups.speed_select) {
+          refusals.push('a100_devid (0x20b5): speed_select (C2/O78-79) must already be cleared on the card or selected in the same plan.');
+        }
+        if (!reconfigAllZero && !groups.reconfig) {
+          refusals.push('a100_devid (0x20b5): reconfig (C1/O24..O28) must already be cleared on the card or selected in the same plan.');
+        }
+        targets.pcie_devida = 0x20b5;
+        targets.pcie_devidb = devidOpts.includeDevidb ? 0x20f5 : redCurrent.pcie_devidb;
+      } else if (devidOpts.devidTarget === 0x20c2) {
+        if (redCurrent.pcie_devida !== 0x20b5 && card.pciDid !== 0x20b5) {
+          refusals.push('a100_devid rollback (0x20c2): card DEVIDA is ' + pyHex(redCurrent.pcie_devida) + ', not 0x20b5.');
+        }
+        targets.pcie_devida = 0x20c2;
+        targets.pcie_devidb = devidOpts.includeDevidb ? 0x20c2 : redCurrent.pcie_devidb;
+      }
+    }
+
+    var columnWrites = [];
+    var colSelected = COLUMN_ORDER.filter(function (g) { return groups[g]; });
+    if (colSelected.length) {
+      var needRows = [6, 7, 48, 49];
+      var missRows = needRows.filter(function (r) { return !card.rows || !card.rows.has(r); });
+      if (missRows.length) {
+        refusals.push('column fuses require full 512-row cold snapshot (missing rows ' + missRows.join(', ') + ').');
+      } else {
+        var r6 = card.rows.get(6) >>> 0;
+        var r7 = card.rows.get(7) >>> 0;
+        if (groups.col_ecc && (((r6 | r7) >>> 29) & 1) !== 0) {
+          refusals.push('col_ecc refused: OPT_ECC_EN_CONTROL (r6/r7 bit 29) is already set; hardware ECC is permanently locked out on this die.');
+        }
+        if (groups.col_fp64) {
+          if ((((r6 & r7) >>> 26) & 1) === 0) {
+            refusals.push('col_fp64 refused: OPT_SM_SPEED_SELECT_DP (r6/r7 bit 26) is not set on both rows.');
+          }
+          if ((((r6 ^ r7) >>> 27) & 1) !== 0) {
+            refusals.push('col_fp64 refused: OPT_SM_SPEED_SELECT_DP_CONTROL (r6/r7 bit 27) is asymmetric across rows 6 and 7.');
+          }
+        }
+        if (groups.col_opengl && (((r6 | r7) >>> 19) & 1) !== 0) {
+          refusals.push('col_opengl refused: OPT_OPENGL_EN_CONTROL (r6/r7 bit 19) is already set.');
+        }
+        var simRow = {};
+        needRows.forEach(function (r) { simRow[r] = card.rows.get(r) >>> 0; });
+        colSelected.forEach(function (g) {
+          var spec = COLUMN_ALLOWLIST[g];
+          spec.rows.forEach(function (r) {
+            if (isDeniedColumnWrite(r, spec.bit, spec.deltaMask)) {
+              refusals.push('column fuse write on row ' + r + ' bit ' + spec.bit + ' is denied by static safety rules.');
+              return;
+            }
+            var beforeV = simRow[r] >>> 0;
+            if (((beforeV >>> spec.bit) & 1) === 1) { return; }
+            var afterV = (beforeV | spec.deltaMask) >>> 0;
+            columnWrites.push({
+              group: g,
+              name: spec.name,
+              row: r,
+              bit: spec.bit,
+              delta_mask: hex(spec.deltaMask, 8),
+              before: hex(beforeV, 8),
+              after: hex(afterV, 8)
+            });
+            simRow[r] = afterV;
+          });
+        });
+      }
+    }
+    return { columnWrites: columnWrites, redCurrent: redCurrent };
+  }
+
   /* The plan's own simulation: replay existing rows plus the plan and check every rule. */
-  function simulatePlan(rows, records, targets, selectedKeys) {
+  function simulatePlan(rows, records, targets, selectedKeys, includeRed) {
     var errors = [];
     var warnings = [];
     var checks = 0;
@@ -998,9 +1789,16 @@ footer ul { padding-left: 20px; }
         var cb = allKeys[k];
         if (getBlock(rep.blocks, cb[0], cb[1]) !== getBlock(after, cb[0], cb[1])) { fail('Chain ' + cb[0] + ' block ' + cb[1] + ': replaying the rows gives a different value than applying the plan.'); }
       });
-      var before = decodeAll(base.blocks, FIELDS.concat(KEEP_FIELDS));
-      var now = decodeAll(rep.blocks, FIELDS.concat(KEEP_FIELDS));
-      FIELDS.concat(KEEP_FIELDS).forEach(function (f) {
+      var simKeep = KEEP_FIELDS.filter(function (f) {
+        if (!includeRed) { return true; }
+        if (f.key === 'keep_c2_593_16' && selectedKeys.indexOf('pcie_devida') >= 0) { return false; }
+        if (f.key === 'keep_c2_609_16' && selectedKeys.indexOf('pcie_devidb') >= 0) { return false; }
+        return true;
+      });
+      var simFields = (includeRed ? FIELDS.concat(RED_FIELDS) : FIELDS).concat(simKeep);
+      var before = decodeAll(base.blocks, simFields);
+      var now = decodeAll(rep.blocks, simFields);
+      simFields.forEach(function (f) {
         checks++;
         if (selectedKeys.indexOf(f.key) >= 0) {
           if (now[f.key] !== targets[f.key]) { fail(f.name + ': after the plan it decodes to ' + pyHex(now[f.key]) + ', target ' + pyHex(targets[f.key]) + '.'); }
@@ -1008,12 +1806,19 @@ footer ul { padding-left: 20px; }
           fail(f.name + ': changed from ' + pyHex(before[f.key]) + ' to ' + pyHex(now[f.key]) + ' but it is not a planned field.');
         }
       });
+      if (selectedKeys.indexOf('sys_pipe_disable') >= 0) {
+        checks++;
+        if ((now.sys_pipe_disable & now.gpc_disable) !== now.gpc_disable) {
+          fail('OPT_SYS_PIPE_DISABLE: replayed value ' + pyHex(now.sys_pipe_disable) +
+            ' enables a pipe whose GPC is disabled (OPT_GPC_DISABLE ' + pyHex(now.gpc_disable) + ').');
+        }
+      }
       checks++;
       var magicDelta = (magicFromBlocks(base.blocks) ^ magicFromBlocks(rep.blocks)) >>> 0;
       var allowed = selectedKeys.indexOf('pcie_magic_gen4_dis') >= 0 ? (1 << 25) : 0;
       if (andNot(magicDelta, allowed)) { fail('PCIE_MAGIC_BITS_D would change outside bit 25.'); }
       records.forEach(function (rec) {
-        describeChanges(rec.chain, rec.block, rec.oldValue, rec.newValue).forEach(function (c) {
+        describeChanges(rec.chain, rec.block, rec.oldValue, rec.newValue, includeRed).forEach(function (c) {
           checks++;
           if (!c.field || selectedKeys.indexOf(c.field) < 0) { fail('row ' + rec.row + ': bit ' + c.bit + ' of chain ' + rec.chain + ' block ' + rec.block + ' changes but belongs to no planned field.'); }
         });
@@ -1029,7 +1834,9 @@ footer ul { padding-left: 20px; }
 
   function run(text, opts) {
     opts = opts || {};
-    var report = { ok: true, errors: [], refusals: [], warnings: [], notes: [], card: null, sku: null, groups: normGroups(opts.groups) };
+    var hasRedOpt = !!(opts.allow_red_groups || opts.allowRedGroups ||
+      (opts.groups && RED_GROUPS.some(function (g) { return g !== 'nvlink' && !!opts.groups[g]; })));
+    var report = { ok: true, errors: [], refusals: [], warnings: [], notes: [], card: null, sku: null, groups: normGroups(opts.groups, hasRedOpt) };
     var card;
     try {
       card = parseInput(text);
@@ -1056,6 +1863,7 @@ footer ul { padding-left: 20px; }
     if (!sku) { sku = '8gb'; }
     report.sku = sku;
     var groups = report.groups;
+    report.selectedGroups = (hasRedOpt ? ALL_GROUP_ORDER.concat(COLUMN_ORDER) : GROUP_ORDER).filter(function (g) { return groups[g]; });
 
     report.coverage = coverageOf(card.rows);
     var rep = null;
@@ -1106,35 +1914,50 @@ footer ul { padding-left: 20px; }
       report.planState = 'none';
       return finish(report);
     }
-    var tg = resolveTargets(card, groups);
+    var mediaKeepOff = parseMediaKeepOff(opts, groups, report.refusals);
+    report.mediaKeepOff = mediaKeepOff;
+    var mediaSweep = parseMediaSweep(opts, groups, mediaKeepOff, card.rows, report.refusals, card.snapUtcMs);
+    report.mediaSweep = mediaSweep;
+    var tg = resolveTargets(card, groups, report.current, mediaKeepOff);
     report.targets = tg.targets;
     if (tg.missing.length) {
       var byGroup = {};
       tg.missing.forEach(function (k) {
         var f = BY_KEY[k] || FIELDS.filter(function (x) { return x.defectKey === k; })[0];
-        var gname = f ? f.group : '?';
+        var gname = f ? f.group : (REG_GROUP[k] || '?');
         (byGroup[gname] = byGroup[gname] || []).push(k);
       });
       Object.keys(byGroup).forEach(function (gname) {
         report.refusals.push((GROUPS[gname] ? GROUPS[gname].label : gname) + ' is ticked but the input lacks ' + byGroup[gname].join(', ') + '. Untick ' + (GROUPS[gname] ? GROUPS[gname].label : gname) + ' to plan the rest.');
       });
     }
-    var anyGroup = GROUP_ORDER.some(function (id) { return groups[id]; });
+    var redAuth = parseAllowRedGroups(opts, groups, card, report.refusals);
+    var redSelected = redAuth.redSelected;
+    var anyRed = redSelected.length > 0;
+    var devidOpts = parseDevidOptions(opts, groups, report.refusals);
+    report.devidTarget = devidOpts.devidTarget;
+    report.includeDevidb = devidOpts.includeDevidb;
+    var anyGroup = (hasRedOpt ? ALL_GROUP_ORDER.concat(COLUMN_ORDER) : GROUP_ORDER).some(function (id) { return groups[id]; });
+    var anyExt = EXTENDED_GROUPS.some(function (g) { return groups[g]; });
     if (!anyGroup) { report.refusals.push('No group is ticked.'); }
     if (report.coverage.state !== 'complete') {
       report.refusals.push(report.coverage.state === 'missing'
         ? 'No FF rows in the input: the current FF records of this card were never read. No records without a complete read of rows ' + FF_ROW_MIN + ' to ' + FF_ROW_MAX + '.'
         : 'The read covers only ' + (N_FF_ROWS - report.coverage.missing) + ' of ' + N_FF_ROWS + ' FF rows (missing ' + fmtRows(report.coverage.missingRows) + '). Unburnt rows must be listed as 0. No records without a complete read.');
     }
-    if (!rep || report.refusals.length) {
+    if (!rep || (!anyRed && (!anyExt && report.refusals.length)) || !anyGroup || report.coverage.state !== 'complete' || card.inputRefusals.length || tg.missing.length) {
       report.planState = 'refused';
       return finish(report);
     }
 
     var info = { checked: [] };
-    checkLive(card, report.current, rep.blocks, report.refusals, report.warnings, info);
+    checkLive(card, groups, report.current, rep.blocks, report.refusals, report.warnings, info);
     report.liveChecked = info.checked;
+    checkGreenComplete(card, groups, report.current, report.refusals);
     checkDefective(card, groups, tg.targets, report.current, report.refusals, report.warnings);
+    checkExtended(card, groups, tg.targets, report.current, report.refusals, report.warnings, info, mediaKeepOff);
+    var redRes = resolveAndCheckRed(card, groups, redSelected, rep.blocks, report.current, devidOpts, tg.targets, report.refusals, report.warnings);
+    var columnWrites = redRes.columnWrites;
     if (report.analysis.layout && groups.memory && ['pairs', 'other'].indexOf(report.analysis.layout.verdict) >= 0) {
       report.warnings.push(report.analysis.layout.text);
     }
@@ -1144,8 +1967,10 @@ footer ul { padding-left: 20px; }
 
     var base = rep.blocks;
     var pending = cloneBlocks(base);
+    var activeFields = anyRed ? FIELDS.concat(RED_FIELDS) : FIELDS;
+    var activeOrder = anyRed ? ALL_GROUP_ORDER : GROUP_ORDER;
     var selected = [];
-    FIELDS.forEach(function (f) {
+    activeFields.forEach(function (f) {
       if (!groups[f.group] || tg.targets[f.key] === undefined) { return; }
       var cur = getBits(pending, f.chain, f.bit, f.width);
       if (cur === tg.targets[f.key]) { return; }
@@ -1157,10 +1982,10 @@ footer ul { padding-left: 20px; }
       cb.forEach(function (nv, block) {
         var ov = getBlock(base, chain, block);
         if (ov === nv) { return; }
-        var ch = describeChanges(chain, block, ov, nv);
+        var ch = describeChanges(chain, block, ov, nv, anyRed);
         var gs = [];
         ch.forEach(function (c) { if (c.group && gs.indexOf(c.group) < 0) { gs.push(c.group); } });
-        gs.sort(function (a, b) { return GROUP_ORDER.indexOf(a) - GROUP_ORDER.indexOf(b); });
+        gs.sort(function (a, b) { return activeOrder.indexOf(a) - activeOrder.indexOf(b); });
         if (!hasBlock(base, chain, block)) {
           report.refusals.push('Chain ' + chain + ' block ' + block + ' needs a change, but no FF row holds a record for it, so its other bits are unknown (ffcalc would assume 0). Not planning it.');
         }
@@ -1168,7 +1993,7 @@ footer ul { padding-left: 20px; }
           fields: selected.filter(function (f) { return f.chain === chain && blocksTouched(f).indexOf(block) >= 0; }).map(function (f) { return f.key; }) });
       });
     });
-    var seq = orderBlocks(changed);
+    var seq = orderBlocks(changed, activeOrder);
     var next = report.lastUsed === null ? FF_ROW_MIN : report.lastUsed + 1;
     seq.forEach(function (c) {
       c.row = next;
@@ -1178,22 +2003,28 @@ footer ul { padding-left: 20px; }
     if (seq.length && seq[seq.length - 1].row > FF_ROW_MAX) {
       report.refusals.push('The plan needs ' + seq.length + ' rows starting at row ' + seq[0].row + ', past the last FF row ' + FF_ROW_MAX + '. Ran out of free FF rows.');
     }
+    var plannedLastRow = seq.length ? seq[seq.length - 1].row : (report.lastUsed === null ? FF_ROW_MIN - 1 : report.lastUsed);
+    var plannedRemaining = FF_ROW_MAX - Math.max(plannedLastRow, report.lastUsed === null ? FF_ROW_MIN - 1 : report.lastUsed);
+    if (groups.a100_devid && plannedRemaining < DEVID_MIN_BLANK_ROWS) {
+      report.refusals.push('a100_devid refused: only ' + plannedRemaining + ' blank FF row(s) would remain before row 488 after planning (minimum ' + DEVID_MIN_BLANK_ROWS + ' required for rollback runway).');
+    }
     seq.forEach(function (c) { if (c.groups.length > 1) { report.warnings.push(sharedBlockWarning(c)); } });
-    var selectedKeys = FIELDS.filter(function (f) { return groups[f.group] && tg.targets[f.key] !== undefined; }).map(function (f) { return f.key; });
+    var selectedKeys = activeFields.filter(function (f) { return groups[f.group] && tg.targets[f.key] !== undefined; }).map(function (f) { return f.key; });
     report.selectedKeys = selectedKeys;
+    report.redSelected = redSelected.slice();
     if (report.refusals.length) {
       report.planState = 'refused';
       return finish(report);
     }
-    var sim = simulatePlan(card.rows, seq, tg.targets, selectedKeys);
+    var sim = simulatePlan(card.rows, seq, tg.targets, selectedKeys, anyRed);
     report.simulation = sim;
     sim.warnings.forEach(function (m) { report.warnings.push(m); });
     if (!sim.ok) {
       report.planState = 'sim-failed';
       return finish(report);
     }
-    report.planState = seq.length ? 'ok' : 'noop';
-    report.plan = { records: seq, start: seq.length ? seq[0].row : null, lastRow: seq.length ? seq[seq.length - 1].row : null, remaining: sim.remaining };
+    report.planState = (seq.length || columnWrites.length) ? 'ok' : 'noop';
+    report.plan = { records: seq, columnWrites: columnWrites, start: seq.length ? seq[0].row : null, lastRow: seq.length ? seq[seq.length - 1].row : null, remaining: sim.remaining };
     return finish(report);
   }
 
@@ -1203,19 +2034,29 @@ footer ul { padding-left: 20px; }
   }
 
   /* Plan JSON in ffcalc's format, so `ffcalc sim card.json plan.json` can check it. */
-  function exportPlan(report) {
+  function exportPlan(report, opts) {
     if (!report || !report.plan) { return null; }
+    opts = opts || {};
     var card = report.card;
     var a = report.analysis || {};
     var targets = {};
     report.selectedKeys.forEach(function (k) { targets[k] = pyHex(report.targets[k]); });
+    var selGroups = report.selectedGroups
+      ? report.selectedGroups.slice()
+      : GROUP_ORDER.filter(function (g) { return report.groups[g]; });
+    var extGroups = selGroups.filter(function (g) { return EXTENDED_GROUPS.indexOf(g) >= 0; }).sort();
+    var redGroups = (report.redSelected || []).slice().sort();
     var obj = {
       sku: report.sku,
       source: 'fuseplan.html (' + card.formatLabel + ')',
       uuid: card.ids.uuid || null,
       fingerprint: card.ids.fingerprint || null,
-      order: 'compute (chain 1 block 8 last), memory (chain 1 block 19 last), PCIe, NVLink, SYS_PIPE',
-      groups: GROUP_ORDER.filter(function (g) { return report.groups[g]; }),
+      order: redGroups.length
+        ? 'compute (chain 1 block 8 last), memory (chain 1 block 19 last), PCIe, NVDEC, NVJPG/OFA, SYS_PIPE, speed_select, reconfig, NVLink, a100_devid (+ one-shot column_writes)'
+        : (extGroups.length
+          ? 'compute (chain 1 block 8 last), memory (chain 1 block 19 last), PCIe, NVDEC, NVJPG/OFA, SYS_PIPE, NVLink'
+          : 'compute (chain 1 block 8 last), memory (chain 1 block 19 last), PCIe, NVLink, SYS_PIPE'),
+      groups: selGroups,
       burn: report.plan.records.map(function (r) {
         return { row: r.row, chain: r.chain, block: r.block, old: hex(r.oldValue, 4), 'new': hex(r.newValue, 4), record: hex(r.word, 8), fields: r.fields.slice() };
       }),
@@ -1228,12 +2069,48 @@ footer ul { padding-left: 20px; }
       },
       warnings: report.warnings.slice()
     };
+    var mediaGroups = selGroups.filter(function (g) { return g === 'nvdec' || g === 'nvjpg_ofa'; }).sort();
+    if (extGroups.length) { obj.allow_extended_groups = extGroups; }
+    if (redGroups.length) { obj.allow_red_groups = redGroups; }
+    if (selGroups.indexOf('a100_devid') >= 0) {
+      obj.devid_target = hex(report.devidTarget || 0x20b5, 4);
+      if (report.includeDevidb === false) { obj.include_devidb = false; }
+    }
+    if (report.plan.columnWrites && report.plan.columnWrites.length) {
+      obj.column_writes = report.plan.columnWrites.map(function (cw) { return Object.assign({}, cw); });
+    }
+    var mkoSrc = report.mediaKeepOff || opts.media_keep_off || opts.mediaKeepOff || null;
+    if (mediaGroups.length && mkoSrc) {
+      var mko = {};
+      mediaGroups.forEach(function (g) {
+        if (mkoSrc[g] !== undefined) { mko[g] = mkoSrc[g]; }
+      });
+      obj.media_keep_off = mko;
+    }
+    var msSrc = report.mediaSweep || opts.media_sweep || opts.mediaSweep || null;
+    if (mediaGroups.length && msSrc) {
+      var ms = {};
+      if (msSrc.mode === 'owner_attestation' && typeof msSrc.attested_card === 'string') { ms.attested_card = msSrc.attested_card; }
+      if (typeof msSrc.die_id === 'string') { ms.die_id = msSrc.die_id; }
+      if (msSrc.mode === 'log' && typeof msSrc.log_sha256 === 'string') { ms.log_sha256 = msSrc.log_sha256; }
+      if (typeof msSrc.mode === 'string') { ms.mode = msSrc.mode; }
+      if (mediaGroups.indexOf('nvdec') >= 0 && msSrc.nvdec_mask !== undefined) { ms.nvdec_mask = msSrc.nvdec_mask; }
+      if (mediaGroups.indexOf('nvjpg_ofa') >= 0 && msSrc.nvjpg_ofa !== undefined) { ms.nvjpg_ofa = msSrc.nvjpg_ofa; }
+      if (typeof msSrc.sha256 === 'string') { ms.sha256 = msSrc.sha256; }
+      if (typeof msSrc.snapshot_sha256 === 'string') { ms.snapshot_sha256 = msSrc.snapshot_sha256; }
+      if (typeof msSrc.tool === 'string') { ms.tool = msSrc.tool; }
+      if (typeof msSrc.utc === 'string') { ms.utc = msSrc.utc; }
+      obj.media_sweep = ms;
+    }
     return JSON.stringify(obj, null, 2);
   }
 
   root.FusePlan = {
     FF_ROW_MIN: FF_ROW_MIN, FF_ROW_MAX: FF_ROW_MAX, N_FF_ROWS: N_FF_ROWS, RESERVE_ROWS: RESERVE_ROWS,
-    SKUS: SKUS, GROUPS: GROUPS, GROUP_ORDER: GROUP_ORDER, FIELDS: FIELDS, KEEP_FIELDS: KEEP_FIELDS, BY_KEY: BY_KEY,
+    SKUS: SKUS, GROUPS: GROUPS, GROUP_ORDER: GROUP_ORDER, EXTENDED_GROUPS: EXTENDED_GROUPS,
+    RED_FF_GROUPS: RED_FF_GROUPS, RED_COL_GROUPS: RED_COL_GROUPS, RED_GROUPS: RED_GROUPS,
+    ALL_GROUP_ORDER: ALL_GROUP_ORDER, COLUMN_ALLOWLIST: COLUMN_ALLOWLIST, RED_FIELDS: RED_FIELDS,
+    FIELDS: FIELDS, KEEP_FIELDS: KEEP_FIELDS, BY_KEY: BY_KEY,
     encode: encode, decode: decode, hasBit5: hasBit5, replayRows: replayRows, parseRowsText: parseRowsText,
     parseInput: parseInput, pairExpand: pairExpand, decodeField: decodeField, getBits: getBits, setBits: setBits,
     simulatePlan: simulatePlan, run: run, exportPlan: exportPlan, hex: hex, hexU: hexU, pyHex: pyHex, popcount: popcount,
@@ -1248,6 +2125,73 @@ footer ul { padding-left: 20px; }
   var FP = window.FusePlan;
   var $ = function (id) { return document.getElementById(id); };
   var lastReport = null;
+  var loadedSweepFile = null;
+
+  var SHA256_K = [
+    0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+    0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+    0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+    0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+    0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+    0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+    0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+    0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2
+  ];
+  function rotr(x, n) { return (x >>> n) | (x << (32 - n)); }
+  function sha256Fallback(bytes) {
+    var len = bytes.length;
+    var bitHi = Math.floor(len / 0x20000000);
+    var bitLo = (len << 3) >>> 0;
+    var padLen = ((len + 9 + 63) >> 6) << 6;
+    var msg = new Uint8Array(padLen);
+    msg.set(bytes);
+    msg[len] = 0x80;
+    var dv = new DataView(msg.buffer);
+    dv.setUint32(padLen - 8, bitHi, false);
+    dv.setUint32(padLen - 4, bitLo, false);
+    var h0 = 0x6a09e667, h1 = 0xbb67ae85, h2 = 0x3c6ef372, h3 = 0xa54ff53a;
+    var h4 = 0x510e527f, h5 = 0x9b05688c, h6 = 0x1f83d9ab, h7 = 0x5be0cd19;
+    var w = new Uint32Array(64);
+    for (var off = 0; off < padLen; off += 64) {
+      var i;
+      for (i = 0; i < 16; i++) { w[i] = dv.getUint32(off + i * 4, false); }
+      for (i = 16; i < 64; i++) {
+        var s0 = rotr(w[i - 15], 7) ^ rotr(w[i - 15], 18) ^ (w[i - 15] >>> 3);
+        var s1 = rotr(w[i - 2], 17) ^ rotr(w[i - 2], 19) ^ (w[i - 2] >>> 10);
+        w[i] = (w[i - 16] + s0 + w[i - 7] + s1) >>> 0;
+      }
+      var a = h0, b = h1, c = h2, d = h3, e = h4, f = h5, g = h6, hh = h7;
+      for (i = 0; i < 64; i++) {
+        var S1 = rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25);
+        var ch = (e & f) ^ (~e & g);
+        var t1 = (hh + S1 + ch + SHA256_K[i] + w[i]) >>> 0;
+        var S0 = rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22);
+        var maj = (a & b) ^ (a & c) ^ (b & c);
+        var t2 = (S0 + maj) >>> 0;
+        hh = g; g = f; f = e; e = (d + t1) >>> 0;
+        d = c; c = b; b = a; a = (t1 + t2) >>> 0;
+      }
+      h0 = (h0 + a) >>> 0; h1 = (h1 + b) >>> 0; h2 = (h2 + c) >>> 0; h3 = (h3 + d) >>> 0;
+      h4 = (h4 + e) >>> 0; h5 = (h5 + f) >>> 0; h6 = (h6 + g) >>> 0; h7 = (h7 + hh) >>> 0;
+    }
+    return [h0, h1, h2, h3, h4, h5, h6, h7].map(function (v) {
+      return v.toString(16).padStart(8, '0');
+    }).join('');
+  }
+  function bytesToHex(buf) {
+    var arr = new Uint8Array(buf);
+    var out = '';
+    for (var i = 0; i < arr.length; i++) { out += arr[i].toString(16).padStart(2, '0'); }
+    return out;
+  }
+  function sha256Hex(arrayBuffer) {
+    if (window.crypto && window.crypto.subtle && typeof window.crypto.subtle.digest === 'function') {
+      return window.crypto.subtle.digest('SHA-256', arrayBuffer).then(bytesToHex, function () {
+        return sha256Fallback(new Uint8Array(arrayBuffer));
+      });
+    }
+    return Promise.resolve(sha256Fallback(new Uint8Array(arrayBuffer)));
+  }
 
   function esc(s) {
     return String(s).replace(/[&<>"']/g, function (c) {
@@ -1276,13 +2220,297 @@ footer ul { padding-left: 20px; }
       html += '<label class="grp"><input type="checkbox" id="g-' + id + '"' + (g.def ? ' checked' : '') + '> <span><strong>' +
         esc(g.label) + '</strong>' + (g.def ? '' : ' <span class="tag">off by default</span>') + '<br><span class="muted">' + esc(g.detail) + '</span></span></label>';
     });
+    html += '<div id="ext-sep-pass-note" class="banner warn small" style="display:none;margin-top:8px;"><strong>Separate pass required for extended groups:</strong> SYS_PIPE, NVDEC and NVJPG / OFA must be planned in a separate pass after Green (Compute, Memory, PCIe) is burned and verified cold. Uncheck Compute, Memory and PCIe before planning an extended group.</div>';
+    html += '<div id="media-keep-off-box" style="display:none;margin-top:8px;">' +
+      '<div class="banner warn small"><strong>Functional sweep required for media engines:</strong> there is no pre-burn hardware defect register for NVDEC, NVJPG or OFA (on stock cards STATUS equals the all-ones DISABLE). Enter the keep-off mask measured by a volatile functional sweep (bit k = 1 keeps engine k disabled) and load or paste the matching <code>media_sweep</code> JSON artifact.</div>' +
+      '<div id="mko-nvdec-row" class="row" style="display:none;"><label for="mko-nvdec"><strong>NVDEC keep-off mask</strong> (<code>media_keep_off.nvdec</code>, 5-bit int or hex <code>0x0</code> to <code>0x1f</code>): <input type="text" id="mko-nvdec" class="mono" placeholder="e.g. 0x0 or 0x2" autocomplete="off" spellcheck="false" style="width:10em;padding:4px 6px;"></label></div>' +
+      '<div id="mko-nvjpg-ofa-row" class="row" style="display:none;"><label for="mko-nvjpg-ofa"><strong>NVJPG / OFA keep-off value</strong> (<code>media_keep_off.nvjpg_ofa</code>): <select id="mko-nvjpg-ofa"><option value="">Select from functional sweep</option><option value="0">0 (enable NVJPG and OFA pair)</option><option value="1">1 (keep NVJPG and OFA pair disabled)</option></select></label></div>' +
+      '<div id="ms-box" style="margin-top:8px;">' +
+        '<div class="row"><label class="file">Load sweep JSON <input type="file" id="ms-file" accept=".json,application/json"></label><button type="button" id="ms-clear">Clear sweep</button><span id="ms-status" class="muted"></span></div>' +
+        '<label for="ms-json" style="display:block;margin-top:6px;"><strong>Functional sweep record</strong> (<code>media_sweep</code> JSON from <code>tools/burn/media_sweep.py</code> with <code>die_id</code>, <code>snapshot_sha256</code>, <code>sha256</code>, <code>utc</code>, <code>tool</code>, <code>mode</code>, and matching <code>nvdec_mask</code> / <code>nvjpg_ofa</code>):<textarea id="ms-json" class="mono" rows="5" spellcheck="false" autocomplete="off" autocapitalize="off" style="width:100%;margin-top:4px;" placeholder="{ &quot;die_id&quot;: &quot;64-char lowercase hex&quot;, &quot;log_sha256&quot;: &quot;64-char lowercase hex&quot;, &quot;mode&quot;: &quot;log&quot;, &quot;nvdec_mask&quot;: 0, &quot;sha256&quot;: &quot;64-char lowercase hex&quot;, &quot;snapshot_sha256&quot;: &quot;64-char lowercase hex&quot;, &quot;tool&quot;: &quot;tools/burn/media_sweep.py&quot;, &quot;utc&quot;: &quot;2000-01-01T00:00:00Z&quot; }"></textarea></label>' +
+      '</div>' +
+      '</div>';
     fs.innerHTML = html;
-    FP.GROUP_ORDER.forEach(function (id) { $('g-' + id).addEventListener('change', rerun); });
+    FP.GROUP_ORDER.forEach(function (id) {
+      $('g-' + id).addEventListener('change', function () { syncMediaKeepOffUI(); rerun(); });
+    });
+    $('mko-nvdec').addEventListener('input', rerun);
+    $('mko-nvdec').addEventListener('change', rerun);
+    $('mko-nvjpg-ofa').addEventListener('change', rerun);
+    $('ms-file').addEventListener('change', function (e) { loadSweepFile(e.target.files && e.target.files[0]); });
+    $('ms-clear').addEventListener('click', function () { clearSweepUI(); rerun(); });
+    $('ms-json').addEventListener('input', function () { loadedSweepFile = null; if ($('ms-status')) { $('ms-status').textContent = ''; } rerun(); });
+    $('ms-json').addEventListener('change', function () { loadedSweepFile = null; rerun(); });
+    syncMediaKeepOffUI();
   }
   function groupsFromUI() {
     var g = {};
     FP.GROUP_ORDER.forEach(function (id) { g[id] = $('g-' + id).checked; });
     return g;
+  }
+  var UI_HEX64_LOWER_RE = /^[0-9a-f]{64}$/;
+  var UI_UTC_ISO_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$/;
+  var UI_SWEEP_UTC_FUTURE_SKEW_MS = 300 * 1000;
+  var UI_SWEEP_COMMON_KEYS = ['schema', 'tool', 'utc', 'die_id', 'snapshot_sha256', 'mode', 'nvdec_mask', 'nvjpg_ofa', 'note', 'journal_path'];
+  var UI_SWEEP_LOG_KEYS = UI_SWEEP_COMMON_KEYS.concat(['log_sha256', 'log_bytes', 'log_path']);
+  var UI_SWEEP_ATTEST_KEYS = UI_SWEEP_COMMON_KEYS.concat(['attested_card', 'attestation_phrase']);
+
+  function uiParseUtcIsoMs(s) {
+    if (typeof s !== 'string' || !UI_UTC_ISO_RE.test(s)) { return null; }
+    var ms = Date.parse(s);
+    if (isNaN(ms)) { return null; }
+    if (new Date(ms).toISOString().slice(0, 19) + 'Z' !== s) { return null; }
+    return ms;
+  }
+  function uiValidUtcIso(s) {
+    return uiParseUtcIsoMs(s) !== null;
+  }
+  function uiCleanSingleLine(s) {
+    return typeof s === 'string' && s.trim().length > 0 && !/[\x00-\x1f\x7f]/.test(s);
+  }
+  function uiValidDieId(s) {
+    if (typeof s !== 'string' || !UI_HEX64_LOWER_RE.test(s)) { return false; }
+    if (s === '0000000000000000000000000000000000000000000000000000000000000000') { return false; }
+    for (var i = 0; i < 64; i += 8) { if (s.slice(i, i + 8) === 'ffffffff') { return false; } }
+    return true;
+  }
+  function parseMaskInput(raw) {
+    var s = String(raw || '').trim();
+    if (!s) { return undefined; }
+    if (/^0[xX][0-9a-fA-F]{1,8}$/.test(s)) { return parseInt(s.slice(2), 16); }
+    if (/^(0|[1-9][0-9]{0,9})$/.test(s)) { return parseInt(s, 10); }
+    return NaN;
+  }
+  function mediaKeepOffFromUI(groups) {
+    var mko = {};
+    if (groups.nvdec) {
+      var elN = $('mko-nvdec');
+      if (elN) { mko.nvdec = parseMaskInput(elN.value); }
+    }
+    if (groups.nvjpg_ofa) {
+      var elJ = $('mko-nvjpg-ofa');
+      if (elJ && elJ.value !== '') { mko.nvjpg_ofa = parseInt(elJ.value, 10); }
+    }
+    return mko;
+  }
+  function formatLoadedSweepForGroups(rec, g) {
+    if (!rec) { return ''; }
+    var out = {};
+    if (rec.mode === 'owner_attestation' && typeof rec.attested_card === 'string') { out.attested_card = rec.attested_card; }
+    if (typeof rec.die_id === 'string') { out.die_id = rec.die_id; }
+    if (rec.mode === 'log' && typeof rec.log_sha256 === 'string') { out.log_sha256 = rec.log_sha256; }
+    if (typeof rec.mode === 'string') { out.mode = rec.mode; }
+    if (g.nvdec && rec.nvdec_mask !== undefined) { out.nvdec_mask = rec.nvdec_mask; }
+    if (g.nvjpg_ofa && rec.nvjpg_ofa !== undefined) { out.nvjpg_ofa = rec.nvjpg_ofa; }
+    if (typeof rec.sha256 === 'string') { out.sha256 = rec.sha256; }
+    if (typeof rec.snapshot_sha256 === 'string') { out.snapshot_sha256 = rec.snapshot_sha256; }
+    if (typeof rec.tool === 'string') { out.tool = rec.tool; }
+    if (typeof rec.utc === 'string') { out.utc = rec.utc; }
+    return JSON.stringify(out, null, 2);
+  }
+  function clearSweepUI() {
+    loadedSweepFile = null;
+    if ($('ms-file')) { $('ms-file').value = ''; }
+    if ($('ms-json')) { $('ms-json').value = ''; }
+    if ($('ms-status')) { $('ms-status').textContent = ''; }
+  }
+  /* Raw-text strictness shared by every sweep loader so JS agrees with the Python json loader (parse_json):
+     no UTF-8 BOM, no duplicate keys at any depth, and no non-integer number tokens (2.0, 1e0). */
+  function uiStrictSweepJsonProblem(text) {
+    if (typeof text !== 'string') { return 'is not text'; }
+    if (text.charCodeAt(0) === 0xFEFF) { return 'starts with a UTF-8 BOM'; }
+    var re = /"(?:[^"\\]|\\.)*"|-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?|[{}\[\]:,]|true|false|null|\s+/g;
+    var stack = [];
+    var m;
+    while ((m = re.exec(text)) !== null) {
+      var t = m[0];
+      var top = stack.length ? stack[stack.length - 1] : null;
+      if (t === '{') { stack.push({ keys: Object.create(null), expectKey: true }); }
+      else if (t === '[') { stack.push({ keys: null, expectKey: false }); }
+      else if (t === '}' || t === ']') { stack.pop(); }
+      else if (t === ',') { if (top && top.keys) { top.expectKey = true; } }
+      else if (t === ':') { if (top) { top.expectKey = false; } }
+      else if (t.charAt(0) === '"') {
+        if (top && top.keys && top.expectKey) {
+          var k = JSON.parse(t);
+          if (Object.prototype.hasOwnProperty.call(top.keys, k)) { return 'has duplicate JSON key ' + JSON.stringify(k); }
+          top.keys[k] = true;
+        }
+      } else if (/^-?\d/.test(t) && /[.eE]/.test(t)) {
+        return 'has non-integer JSON number ' + t;
+      }
+    }
+    return null;
+  }
+  function mediaSweepFromUI() {
+    var el = $('ms-json');
+    if (!el) { return undefined; }
+    var untrimmed = String(el.value || '');
+    /* String.trim() drops U+FEFF too, so look for a BOM before trimming (the Python gates refuse one). */
+    if (/^[\s\uFEFF]*\uFEFF/.test(untrimmed)) {
+      if ($('ms-status')) { $('ms-status').textContent = 'Sweep JSON starts with a UTF-8 BOM (the Python gates refuse it).'; }
+      return null;
+    }
+    var raw = untrimmed.trim();
+    if (!raw) { return undefined; }
+    var parsed;
+    try {
+      parsed = JSON.parse(raw);
+    } catch (e) {
+      if ($('ms-status')) { $('ms-status').textContent = 'Sweep JSON parse error: ' + e.message; }
+      return null;
+    }
+    var strictProblem = uiStrictSweepJsonProblem(raw);
+    if (strictProblem) {
+      if ($('ms-status')) { $('ms-status').textContent = 'Sweep JSON ' + strictProblem + ' (the Python gates refuse it).'; }
+      return null;
+    }
+    return parsed;
+  }
+  function loadSweepFile(file) {
+    if (!file) { return; }
+    var statusEl = $('ms-status');
+    if (file.size > 4 * 1024 * 1024) {
+      if (statusEl) { statusEl.textContent = 'Sweep file is over 4 MB; not loaded.'; }
+      return;
+    }
+    var fr = new FileReader();
+    fr.onload = function () {
+      var buf = fr.result;
+      var text;
+      try {
+        text = typeof TextDecoder !== 'undefined' ? new TextDecoder('utf-8').decode(new Uint8Array(buf)) : String.fromCharCode.apply(null, new Uint8Array(buf));
+      } catch (e) {
+        if (statusEl) { statusEl.textContent = 'Could not decode sweep file as UTF-8.'; }
+        return;
+      }
+      var obj;
+      try {
+        obj = JSON.parse(text);
+      } catch (e) {
+        if (statusEl) { statusEl.textContent = 'Sweep file is not valid JSON: ' + e.message; }
+        return;
+      }
+      var strictProblem = uiStrictSweepJsonProblem(text);
+      if (strictProblem) {
+        if (statusEl) { statusEl.textContent = 'Sweep file ' + strictProblem + ' (the Python gates refuse it).'; }
+        return;
+      }
+      if (!obj || typeof obj !== 'object' || Array.isArray(obj)) {
+        if (statusEl) { statusEl.textContent = 'Sweep file must contain a JSON object.'; }
+        return;
+      }
+      var errs = [];
+      if (obj.schema !== 'ga100-media-sweep-v1') { errs.push('schema must be ga100-media-sweep-v1'); }
+      if (!uiValidDieId(obj.die_id)) { errs.push('die_id must be 64 lowercase hex (non-zero, no 0xffffffff word)'); }
+      if (typeof obj.snapshot_sha256 !== 'string' || !UI_HEX64_LOWER_RE.test(obj.snapshot_sha256)) { errs.push('snapshot_sha256 must be 64 lowercase hex'); }
+      var sweepUtcMs = uiParseUtcIsoMs(obj.utc);
+      if (sweepUtcMs === null) {
+        errs.push('utc must be YYYY-MM-DDTHH:MM:SSZ');
+      } else {
+        if (sweepUtcMs > Date.now() + UI_SWEEP_UTC_FUTURE_SKEW_MS) {
+          errs.push('utc is in the future (more than 300s ahead of current UTC time)');
+        }
+        var snapUtcMs = (lastReport && lastReport.card && typeof lastReport.card.snapUtcMs === 'number') ? lastReport.card.snapUtcMs : null;
+        if (snapUtcMs !== null && sweepUtcMs < snapUtcMs) {
+          errs.push('utc is earlier than the snapshot UTC timestamp');
+        }
+      }
+      if (!uiCleanSingleLine(obj.tool)) { errs.push('tool must be a non-empty single-line string'); }
+      if (obj.mode === 'log') {
+        if (typeof obj.log_sha256 !== 'string' || !UI_HEX64_LOWER_RE.test(obj.log_sha256)) { errs.push('log_sha256 must be 64 lowercase hex for mode "log"'); }
+        if ((Object.prototype.hasOwnProperty.call(obj, 'attested_card') && obj.attested_card !== undefined) ||
+            (Object.prototype.hasOwnProperty.call(obj, 'attestation_phrase') && obj.attestation_phrase !== undefined)) {
+          errs.push('attested_card/attestation_phrase is forbidden for mode "log"');
+        }
+        if (Object.prototype.hasOwnProperty.call(obj, 'log_bytes') && (typeof obj.log_bytes !== 'number' || !Number.isInteger(obj.log_bytes) || obj.log_bytes < 0)) {
+          errs.push('log_bytes must be a non-negative integer');
+        }
+        if (Object.prototype.hasOwnProperty.call(obj, 'log_path') && (!uiCleanSingleLine(obj.log_path) || obj.log_path !== obj.log_path.trim())) {
+          errs.push('log_path must be a non-empty single-line path without surrounding whitespace');
+        }
+        var extraLog = Object.keys(obj).filter(function (k) { return UI_SWEEP_LOG_KEYS.indexOf(k) < 0 && k !== 'attested_card' && k !== 'attestation_phrase'; }).sort();
+        if (extraLog.length) { errs.push('unknown key(s): ' + extraLog.join(', ')); }
+      } else if (obj.mode === 'owner_attestation') {
+        if (!uiCleanSingleLine(obj.attested_card) || obj.attested_card !== obj.attested_card.trim()) {
+          errs.push('attested_card must be a non-empty single-line string without surrounding whitespace for mode "owner_attestation"');
+        } else if (obj.attestation_phrase !== 'ACCEPT UNTESTED ' + obj.attested_card && obj.attestation_phrase !== 'I RAN THE SWEEP ' + obj.attested_card) {
+          errs.push('attestation_phrase is required and must equal "ACCEPT UNTESTED " + attested_card (or the older "I RAN THE SWEEP " + attested_card) for mode "owner_attestation"');
+        }
+        if ((Object.prototype.hasOwnProperty.call(obj, 'log_sha256') && obj.log_sha256 !== undefined) ||
+            (Object.prototype.hasOwnProperty.call(obj, 'log_bytes') && obj.log_bytes !== undefined) ||
+            (Object.prototype.hasOwnProperty.call(obj, 'log_path') && obj.log_path !== undefined)) {
+          errs.push('log_sha256/log_bytes/log_path is forbidden for mode "owner_attestation"');
+        }
+        var extraAtt = Object.keys(obj).filter(function (k) { return UI_SWEEP_ATTEST_KEYS.indexOf(k) < 0 && k !== 'log_sha256' && k !== 'log_bytes' && k !== 'log_path'; }).sort();
+        if (extraAtt.length) { errs.push('unknown key(s): ' + extraAtt.join(', ')); }
+      } else {
+        errs.push('mode must be "log" or "owner_attestation"');
+      }
+      if (Object.prototype.hasOwnProperty.call(obj, 'note') && !uiCleanSingleLine(obj.note)) {
+        errs.push('note must be a non-empty single-line string');
+      }
+      if (Object.prototype.hasOwnProperty.call(obj, 'journal_path') && (!uiCleanSingleLine(obj.journal_path) || obj.journal_path !== obj.journal_path.trim())) {
+        errs.push('journal_path must be a non-empty single-line path without surrounding whitespace');
+      }
+      if (Object.prototype.hasOwnProperty.call(obj, 'nvdec_mask') &&
+          (typeof obj.nvdec_mask !== 'number' || !Number.isInteger(obj.nvdec_mask) || obj.nvdec_mask < 0 || obj.nvdec_mask > 31)) {
+        errs.push('nvdec_mask must be an integer 0..31');
+      }
+      if (Object.prototype.hasOwnProperty.call(obj, 'nvjpg_ofa') &&
+          (typeof obj.nvjpg_ofa !== 'number' || !Number.isInteger(obj.nvjpg_ofa) || (obj.nvjpg_ofa !== 0 && obj.nvjpg_ofa !== 1))) {
+        errs.push('nvjpg_ofa must be 0 or 1');
+      }
+      if (!Object.prototype.hasOwnProperty.call(obj, 'nvdec_mask') && !Object.prototype.hasOwnProperty.call(obj, 'nvjpg_ofa')) {
+        errs.push('must provide at least one of nvdec_mask or nvjpg_ofa');
+      }
+      if (errs.length) {
+        loadedSweepFile = null;
+        if ($('ms-json')) { $('ms-json').value = ''; }
+        if (statusEl) { statusEl.textContent = 'Invalid sweep file (generate with tools/burn/media_sweep.py): ' + errs.join('; '); }
+        rerun();
+        return;
+      }
+      sha256Hex(buf).then(function (digest) {
+        var rec = {
+          die_id: obj.die_id,
+          mode: obj.mode,
+          sha256: digest,
+          snapshot_sha256: obj.snapshot_sha256,
+          tool: obj.tool.trim(),
+          utc: obj.utc
+        };
+        if (obj.mode === 'log') { rec.log_sha256 = obj.log_sha256; }
+        else if (obj.mode === 'owner_attestation') { rec.attested_card = obj.attested_card; }
+        if (typeof obj.nvdec_mask === 'number' && Number.isInteger(obj.nvdec_mask)) { rec.nvdec_mask = obj.nvdec_mask; }
+        if (typeof obj.nvjpg_ofa === 'number' && Number.isInteger(obj.nvjpg_ofa)) { rec.nvjpg_ofa = obj.nvjpg_ofa; }
+        loadedSweepFile = rec;
+        var g = groupsFromUI();
+        if (g.nvdec && rec.nvdec_mask !== undefined && $('mko-nvdec')) { $('mko-nvdec').value = '0x' + rec.nvdec_mask.toString(16); }
+        if (g.nvjpg_ofa && (rec.nvjpg_ofa === 0 || rec.nvjpg_ofa === 1) && $('mko-nvjpg-ofa')) { $('mko-nvjpg-ofa').value = String(rec.nvjpg_ofa); }
+        if ($('ms-json')) { $('ms-json').value = formatLoadedSweepForGroups(rec, g); }
+        if (statusEl) { statusEl.textContent = 'Loaded ' + file.name + ' (sha256 ' + digest.slice(0, 12) + '...)'; }
+        rerun();
+      });
+    };
+    fr.onerror = function () { if (statusEl) { statusEl.textContent = 'The sweep file could not be read.'; } };
+    fr.readAsArrayBuffer(file);
+  }
+  function syncMediaKeepOffUI() {
+    var g = groupsFromUI();
+    var anyExt = !!(g.sys_pipe || g.nvdec || g.nvjpg_ofa);
+    var anyCore = !!(g.compute || g.memory || g.pcie);
+    var sepNote = $('ext-sep-pass-note');
+    var box = $('media-keep-off-box');
+    var rowN = $('mko-nvdec-row');
+    var rowJ = $('mko-nvjpg-ofa-row');
+    if (sepNote) { sepNote.style.display = (anyExt && anyCore) ? '' : 'none'; }
+    if (box) { box.style.display = (g.nvdec || g.nvjpg_ofa) ? '' : 'none'; }
+    if (rowN) { rowN.style.display = g.nvdec ? '' : 'none'; }
+    if (rowJ) { rowJ.style.display = g.nvjpg_ofa ? '' : 'none'; }
+    if (loadedSweepFile && (g.nvdec || g.nvjpg_ofa) && $('ms-json')) {
+      $('ms-json').value = formatLoadedSweepForGroups(loadedSweepFile, g);
+    }
   }
 
   function banner(rep) {
@@ -1503,7 +2731,14 @@ footer ul { padding-left: 20px; }
     if (!text.trim()) { $('out').innerHTML = ''; lastReport = null; return; }
     var rep;
     try {
-      rep = FP.run(text, { sku: $('sku').value, groups: groupsFromUI() });
+      var g = groupsFromUI();
+      var runOpts = { sku: $('sku').value, groups: g };
+      if (g.nvdec || g.nvjpg_ofa) {
+        runOpts.media_keep_off = mediaKeepOffFromUI(g);
+        var ms = mediaSweepFromUI();
+        if (ms !== undefined) { runOpts.media_sweep = ms; }
+      }
+      rep = FP.run(text, runOpts);
     } catch (e) {
       rep = { ok: false, errors: ['Unexpected error while reading the input: ' + (e && e.message ? e.message : e)], refusals: [], warnings: [], notes: [] };
     }
@@ -1524,7 +2759,7 @@ footer ul { padding-left: 20px; }
     buildGroups();
     $('go').addEventListener('click', analyze);
     $('sku').addEventListener('change', rerun);
-    $('clear').addEventListener('click', function () { $('input').value = ''; $('file').value = ''; $('out').innerHTML = ''; lastReport = null; });
+    $('clear').addEventListener('click', function () { $('input').value = ''; $('file').value = ''; if ($('mko-nvdec')) { $('mko-nvdec').value = ''; } if ($('mko-nvjpg-ofa')) { $('mko-nvjpg-ofa').value = ''; } clearSweepUI(); $('out').innerHTML = ''; lastReport = null; });
     $('file').addEventListener('change', function (e) { loadFile(e.target.files && e.target.files[0]); });
     $('input').addEventListener('paste', function () { setTimeout(analyze, 0); });
     var drop = $('drop');

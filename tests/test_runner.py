@@ -35,7 +35,8 @@ def run(seq, shots, **env):
         log = os.path.join(tmp, "events")
         e = {k: v for k, v in os.environ.items() if not k.startswith(("FAKE_", "REPEAT", "SENTINEL", "SENT0_", "FLOOR", "RETRAIN", "SBR", "PARK_EACH", "LOSTRUN", "VFI_", "POISON_", "BAD0_", "TRACE",
                                                                      "LOST_NOPARK", "PARTIAL_CONTINUE", "SHOOT_THROUGH", "STALLRUN", "GFW_WAIT", "CELLLOST", "SHOTCAP"))}
-        e.update(FAKE_LOG=log, FAKE_SHOTS=",".join(shots), FLOOR="381", VFI_BDF="0000:05:00.0", VFI_TRACE_DIR=tmp)
+        e.update(FAKE_LOG=log, FAKE_SHOTS=",".join(shots), FLOOR="381", VFI_BDF="0000:05:00.0", VFI_TRACE_DIR=tmp,
+                 VFI_PICO_LOCK=os.path.join(tmp, "vfi-pico.lock"))
         e.update({k: str(v) for k, v in env.items()})
         p = subprocess.run([sys.executable, "-I", DRIVE, RUNNER, "card T", json.dumps(seq)], env=e, cwd=tmp,
                            capture_output=True, text=True, timeout=60)
@@ -689,6 +690,34 @@ class ShellTest(unittest.TestCase):
                                text=True, env={"BENCH_CONF": conf, "PATH": os.environ.get("PATH", "")})
         self.assertEqual(p.returncode, 2, p.stdout + p.stderr)
         self.assertIn("define card_nosuchcard", p.stdout)
+
+
+
+class PicoLockTest(unittest.TestCase):
+    def test_runner_and_preflight_refuse_when_pico_lock_is_held(self):
+        sys.path.insert(0, os.path.join(ROOT, "tools"))
+        import cardlock
+        with tempfile.TemporaryDirectory() as tmp:
+            lp = os.path.join(tmp, "vfi-pico.lock")
+            fd = cardlock.take(lp)
+            try:
+                rc, out, ev = run([STD], "u", VFI_PICO_LOCK=lp, VFI_PICO_LOCK_WAIT="0.05")
+                self.assertEqual(rc, 2, out)
+                self.assertIn("STOP: Pico lock", out)
+                self.assertEqual(ev, [])
+
+                pf = os.path.join(ROOT, "tools", "runner", "preflight.py")
+                e = dict(os.environ, VFI_PICO_LOCK=lp, VFI_PICO_LOCK_WAIT="0.05", FAKE_LOG=os.path.join(tmp, "pf.log"))
+                p = subprocess.run([sys.executable, "-I", DRIVE, pf, "/dev/null"], env=e,
+                                   capture_output=True, text=True, timeout=30)
+                self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
+                self.assertIn("FAIL: Pico lock", p.stdout + p.stderr)
+                self.assertIn("PREFLIGHT FAILED", p.stdout + p.stderr)
+            finally:
+                os.close(fd)
+            # Once released, take_wait succeeds immediately
+            fd2 = cardlock.take_wait(lp, wait_s=0.1)
+            os.close(fd2)
 
 
 if __name__ == "__main__":

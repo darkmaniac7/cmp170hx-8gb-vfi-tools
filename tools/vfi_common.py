@@ -33,6 +33,9 @@ except ImportError as e:  # pragma: no cover
              "pip install ./host")
 
 DEVICE_8GB = 0x20C210DE          # config dword 0: vendor 10de, device 20c2
+DEVICE_A100 = 0x20B510DE         # config dword 0: vendor 10de, device 20b5 (A100 80GB rebrand)
+ALLOWED_8GB_DEVICES = ("0x20c2", "0x20b5")
+ALLOWED_8GB_CFG_IDS = (DEVICE_8GB, DEVICE_A100)
 FUSECTRL = 0x820000
 UNREADABLE = 0xFFFFFFFF
 VRM = 0x25                       # MP2888B PMBus address on the card's I2CC bus
@@ -88,9 +91,9 @@ def identity(bdf: str) -> dict:
             "driver": drv.resolve().name if drv.exists() else None}
 
 
-def check_card(bdf: str, devices=("0x20c2",)) -> dict:
+def check_card(bdf: str, devices=ALLOWED_8GB_DEVICES) -> dict:
     ident = identity(bdf)
-    if ident["vendor"] != "0x10de" or ident["device"] not in devices:
+    if ident["vendor"].lower() != "0x10de" or ident["device"].lower() not in tuple(d.lower() for d in devices):
         raise BenchStop(f"{bdf} is {ident['vendor']}:{ident['device']}, not an allowed card ({', '.join(devices)})")
     if ident["driver"] not in (None, "pci-stub"):
         raise BenchStop(f"{bdf} is bound to {ident['driver']}: unbind it (only no driver or pci-stub is allowed)")
@@ -190,7 +193,7 @@ def wait_temp(card, lo: int, hi: int, timeout_s: float, log=print) -> int | None
         time.sleep(10)
 
 
-def host_checks(bdf: str, devices=("0x20c2",)) -> dict:
+def host_checks(bdf: str, devices=ALLOWED_8GB_DEVICES) -> dict:
     """Card identity and driver, kernel lockdown, NVIDIA module. No config or BAR0 access."""
     ident = check_card(bdf, devices)
     lm = lockdown_mode()
@@ -236,7 +239,7 @@ class ParkResult:
                 f", GPU rail {self.gpu_mv} mV{('; ' + self.note) if self.note else ''}")
 
 
-def park(card, bdf: str, expect: int = DEVICE_8GB, settle_s: float = 1.5, extra_s: float = 3.0,
+def park(card, bdf: str, expect: int | tuple[int, ...] = ALLOWED_8GB_CFG_IDS, settle_s: float = 1.5, extra_s: float = 3.0,
          handback_s: float = 1.0, log=None) -> ParkResult:
     """Rail held at stock under PMBus, PEX_RST, wait for config space, hand the rail back, check again.
 
@@ -260,7 +263,8 @@ def park(card, bdf: str, expect: int = DEVICE_8GB, settle_s: float = 1.5, extra_
         v = cfg_dword(bdf)
     r.cfg_held, r.link_s = v, time.monotonic() - t0
     say(f"config while held: {v:#010x} after {r.link_s:.1f} s")
-    if v != expect:
+    expect_ids = (expect,) if isinstance(expect, int) else tuple(expect)
+    if v not in expect_ids:
         r.note = "link not back while held: rail LEFT under PMBus control at stock; run park again"
         return r
     card.revert()
@@ -272,7 +276,7 @@ def park(card, bdf: str, expect: int = DEVICE_8GB, settle_s: float = 1.5, extra_
                   "config NOT read; run park again")
         return r
     r.cfg_after = cfg_dword(bdf)
-    r.ok = r.cfg_after == expect
+    r.ok = r.cfg_after == v
     if not r.ok:
         r.note = "config changed after handback"
     return r

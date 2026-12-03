@@ -1,0 +1,226 @@
+{
+  "sku": "8gb",
+  "source": "fuseplan.html (vfi_snap snapshot)",
+  "uuid": null,
+  "fingerprint": null,
+  "order": "compute (chain 1 block 8 last), memory (chain 1 block 19 last), PCIe, NVLink, SYS_PIPE",
+  "groups": [
+    "compute",
+    "memory",
+    "pcie"
+  ],
+  "burn": [
+    {
+      "row": 251,
+      "chain": 1,
+      "block": 11,
+      "old": "0xfc05",
+      "new": "0x0405",
+      "record": "0x040502c1",
+      "fields": [
+        "tpc_gpc0_disable"
+      ]
+    },
+    {
+      "row": 252,
+      "chain": 1,
+      "block": 12,
+      "old": "0x0fff",
+      "new": "0x0000",
+      "record": "0x00000301",
+      "fields": [
+        "tpc_gpc0_disable",
+        "tpc_gpc1_disable",
+        "tpc_gpc2_disable"
+      ]
+    },
+    {
+      "row": 253,
+      "chain": 1,
+      "block": 13,
+      "old": "0xf808",
+      "new": "0x0000",
+      "record": "0x00000341",
+      "fields": [
+        "tpc_gpc2_disable",
+        "tpc_gpc3_disable",
+        "tpc_gpc4_disable"
+      ]
+    },
+    {
+      "row": 254,
+      "chain": 1,
+      "block": 14,
+      "old": "0x080f",
+      "new": "0x0008",
+      "record": "0x00080381",
+      "fields": [
+        "tpc_gpc4_disable",
+        "tpc_gpc6_disable"
+      ]
+    },
+    {
+      "row": 255,
+      "chain": 1,
+      "block": 15,
+      "old": "0xf808",
+      "new": "0x0000",
+      "record": "0x000003c1",
+      "fields": [
+        "tpc_gpc6_disable",
+        "tpc_gpc7_disable",
+        "pes_disable"
+      ]
+    },
+    {
+      "row": 256,
+      "chain": 1,
+      "block": 16,
+      "old": "0x0381",
+      "new": "0x0000",
+      "record": "0x00000401",
+      "fields": [
+        "pes_disable"
+      ]
+    },
+    {
+      "row": 257,
+      "chain": 1,
+      "block": 8,
+      "old": "0xf89e",
+      "new": "0xf806",
+      "record": "0xf8060201",
+      "fields": [
+        "fbpa_disable",
+        "gpc_disable"
+      ]
+    },
+    {
+      "row": 258,
+      "chain": 1,
+      "block": 5,
+      "old": "0x9867",
+      "new": "0x8007",
+      "record": "0x80070141",
+      "fields": [
+        "fbio_disable"
+      ]
+    },
+    {
+      "row": 259,
+      "chain": 1,
+      "block": 6,
+      "old": "0x6601",
+      "new": "0x0601",
+      "record": "0x06010181",
+      "fields": [
+        "fbio_disable",
+        "fbpa_disable"
+      ]
+    },
+    {
+      "row": 260,
+      "chain": 1,
+      "block": 7,
+      "old": "0x0198",
+      "new": "0x0180",
+      "record": "0x018001c1",
+      "fields": [
+        "fbpa_disable"
+      ]
+    },
+    {
+      "row": 261,
+      "chain": 1,
+      "block": 20,
+      "old": "0x1986",
+      "new": "0x1800",
+      "record": "0x18000501",
+      "fields": [
+        "rop_l2_disable"
+      ]
+    },
+    {
+      "row": 262,
+      "chain": 1,
+      "block": 19,
+      "old": "0x4290",
+      "new": "0x4200",
+      "record": "0x420004c1",
+      "fields": [
+        "fbp_disable",
+        "rop_l2_disable"
+      ]
+    },
+    {
+      "row": 263,
+      "chain": 2,
+      "block": 39,
+      "old": "0x0782",
+      "new": "0x0582",
+      "record": "0x058209c2",
+      "fields": [
+        "disable_gen3_speed_bit9"
+      ]
+    },
+    {
+      "row": 264,
+      "chain": 2,
+      "block": 47,
+      "old": "0x0059",
+      "new": "0x0051",
+      "record": "0x00510bc2",
+      "fields": [
+        "pcie_magic_gen4_dis"
+      ]
+    },
+    {
+      "row": 265,
+      "chain": 2,
+      "block": 49,
+      "old": "0x00e4",
+      "new": "0x0024",
+      "record": "0x00240c42",
+      "fields": [
+        "pcie_boot_gen23_dis",
+        "pcie_boot_gen3_dis"
+      ]
+    }
+  ],
+  "targets": {
+    "fbio_disable": "0xc03000",
+    "fbpa_disable": "0xc03000",
+    "gpc_disable": "0x0",
+    "tpc_gpc0_disable": "0x0",
+    "tpc_gpc1_disable": "0x0",
+    "tpc_gpc2_disable": "0x0",
+    "tpc_gpc3_disable": "0x0",
+    "tpc_gpc4_disable": "0x0",
+    "tpc_gpc5_disable": "0x1",
+    "tpc_gpc6_disable": "0x0",
+    "tpc_gpc7_disable": "0x0",
+    "pes_disable": "0x0",
+    "fbp_disable": "0x840",
+    "rop_l2_disable": "0xc03000",
+    "disable_gen3_speed_bit9": "0x0",
+    "pcie_magic_gen4_dis": "0x0",
+    "pcie_boot_gen23_dis": "0x0",
+    "pcie_boot_gen3_dis": "0x0"
+  },
+  "analysis": {
+    "usable_fbp": 10,
+    "fb_gib": 80,
+    "sm_count": 126,
+    "sm_per_gpc": [
+      16,
+      16,
+      16,
+      16,
+      16,
+      14,
+      16,
+      16
+    ]
+  },
+  "warnings": []
+}

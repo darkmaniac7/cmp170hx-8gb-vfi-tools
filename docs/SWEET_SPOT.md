@@ -222,8 +222,9 @@ costs a power cycle per stall. Get the card owner's OK before you turn it on; `r
 
 - Leave the card as it is: no park, no further shot, no power cycle. `bootrun.sh` does not park a held card, and
   under the hunter (`NO_ON_HOLD=1`) it never runs an `ON_HOLD` hook.
-- Run your own active sense and write-window check on the held state, then decide on a burn with your own reviewed
-  tool and plan. Nothing here senses, arms or burns.
+- The hunter itself never senses, arms, or burns (`NO_ON_HOLD=1`). To verify and burn a reviewed plan on the held state,
+  use `./cimp start` or `./cimp burn` (`tools/burn/vfi_burn.py`). The burner core is arm-checked and partial-burn
+  verified on silicon; only a person at an interactive terminal can run it.
 - One note for whoever burns: on card G the burn arm step (SBFE shadow `0x821108` to 0, WDATA_WR_SECURE `0x82048C` to
   0) only stuck after EN_SW_OVERRIDE (`0x820040`) = 1: write it, read it back as 1, then sense and arm. The runner's
   classifier no longer writes that register after every shot (firmware patch 0005).

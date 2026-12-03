@@ -498,10 +498,22 @@ class SnapTests(unittest.TestCase):
                 fh.write(struct.pack("<I", v))
         return f
 
+    def _run_file(self, d, path):
+        """vfi_snap on a file standing in for BAR0 (the command line has no such option)."""
+        import vfi_snap
+
+        class A:
+            pass
+        a = A()
+        a.rows, a.die_id, a.bdf, a.label, a.outdir = False, None, BDF, "snap", os.path.join(d, "s")
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(buf):
+            rc = vc.main_guard(lambda: vfi_snap.run(a, {"vendor": "0x10de", "device": "0x20c2", "driver": None}, 6, path))
+        return rc, buf.getvalue()
+
     def test_snapshot_reads_and_saves_private(self):
         with tempfile.TemporaryDirectory() as d:
-            rc, out = run_tool("vfi_snap", ["--bdf", BDF, "--resource", self._bar(d, 0x00040000),
-                                            "--outdir", os.path.join(d, "s")])
+            rc, out = self._run_file(d, self._bar(d, 0x00040000))
             self.assertEqual(rc, 0, out)
             self.assertIn("under/stock", out)
             self.assertIn("BOOT_GEN23_DIS=", out)
@@ -580,14 +592,17 @@ class SnapTests(unittest.TestCase):
                 sim = Sim()
                 sim.e1 = e1
                 sim.read_vout = lambda: 301
-                saved, old = vc.sysfs, os.environ.get("VFI_PORT")
+                import vfi_snap
+                saved, old, lock = vc.sysfs, os.environ.get("VFI_PORT"), vfi_snap.take_card_lock
                 vc.sysfs = lambda bdf: Path(d) / "no-device"             # a config read would fail with an I/O error
+                vfi_snap.take_card_lock = lambda: os.open(os.devnull, os.O_RDONLY)
                 os.environ["VFI_PORT"] = "/dev/fake"
                 try:
                     with Rig(sim):
                         rc, out = run_tool("vfi_snap", ["--bdf", BDF, "--outdir", os.path.join(d, "s")])
                 finally:
                     vc.sysfs = saved
+                    vfi_snap.take_card_lock = lock
                     if old is None:
                         os.environ.pop("VFI_PORT")
                     else:
@@ -598,8 +613,7 @@ class SnapTests(unittest.TestCase):
     def test_poisoned_stops_before_other_reads(self):
         for ctrl in (0xBADF510E, 0xBAD00100):
             with self.subTest(fusectrl=hex(ctrl)), tempfile.TemporaryDirectory() as d:
-                rc, out = run_tool("vfi_snap", ["--bdf", BDF, "--resource", self._bar(d, ctrl),
-                                                "--outdir", os.path.join(d, "s")])
+                rc, out = self._run_file(d, self._bar(d, ctrl))
                 self.assertEqual(rc, 3, out)
                 self.assertIn("poisoned", out)
                 self.assertFalse(os.path.exists(os.path.join(d, "s")))

@@ -90,8 +90,9 @@ def main() -> int:
             cfg = vc.cfg_dword(a.bdf)
             cmd = vc.cfg_dword(a.bdf, 4) & 0xFFFF
             print(f"  config dword {cfg:#010x}, COMMAND {cmd:#06x}")
-            if cfg != vc.DEVICE_8GB:
-                bad.append(f"config dword {cfg:#010x} (expected {vc.DEVICE_8GB:#010x})")
+            if cfg not in vc.ALLOWED_8GB_CFG_IDS:
+                want_s = " or ".join(f"{x:#010x}" for x in vc.ALLOWED_8GB_CFG_IDS)
+                bad.append(f"config dword {cfg:#010x} (expected {want_s})")
             elif not cmd & 2:
                 if a.enable_decode:
                     with open(vc.sysfs(a.bdf) / "config", "r+b") as f:
@@ -102,7 +103,7 @@ def main() -> int:
                 else:
                     bad.append("memory decode is off (cold card, no driver): rerun with --enable-decode or "
                                f"setpci -s {a.bdf} COMMAND=0x0002")
-            if cfg == vc.DEVICE_8GB and cmd & 2:
+            if cfg in vc.ALLOWED_8GB_CFG_IDS and cmd & 2:
                 with vc.Bar0(a.bdf) as bar:
                     ctrl = bar.rd32(vc.FUSECTRL)
                     if vc.is_poisoned(ctrl) or ctrl == vc.UNREADABLE:

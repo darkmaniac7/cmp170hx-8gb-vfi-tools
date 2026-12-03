@@ -1,0 +1,1807 @@
+"""Red / Full A100 / Column-ECC / NVLink / Software A100 Automation offline test suite.
+
+All synthetic tests run completely offline with FakeCard OTP simulation and zero PCI touches.
+Optional real-artifact checks activate only when caller passes environment variables:
+  CIMP_RED_TEST_SNAP, CIMP_RED_TEST_DUMPS_DIR, CIMP_RED_TEST_IFR,
+  CIMP_RED_TEST_FLASHER, CIMP_RED_TEST_SPI_ROM, CIMP_RED_TEST_OC_PAYLOAD
+"""
+from __future__ import annotations
+
+import argparse
+import copy
+import glob
+import hashlib
+import json
+import os
+import struct
+import sys
+import tempfile
+import types
+import unittest
+from pathlib import Path
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+REPO = os.path.dirname(HERE)
+TOOLS = os.path.join(REPO, "tools")
+BURN_DIR = os.path.join(TOOLS, "burn")
+CIMP_DIR = os.path.join(TOOLS, "cimp")
+
+for _p in (HERE, TOOLS, BURN_DIR, CIMP_DIR):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
+
+import ffcheck as fc  # noqa: E402
+import ffmacro as fm  # noqa: E402
+import vfi_burn as vb  # noqa: E402
+if "ga100vfi" not in sys.modules:
+    try:
+        import ga100vfi  # noqa: F401
+    except ImportError:
+        for _name, _attrs in (("ga100vfi", ()), ("ga100vfi.bar0", ("Bar0", "restore")),
+                              ("ga100vfi.classify", ("classify",)), ("ga100vfi.glitch", ("Attempt", "Card"))):
+            _m = types.ModuleType(_name)
+            for _a in _attrs:
+                setattr(_m, _a, type(_a, (), {}) if _a[0].isupper() else (lambda *x, **k: None))
+            sys.modules[_name] = _m
+
+import vfi_common as vc  # noqa: E402
+import cimp as cimp_mod  # noqa: E402
+import cimp_a100 as ca  # noqa: E402
+import cimp_burn as cb  # noqa: E402
+import cimp_plan as cp  # noqa: E402
+import cimp_ui as cui  # noqa: E402
+from test_burn import FakeCard, Clock, noop  # noqa: E402
+
+SYNTH_SNAP_PATH = os.path.join(HERE, "burn_fixtures", "synth-snap.json")
+SYNTH_BDF = "0000:fe:00.0"
+
+GOOD_IOMEM = (
+    "00000000-0009ffff : System RAM\n"
+    "a0000000-bfffffff : PCI Bus 0000:fe\n"
+    "380000000000-383fffffffff : PCI Bus 0000:fe\n"
+    "  380000000000-381fffffffff : 0000:fe:00.0\n"
+)
+
+SMALL_IOMEM = (
+    "00000000-0009ffff : System RAM\n"
+    "380000000000-380fffffffff : PCI Bus 0000:fe\n"
+)
+
+GOOD_LSPCI_VV = (
+    "fe:00.0 3D controller: NVIDIA Corporation Device 20c2 (rev a1)\n"
+    "\tCapabilities: [bb0 v1] Physical Resizable BAR\n"
+    "\t\tBAR 1: current size: 64GB, supported: 64MB 128MB 256MB 512MB 1GB 2GB 4GB 8GB 16GB 32GB 64GB 128GB\n"
+)
+
+NO_REBAR_LSPCI_VV = (
+    "fe:00.0 3D controller: NVIDIA Corporation Device 20c2 (rev a1)\n"
+    "\tCapabilities: [60] Power Management version 3\n"
+)
+
+CLEAN_MODULES = "ext4 999424 1 - Live 0xffffffffc0100000\nvfio 57344 0 - Live 0xffffffffc0200000\n"
+DIRTY_MODULES = "nvidia 56000000 0 - Live 0xffffffffc0300000\next4 999424 1 - Live 0xffffffffc0100000\n"
+
+GOOD_NVFLASH_VERSION = (
+    "NVIDIA Firmware Update Utility (Version 5.821.0)\n"
+    "Sign-On Message       : GA100 PG199 SKU 230\n"
+    "Version               : 92.00.A0.00.03\n"
+    "Device ID             : 0x20B5\n"
+    "License Placeholder   : Present\n"
+    "InfoROM Version       : 1001.0230.00.03\n"
+)
+
+BAD_DID_NVFLASH_VERSION = (
+    "NVIDIA Firmware Update Utility (Version 5.821.0)\n"
+    "Version               : 92.00.4A.00.01\n"
+    "Device ID             : 0x20C2\n"
+    "License Placeholder   : Present\n"
+)
+
+UNSIGNED_NVFLASH_VERSION = (
+    "NVIDIA Firmware Update Utility (Version 5.821.0)\n"
+    "Version               : 92.00.A0.00.03\n"
+    "Device ID             : 0x20B5\n"
+    "License Placeholder   : Not Present\n"
+)
+
+OC_UNSUPPORTED_VERSION = (
+    "NVIDIA Firmware Update Utility (Version 5.821.0)\n"
+    "ERROR: Cannot recognize the image or unsupported bin file format.\n"
+)
+
+
+def _ff_word(chain: int, block: int, data16: int) -> int:
+    return ((data16 & 0xFFFF) << 16) | ((block & 0x3FF) << 6) | (chain & 0x1F)
+
+
+def _make_fake_elf64(path: Path) -> Path:
+    hdr = bytearray(64)
+    hdr[0:4] = b"\x7fELF"
+    hdr[4] = 2          # ELFCLASS64
+    hdr[5] = 1          # ELFDATA2LSB
+    hdr[6] = 1          # EV_CURRENT
+    struct.pack_into("<H", hdr, 16, 2)   # ET_EXEC
+    struct.pack_into("<H", hdr, 18, 62)  # EM_X86_64
+    path.write_bytes(bytes(hdr))
+    os.chmod(path, 0o755)
+    return path
+
+
+def _make_fake_pe_exe(path: Path) -> Path:
+    data = b"MZ" + b"\x90" * 62 + b"PE\x00\x00" + b"\x00" * 64
+    path.write_bytes(data)
+    os.chmod(path, 0o755)
+    return path
+
+
+def _make_synthetic_rom_bytes(size: int = 0x100000) -> bytes:
+    buf = bytearray(b"\xff" * size)
+    buf[0:4] = b"NVGI"
+    buf[0x5E00:0x5E02] = b"\x55\xaa"
+    buf[0x5E02] = 0x80
+    return bytes(buf)
+
+
+def _make_synthetic_ifr(include_een: bool = False, include_ecc: bool = False) -> bytes:
+    """Build a valid native NVFlash ROM v1.2 InfoROM image with BRD, OBD, RRL, RPR (and optional EEN/ECC)."""
+    def _obj(tag: bytes, ver: int, sub: int, body: bytes) -> bytes:
+        size = 8 + len(body)
+        hdr = bytearray(size)
+        hdr[0:3] = tag
+        hdr[3] = ver
+        hdr[4] = sub
+        struct.pack_into("<H", hdr, 5, size)
+        hdr[7] = 0
+        hdr[8:] = body
+        hdr[7] = (-sum(hdr)) & 0xFF
+        return bytes(hdr)
+
+    objs = [
+        (b"BRD", _obj(b"BRD", 1, 0, b"\x11\x22\x33\x44" * 4)),
+        (b"OBD", _obj(b"OBD", 1, 0, b"TEST-BOARD-0001\x00")),
+        (b"RRL", _obj(b"RRL", 1, 0, b"\xaa\xbb\xcc\xdd" * 8)),
+        (b"RPR", _obj(b"RPR", 1, 0, b"\x55\x66\x77\x88" * 4)),
+    ]
+    if include_een:
+        objs.append((b"EEN", _obj(b"EEN", 1, 0, bytes(0x68))))
+    if include_ecc:
+        objs.append((b"ECC", _obj(b"ECC", 6, 0, bytes(0x40))))
+
+    rom = bytearray(ca.IFR_ROM_SIZE)
+    rom[0:8] = b"ROM\x01\x02\x70\x00\x00"
+    cursor = ca.IFR_ROM_SIZE
+    body = bytearray()
+    for slot, (tag, blob) in zip(ca.IFR_DIRECTORY, objs):
+        struct.pack_into("<3sH", rom, slot, tag, cursor)
+        body.extend(blob)
+        cursor += len(blob)
+    return bytes(rom) + bytes(body)
+
+
+def _simulate_cold_boot_snapshot(base_snap_obj: dict, otp_rows: dict[int, int]) -> dict:
+    """Construct a faithful cold post-burn snapshot by replaying burned OTP rows into live registers."""
+    snap = copy.deepcopy(base_snap_obj)
+    snap["rows"] = ["0x%08x" % (otp_rows[r] & 0xFFFFFFFF) for r in range(512)]
+    blocks, _bit5 = fc.replay([otp_rows[r] & 0xFFFFFFFF for r in range(512)])
+
+    cur_core = fc.decode_fields(blocks, fc.FIELDS)
+    regs = snap["regs"]
+    # Update core floorsweep + PCIe registers from replay
+    regs["GPC_DISABLE"] = "0x%08x" % cur_core["gpc_disable"]
+    regs["FBP_DISABLE"] = "0x%08x" % cur_core["fbp_disable"]
+    regs["FBIO_DISABLE"] = "0x%08x" % cur_core["fbio_disable"]
+    if "FBP_R_820368" in regs:
+        regs["FBP_R_820368"] = "0x%08x" % cur_core["fbpa_disable"]
+    if "FBPA_DISABLE" in regs:
+        regs["FBPA_DISABLE"] = "0x%08x" % cur_core["fbpa_disable"]
+    if "ROP_L2_DISABLE" in regs:
+        regs["ROP_L2_DISABLE"] = "0x%08x" % cur_core["rop_l2_disable"]
+    if "PES_DISABLE" in regs:
+        regs["PES_DISABLE"] = "0x%08x" % cur_core["pes_disable"]
+    pg = snap.setdefault("per_gpc", {})
+    pg["tpc_disable"] = ["0x%08x" % cur_core["tpc_gpc%d_disable" % g] for g in range(8)]
+
+    # PCIe bits
+    for key, (rname, bit) in fc.SNAP_PCIE.items():
+        v = int(regs[rname], 0)
+        if cur_core[key]:
+            v |= (1 << bit)
+        else:
+            v &= ~(1 << bit)
+        regs[rname] = "0x%08x" % v
+
+    # Extended + NVLink registers from block 8, 9, 23
+    b8 = blocks.get((1, 8), 0)
+    b9 = blocks.get((1, 9), 0)
+    b23 = blocks.get((1, 23), 0)
+    if "OPT_SYS_PIPE_DISABLE" in regs:
+        regs["OPT_SYS_PIPE_DISABLE"] = "0x%08x" % ((b23 >> 4) & 0xFF)
+    if "OPT_SYS_PIPE_STATUS" in regs:
+        regs["OPT_SYS_PIPE_STATUS"] = "0x%08x" % ((b23 >> 4) & 0xFF)
+    if "OPT_NVDEC_DISABLE" in regs:
+        regs["OPT_NVDEC_DISABLE"] = "0x%08x" % ((b8 >> 11) & 0x1F)
+    if "OPT_NVDEC_STATUS" in regs:
+        regs["OPT_NVDEC_STATUS"] = "0x%08x" % ((b8 >> 11) & 0x1F)
+    if "OPT_NVJPG_DISABLE" in regs:
+        regs["OPT_NVJPG_DISABLE"] = "0x%08x" % ((b9 >> 2) & 1)
+    if "OPT_NVJPG_STATUS" in regs:
+        regs["OPT_NVJPG_STATUS"] = "0x%08x" % ((b9 >> 2) & 1)
+    if "OPT_OFA_DISABLE" in regs:
+        regs["OPT_OFA_DISABLE"] = "0x%08x" % ((b23 >> 3) & 1)
+    if "OPT_OFA_STATUS" in regs:
+        regs["OPT_OFA_STATUS"] = "0x%08x" % ((b23 >> 3) & 1)
+    if "OPT_NVLINK_DISABLE" in regs:
+        regs["OPT_NVLINK_DISABLE"] = "0x%08x" % (b23 & 0x7)
+    if "OPT_NVLINK_STATUS" in regs:
+        regs["OPT_NVLINK_STATUS"] = "0x%08x" % (b23 & 0x7)
+
+    # DEVIDA + PCI DID (identity.device + pci_did)
+    b37 = blocks.get((2, 37))
+    b38 = blocks.get((2, 38))
+    if b37 is not None and b38 is not None:
+        devida = ((b37 >> 1) & 0x7FFF) | ((b38 & 1) << 15)
+        if "DEVIDA" in regs:
+            regs["DEVIDA"] = "0x%08x" % devida
+        snap["pci_did"] = "0x%04x" % devida
+        if isinstance(snap.get("identity"), dict):
+            snap["identity"]["device"] = "0x%04x" % devida
+
+    # Update per_gpc.tpc_reconfig from C1/O24..O28 if present
+    if isinstance(pg.get("tpc_reconfig"), list) and len(pg["tpc_reconfig"]) == 8:
+        red_dec = fc.decode_fields(blocks, fc.RED_FIELDS)
+        pg["tpc_reconfig"] = ["0x%08x" % red_dec["reconfig_gpc%d" % g] for g in range(8)]
+
+    regs["DSOV"] = "0x00000001"
+    regs["EFP"] = "0x00000000"
+    return snap
+
+
+def _make_post_green_ext_synth_snap(o79_upper: int = 0x2D, reconfig_blocks: dict[int, int] | None = None) -> dict:
+    """Build a synthetic cold --ext snapshot that already has Green (compute/memory/pcie) complete,
+    stock CMP speed_select/reconfig/nvlink/DEVIDA, and realistic asymmetric r48/r49 column rows."""
+    base = json.loads(Path(SYNTH_SNAP_PATH).read_text(encoding="utf-8"))
+    snap_parsed = fc.load_snapshot(base)
+    otp = {r: snap_parsed["rows"][r] for r in range(512)}
+
+    # First run Green plan through FakeCard so Green is authentically complete on OTP rows
+    raw_base = json.dumps(base).encode("utf-8")
+    st, pbytes, det = cp.run_fuseplan_export(raw_base, {"compute": True, "memory": True, "pcie": True})
+    assert st == "ok" and pbytes is not None, det
+    g_plan = fc.load_plan(fc.parse_json(pbytes))
+    g_res = fc.check_plan(snap_parsed, g_plan)
+    assert not g_res["errors"], g_res["errors"]
+    card = FakeCard(otp)
+    rc = vb.session(fm.Bar0(card), g_plan, snap_parsed, g_res, "burn", log=noop, sleep=noop, clock=Clock())
+    assert rc == vb.RC_OK, f"Green setup burn failed rc={rc}"
+
+    # Append stock CMP Red FF records right after Green so replay matches a freshly Green-burned card
+    last_used = max(r for r in range(fc.FF_ROW_MIN, fc.FF_ROW_MAX + 1) if card.otp[r] != 0)
+    nxt = last_used + 1
+    extra_ff = [
+        _ff_word(2, 78, 0xDB6D),
+        _ff_word(2, 79, ((o79_upper & 0xFF) << 8) | 0xB6),
+    ]
+    rc_map = reconfig_blocks if reconfig_blocks is not None else {26: 0x0101}
+    for blk in range(24, 29):
+        if blk in rc_map:
+            extra_ff.append(_ff_word(1, blk, rc_map[blk]))
+    for w in extra_ff:
+        card.otp[nxt] = w
+        nxt += 1
+
+    # Realistic stock column fuses (r6/r7: b26=1 FP64 cap, b27=0, b28=0, b29=0; r48 != r49 with b5=0)
+    card.otp[6] = 0x86500003
+    card.otp[7] = 0x86500003
+    card.otp[48] = 0x000FDFD6
+    card.otp[49] = 0xA62FDFD6
+
+    # Populate --ext live registers and row_read_watch
+    ext_regs = {
+        "OPT_SYS_PIPE_DISABLE": "0x000000fe",
+        "OPT_SYS_PIPE_DEFECTIVE": "0x00000000",
+        "OPT_SYS_PIPE_STATUS": "0x000000fe",
+        "OPT_NVDEC_DISABLE": "0x0000001f",
+        "OPT_NVDEC_STATUS": "0x0000001f",
+        "OPT_NVJPG_DISABLE": "0x00000001",
+        "OPT_NVJPG_STATUS": "0x00000001",
+        "OPT_OFA_DISABLE": "0x00000001",
+        "OPT_OFA_STATUS": "0x00000001",
+        "OPT_NVLINK_DISABLE": "0x00000007",
+        "OPT_NVLINK_DEFECTIVE": "0x00000000",
+        "OPT_NVLINK_STATUS": "0x00000007",
+    }
+    base["regs"].update(ext_regs)
+    watch = list(base.get("row_read_watch") or [])
+    for k in ext_regs:
+        if k not in watch:
+            watch.append(k)
+    base["row_read_watch"] = watch
+    base.setdefault("per_gpc", {})["tpc_reconfig"] = ["0x00000000"] * 8
+    return _simulate_cold_boot_snapshot(base, card.otp)
+
+
+def _export_and_check(snap_obj: dict, groups: dict, *, allow_red_groups=None,
+                      devid_target: int | None = None, include_devidb: bool = True):
+    snap_raw = json.dumps(snap_obj).encode("utf-8")
+    snap = fc.load_snapshot(snap_obj)
+    st, pbytes, detail = cp.run_fuseplan_export(
+        snap_raw, groups,
+        allow_red_groups=allow_red_groups,
+        devid_target=devid_target,
+        include_devidb=include_devidb,
+    )
+    if st != "ok" or pbytes is None:
+        return st, None, None, detail
+    plan_obj = fc.parse_json(pbytes)
+    plan = fc.load_plan(plan_obj)
+    allowed = {g for g in groups if groups[g] and (g in fc.EXTENDED_GROUPS or g in fc.RED_GROUPS)}
+    if allow_red_groups:
+        allowed |= set(allow_red_groups)
+    res = fc.check_plan(snap, plan, allowed_groups=allowed)
+    return st, plan, res, detail
+
+
+class TestDualPciDid(unittest.TestCase):
+    def test_allowed_pci_devices_includes_20c2_and_20b5(self):
+        self.assertIn("0x20c2", vc.ALLOWED_8GB_DEVICES)
+        self.assertIn("0x20b5", vc.ALLOWED_8GB_DEVICES)
+        self.assertIn(0x20C2, fc.ALLOWED_8GB_DEVICES)
+        self.assertIn(0x20B5, fc.ALLOWED_8GB_DEVICES)
+
+    def test_snapshot_accepts_20c2_20b5_and_rejects_other(self):
+        base = json.loads(Path(SYNTH_SNAP_PATH).read_text(encoding="utf-8"))
+        s_legacy = fc.load_snapshot(base)
+        self.assertEqual(s_legacy["pci_did"], "0x20c2")
+
+        s20b5 = copy.deepcopy(base)
+        s20b5["identity"]["device"] = "0x20b5"
+        parsed = fc.load_snapshot(s20b5)
+        self.assertEqual(parsed["pci_did"], "0x20b5")
+
+        sbad = copy.deepcopy(base)
+        sbad["identity"]["device"] = "0x20b0"
+        with self.assertRaises(fc.PlanError):
+            fc.load_snapshot(sbad)
+
+    def test_cimp_plan_inspect_preserves_pci_did(self):
+        s20b5 = _make_post_green_ext_synth_snap()
+        s20b5["identity"]["device"] = "0x20b5"
+        with tempfile.TemporaryDirectory() as td:
+            p = os.path.join(td, "s20b5.json")
+            Path(p).write_text(json.dumps(s20b5), encoding="utf-8")
+            info = cp.inspect_snapshot(p)
+            self.assertEqual(info["summary"]["pci_did"], "0x20b5")
+
+
+class TestRedEndToEndFakeCardSynthetic(unittest.TestCase):
+    def test_full_lifecycle_yellow_red_column_devid_verify_and_rollback(self):
+        snap_post_green = _make_post_green_ext_synth_snap(o79_upper=0x2D, reconfig_blocks={26: 0x0101})
+
+        # Step A: Yellow pass (sys_pipe)
+        st, y_plan, y_res, det = _export_and_check(snap_post_green, {"sys_pipe": True})
+        self.assertEqual(st, "ok", det)
+        self.assertEqual(y_res["errors"], [])
+        y_snap = fc.load_snapshot(snap_post_green)
+        y_card = FakeCard({r: y_snap["rows"][r] for r in range(512)})
+        y_rc = vb.session(fm.Bar0(y_card), y_plan, y_snap, y_res, "burn", log=noop, sleep=noop, clock=Clock())
+        self.assertEqual(y_rc, vb.RC_OK)
+        snap_after_yellow = _simulate_cold_boot_snapshot(snap_post_green, y_card.otp)
+
+        # Step B: Full Red FF + Column pass (speed_select, reconfig, nvlink, col_fp64, col_ecc, col_row_remap, a100_devid)
+        red_groups = [
+            "speed_select", "reconfig", "nvlink",
+            "col_fp64", "col_ecc", "col_row_remap", "a100_devid",
+        ]
+        groups_dict = {g: True for g in red_groups}
+        st, r_plan, r_res, det = _export_and_check(
+            snap_after_yellow, groups_dict, allow_red_groups=red_groups,
+        )
+        self.assertEqual(st, "ok", det)
+        self.assertEqual(r_res["errors"], [])
+
+        # Verify exact FF record words and ordering (speed_select + reconfig strictly BEFORE a100_devid)
+        words = [r["word"] for r in r_plan["records"]]
+        self.assertIn(0x00001382, words)  # C2/O78 = 0x0000
+        self.assertIn(0x2D0013C2, words)  # C2/O79 = 0x2D00 (preserves die-private upper byte!)
+        self.assertIn(0x00000681, words)  # C1/O26 = 0x0000
+        self.assertIn(0x416A0942, words)  # C2/O37 = 0x416A (0x20B5)
+        self.assertIn(0x41EA0982, words)  # C2/O38 = 0x41EA (0x20F5)
+        idx_o78 = words.index(0x00001382)
+        idx_o79 = words.index(0x2D0013C2)
+        idx_rc = words.index(0x00000681)
+        idx_dv = words.index(0x416A0942)
+        self.assertLess(idx_o78, idx_dv)
+        self.assertLess(idx_o79, idx_dv)
+        self.assertLess(idx_rc, idx_dv)
+
+        # Verify exact 6 delta-only column writes
+        cws = r_plan["column_writes"]
+        self.assertEqual(len(cws), 6)
+        for cw in cws:
+            self.assertEqual(cw["delta_mask"], 1 << cw["bit"])
+            self.assertEqual(cw["after"], cw["before"] | cw["delta_mask"])
+
+        # Simulate full burn via FakeCard with per-row step_confirm
+        r_snap = fc.load_snapshot(snap_after_yellow)
+        r_card = FakeCard({r: r_snap["rows"][r] for r in range(512)})
+        stepped_rows = []
+        r_rc = vb.session(
+            fm.Bar0(r_card), r_plan, r_snap, r_res, "burn",
+            log=noop, sleep=noop, clock=Clock(),
+            confirm=lambda items: True,
+            step_confirm=lambda rec: (stepped_rows.append(rec["row"]) or True),
+        )
+        self.assertEqual(r_rc, vb.RC_OK)
+        self.assertEqual(len(stepped_rows), len(cws) + len(r_plan["records"]))
+
+        # Verify FakeCard received pure single-bit delta masks on EVERY column row write!
+        col_progs = [(addr, wdata) for addr, wdata in r_card.programs if addr < fc.FF_ROW_MIN]
+        self.assertEqual(len(col_progs), 6)
+        for addr, wdata in col_progs:
+            self.assertEqual(bin(wdata).count("1"), 1, f"row {addr} received non-delta wdata {wdata:#x}")
+        # Verify r48/r49 asymmetry preserved and ONLY bit 5 flipped
+        self.assertEqual(r_card.otp[48], 0x000FDFF6)
+        self.assertEqual(r_card.otp[49], 0xA62FDFF6)
+        # Verify r6/r7 bits 27+28 set and bit 29 STILL 0!
+        self.assertEqual(r_card.otp[6], 0x9E500003)
+        self.assertEqual(r_card.otp[7], 0x9E500003)
+        self.assertEqual((r_card.otp[6] >> 29) & 1, 0)
+        self.assertEqual((r_card.otp[7] >> 29) & 1, 0)
+
+        # Step C: Cold boot -> 0x20B5 snapshot -> vfi_burn verify + Node no-op check
+        snap_after_red = _simulate_cold_boot_snapshot(snap_after_yellow, r_card.otp)
+        self.assertEqual(snap_after_red["pci_did"], "0x20b5")
+
+        with tempfile.TemporaryDirectory() as td:
+            p_pre = os.path.join(td, "pre.json")
+            p_plan = os.path.join(td, "plan.json")
+            p_post = os.path.join(td, "post.json")
+            Path(p_pre).write_text(json.dumps(snap_after_yellow), encoding="utf-8")
+            Path(p_post).write_text(json.dumps(snap_after_red), encoding="utf-8")
+            # Re-export exact canonical plan bytes
+            st_e, p_bytes, det_e = cp.run_fuseplan_export(
+                Path(p_pre).read_bytes(), groups_dict, allow_red_groups=red_groups,
+            )
+            self.assertEqual(st_e, "ok", det_e)
+            Path(p_plan).write_bytes(p_bytes)
+
+            v_logs = []
+            v_rc = vb.cmd_verify(
+                argparse.Namespace(
+                    plan=p_plan, snapshot=p_pre, after=p_post,
+                    allow_group=red_groups,
+                    media_keep_off_nvdec=None, media_keep_off_nvjpg_ofa=None, media_sweep=None,
+                ),
+                log=v_logs.append,
+            )
+            self.assertEqual(v_rc, vb.RC_OK, "\n".join(v_logs))
+            self.assertTrue(any("COMPLETE" in ln for ln in v_logs), "\n".join(v_logs))
+
+            # Node no-op check on post-burn 0x20B5 snapshot
+            st_n, _, det_n = cp.run_fuseplan_export(
+                Path(p_post).read_bytes(), groups_dict, allow_red_groups=red_groups,
+            )
+            self.assertEqual(st_n, "noop", det_n)
+
+            # Step D: Rollback 0x20B5 -> 0x20C2 on the rebranded card!
+            st_rb, rb_plan, rb_res, det_rb = _export_and_check(
+                snap_after_red, {"a100_devid": True},
+                allow_red_groups=["a100_devid"], devid_target=0x20C2,
+            )
+            self.assertEqual(st_rb, "ok", det_rb)
+            self.assertEqual(rb_res["errors"], [])
+            rb_words = [r["word"] for r in rb_plan["records"]]
+            self.assertEqual(rb_words, [0x41840942, 0x41840982])
+
+            rb_snap = fc.load_snapshot(snap_after_red)
+            rb_card = FakeCard({r: rb_snap["rows"][r] for r in range(512)})
+            rb_rc = vb.session(fm.Bar0(rb_card), rb_plan, rb_snap, rb_res, "burn",
+                               log=noop, sleep=noop, clock=Clock())
+            self.assertEqual(rb_rc, vb.RC_OK)
+            snap_rolled_back = _simulate_cold_boot_snapshot(snap_after_red, rb_card.otp)
+            self.assertEqual(snap_rolled_back["pci_did"], "0x20c2")
+
+            # Verify rollback cleanly
+            p_rb_plan = os.path.join(td, "rb-plan.json")
+            p_rb_post = os.path.join(td, "rb-post.json")
+            st_rb2, rb_bytes, _ = cp.run_fuseplan_export(
+                Path(p_post).read_bytes(), {"a100_devid": True},
+                allow_red_groups=["a100_devid"], devid_target=0x20C2,
+            )
+            self.assertEqual(st_rb2, "ok")
+            Path(p_rb_plan).write_bytes(rb_bytes)
+            Path(p_rb_post).write_text(json.dumps(snap_rolled_back), encoding="utf-8")
+            rb_vlogs = []
+            rb_vrc = vb.cmd_verify(
+                argparse.Namespace(
+                    plan=p_rb_plan, snapshot=p_post, after=p_rb_post,
+                    allow_group=["a100_devid"],
+                    media_keep_off_nvdec=None, media_keep_off_nvjpg_ofa=None, media_sweep=None,
+                ),
+                log=rb_vlogs.append,
+            )
+            self.assertEqual(rb_vrc, vb.RC_OK, "\n".join(rb_vlogs))
+
+    def test_idempotent_column_resume_skips_already_programmed_row(self):
+        snap_obj = _make_post_green_ext_synth_snap()
+        col_groups = ["col_fp64", "col_ecc", "col_row_remap"]
+        st, plan, res, det = _export_and_check(
+            snap_obj, {g: True for g in col_groups}, allow_red_groups=col_groups,
+        )
+        self.assertEqual(st, "ok", det)
+        self.assertEqual(res["errors"], [])
+        self.assertEqual(len(plan["column_writes"]), 6)
+
+        # Simulate prior partial burn where row 6 bit 27 already took in OTP
+        snap = fc.load_snapshot(snap_obj)
+        otp = {r: snap["rows"][r] for r in range(512)}
+        otp[6] |= (1 << 27)
+        card = FakeCard(otp)
+        rc = vb.session(fm.Bar0(card), plan, snap, res, "burn", log=noop, sleep=noop, clock=Clock())
+        self.assertEqual(rc, vb.RC_OK)
+        # Only 5 remaining column writes programmed (row 6 bit 27 skipped!)
+        self.assertEqual(len(card.programs), 5)
+        self.assertNotIn((6, 1 << 27), card.programs)
+        self.assertEqual(card.otp[6], 0x9E500003)
+        self.assertEqual(card.otp[7], 0x9E500003)
+        self.assertEqual(card.otp[48], 0x000FDFF6)
+        self.assertEqual(card.otp[49], 0xA62FDFF6)
+
+
+class TestDynamicReconfigAndDiePrivateO79(unittest.TestCase):
+    def test_dynamic_reconfig_scans_all_five_blocks(self):
+        for rc_map, want_words in [
+            ({26: 0x0001, 27: 0x0100}, [0x00000681, 0x000006C1]),
+            ({24: 0x0100, 28: 0x0001}, [0x00000601, 0x00000701]),
+            ({25: 0x0101}, [0x00000641]),
+        ]:
+            snap_obj = _make_post_green_ext_synth_snap(reconfig_blocks=rc_map)
+            st, plan, res, det = _export_and_check(
+                snap_obj, {"reconfig": True}, allow_red_groups=["reconfig"],
+            )
+            self.assertEqual(st, "ok", det)
+            self.assertEqual(res["errors"], [])
+            self.assertEqual([r["word"] for r in plan["records"]], want_words)
+
+    def test_o79_upper_byte_preserved_across_dies_and_tamper_refused(self):
+        for upper in (0x2B, 0x2D, 0x2E, 0x2F, 0x31):
+            snap_obj = _make_post_green_ext_synth_snap(o79_upper=upper)
+            st, plan, res, det = _export_and_check(
+                snap_obj, {"speed_select": True}, allow_red_groups=["speed_select"],
+            )
+            self.assertEqual(st, "ok", det)
+            self.assertEqual(res["errors"], [])
+            want_o79 = _ff_word(2, 79, upper << 8)
+            self.assertEqual([r["word"] for r in plan["records"]], [0x00001382, want_o79])
+
+            # Tamper upper byte to hardcoded 0x2E (when upper != 0x2E) -> ffcheck MUST refuse!
+            if upper != 0x2E:
+                bad_plan = copy.deepcopy(plan)
+                bad_plan["records"][1]["new"] = 0x2E00
+                bad_plan["records"][1]["word"] = _ff_word(2, 79, 0x2E00)
+                bad_res = fc.check_plan(fc.load_snapshot(snap_obj), bad_plan, allowed_groups={"speed_select"})
+                self.assertTrue(bad_res["errors"], "Tampered O79 upper byte was not refused")
+
+    def test_no_devidb_emits_only_c2_o37(self):
+        snap_obj = _make_post_green_ext_synth_snap()
+        st, plan, res, det = _export_and_check(
+            snap_obj,
+            {"speed_select": True, "reconfig": True, "a100_devid": True},
+            allow_red_groups=["speed_select", "reconfig", "a100_devid"],
+            include_devidb=False,
+        )
+        self.assertEqual(st, "ok", det)
+        self.assertEqual(res["errors"], [])
+        words = [r["word"] for r in plan["records"]]
+        self.assertIn(0x416A0942, words)
+        self.assertNotIn(0x41EA0982, words)
+
+
+class TestRedAndColumnRefusals(unittest.TestCase):
+    def test_column_static_denylist_and_defense_in_depth(self):
+        # r6/r7 bit 29 (OPT_ECC_EN_CONTROL permanent kill), r0/r1, defect rows 16..47, unknown bit, non-delta mask
+        bad_writes = [
+            {"row": 6, "bit": 29, "delta_mask": 1 << 29, "before": 0x86500003, "after": 0xA6500003, "group": "col_ecc", "field": "bad", "name": "OPT_ECC_EN_CONTROL"},
+            {"row": 7, "bit": 29, "delta_mask": 1 << 29, "before": 0x86500003, "after": 0xA6500003, "group": "col_ecc", "field": "bad", "name": "OPT_ECC_EN_CONTROL"},
+            {"row": 0, "bit": 0, "delta_mask": 1, "before": 0, "after": 1, "group": "col_ecc", "field": "bad", "name": "r0"},
+            {"row": 1, "bit": 0, "delta_mask": 1, "before": 0, "after": 1, "group": "col_ecc", "field": "bad", "name": "r1"},
+            {"row": 16, "bit": 5, "delta_mask": 0x20, "before": 0, "after": 0x20, "group": "col_row_remap", "field": "bad", "name": "defect"},
+            {"row": 47, "bit": 5, "delta_mask": 0x20, "before": 0, "after": 0x20, "group": "col_row_remap", "field": "bad", "name": "defect"},
+            {"row": 6, "bit": 28, "delta_mask": 0x96500003, "before": 0x86500003, "after": 0x96500003, "group": "col_ecc", "field": "opt_ecc_en", "name": "OPT_ECC_EN"},
+        ]
+        for cw in bad_writes:
+            errs = fc.validate_column_write_static(cw)
+            self.assertTrue(errs, f"Static validator failed to refuse {cw}")
+
+        # Defense-in-depth in ffmacro.program_column_row
+        card = FakeCard({r: 0 for r in range(512)})
+        card.otp[6] = 0x86500003
+        card.reg[fm.EFP_STATUS] = 1
+        card.reg[fm.EN_SW_OVERRIDE] = 1
+        bar = fm.Bar0(card)
+        fm.arm(bar)
+        with self.assertRaises(fm.FuseError):
+            fm.program_column_row(bar, 6, 1 << 29, 0x86500003)
+        with self.assertRaises(fm.FuseError):
+            fm.program_column_row(bar, 16, 1 << 5, 0)
+        with self.assertRaises(fm.FuseError):
+            fm.program_column_row(bar, 6, 0x86500003 | (1 << 28), 0x86500003)  # non-delta refused!
+        self.assertEqual(card.programs, [])
+
+    def test_cold_dump_eligibility_refusals(self):
+        # col_ecc refused if r6/r7 bit 29 is set
+        s_b29 = _make_post_green_ext_synth_snap()
+        s_b29["rows"][6] = "0x%08x" % (0x86500003 | (1 << 29))
+        st, _pl, _res, det = _export_and_check(s_b29, {"col_ecc": True}, allow_red_groups=["col_ecc"])
+        self.assertNotEqual(st, "ok", "col_ecc must refuse when r6 bit 29 is set")
+
+        # col_fp64 refused if r6/r7 bit 26 is 0 OR asymmetric bit 27
+        s_nob26 = _make_post_green_ext_synth_snap()
+        s_nob26["rows"][6] = "0x%08x" % (0x86500003 & ~(1 << 26))
+        s_nob26["rows"][7] = "0x%08x" % (0x86500003 & ~(1 << 26))
+        st, _pl, _res, det = _export_and_check(s_nob26, {"col_fp64": True}, allow_red_groups=["col_fp64"])
+        self.assertNotEqual(st, "ok", "col_fp64 must refuse when bit 26 is 0")
+
+        s_asym27 = _make_post_green_ext_synth_snap()
+        s_asym27["rows"][6] = "0x%08x" % (0x86500003 | (1 << 27))
+        st_a, _pl, _res, _det = _export_and_check(s_asym27, {"col_fp64": True}, allow_red_groups=["col_fp64"])
+        self.assertNotEqual(st_a, "ok", "col_fp64 must refuse when bit 27 is asymmetric across r6/r7")
+
+        # col_opengl refused if r6/r7 bit 19 is set
+        s_b19 = _make_post_green_ext_synth_snap()
+        s_b19["rows"][7] = "0x%08x" % (0x86500003 | (1 << 19))
+        st, _pl, _res, det = _export_and_check(s_b19, {"col_opengl": True}, allow_red_groups=["col_opengl"])
+        self.assertNotEqual(st, "ok", "col_opengl must refuse when bit 19 is set")
+
+    def test_a100_devid_preconditions_refused(self):
+        # 1. Green incomplete -> refused
+        raw_incomplete = json.loads(Path(SYNTH_SNAP_PATH).read_text(encoding="utf-8"))
+        st, _, _, _ = _export_and_check(raw_incomplete, {"a100_devid": True}, allow_red_groups=["a100_devid"])
+        self.assertNotEqual(st, "ok")
+
+        # 2. Missing speed_select / reconfig before DEVIDA -> refused
+        snap_pg = _make_post_green_ext_synth_snap()
+        st_no_ss, _, _, det_no_ss = _export_and_check(
+            snap_pg, {"reconfig": True, "a100_devid": True}, allow_red_groups=["reconfig", "a100_devid"],
+        )
+        self.assertNotEqual(st_no_ss, "ok", "DEVIDA without speed_select must refuse")
+
+        st_no_rc, _, _, det_no_rc = _export_and_check(
+            snap_pg, {"speed_select": True, "a100_devid": True}, allow_red_groups=["speed_select", "a100_devid"],
+        )
+        self.assertNotEqual(st_no_rc, "ok", "DEVIDA without reconfig must refuse")
+
+        # 3. Reordered plan placing DEVIDA BEFORE speed_select -> ffcheck MUST refuse!
+        st_ok, good_plan, good_res, det_ok = _export_and_check(
+            snap_pg,
+            {"speed_select": True, "reconfig": True, "a100_devid": True},
+            allow_red_groups=["speed_select", "reconfig", "a100_devid"],
+        )
+        self.assertEqual(st_ok, "ok", det_ok)
+        self.assertEqual(good_res["errors"], [])
+        reordered = copy.deepcopy(good_plan)
+        reordered["records"] = list(reversed(reordered["records"]))
+        # Keep sequential row numbers to test ordering gate specifically
+        first_row = good_plan["records"][0]["row"]
+        for i, rec in enumerate(reordered["records"]):
+            rec["row"] = first_row + i
+        reord_res = fc.check_plan(
+            fc.load_snapshot(snap_pg), reordered,
+            allowed_groups={"speed_select", "reconfig", "a100_devid"},
+        )
+        self.assertTrue(reord_res["errors"], "DEVIDA ordered before speed_select/reconfig must refuse")
+
+        # 4. Fewer than 12 blank FF rows remaining before row 488 -> refused!
+        snap_tight = _make_post_green_ext_synth_snap()
+        # Fill FF rows up to row 475 so after 5 Red FF records (476..480) only 7 blank rows remain (< 12!)
+        for r in range(340, 476):
+            if int(snap_tight["rows"][r], 0) == 0:
+                snap_tight["rows"][r] = "0x%08x" % _ff_word(2, 78, 0xDB6D)
+        st_tight, _, _, _ = _export_and_check(
+            snap_tight,
+            {"speed_select": True, "reconfig": True, "a100_devid": True},
+            allow_red_groups=["speed_select", "reconfig", "a100_devid"],
+        )
+        self.assertNotEqual(st_tight, "ok", "DEVIDA with <12 blank FF rows remaining must refuse")
+
+    def test_vfi_burn_refuses_yes_and_no_step_for_red(self):
+        snap_pg = _make_post_green_ext_synth_snap()
+        with tempfile.TemporaryDirectory() as td:
+            p_snap = os.path.join(td, "snap.json")
+            p_plan = os.path.join(td, "plan.json")
+            Path(p_snap).write_text(json.dumps(snap_pg), encoding="utf-8")
+            st, pbytes, det = cp.run_fuseplan_export(
+                Path(p_snap).read_bytes(), {"speed_select": True}, allow_red_groups=["speed_select"],
+            )
+            self.assertEqual(st, "ok", det)
+            Path(p_plan).write_bytes(pbytes)
+            psha = fc.sha256_file(p_plan)
+            ssha = fc.sha256_file(p_snap)
+
+            # --yes MUST be refused for Red
+            logs_yes = []
+            rc_yes = vb.cmd_card(
+                argparse.Namespace(
+                    cmd="burn", bdf=SYNTH_BDF, plan=p_plan, snapshot=p_snap,
+                    plan_sha256=psha, snapshot_sha256=ssha, outdir=td,
+                    allow_group=["speed_select"], allow_red_group=[],
+                    yes=True, step=True, test_row_only=False,
+                    complete_partial=False, partial_journal="",
+                    media_keep_off_nvdec=None, media_keep_off_nvjpg_ofa=None, media_sweep=None,
+                ),
+                log=logs_yes.append,
+            )
+            self.assertEqual(rc_yes, vb.RC_REFUSED)
+            self.assertTrue(any("--yes" in ln for ln in logs_yes), "\n".join(logs_yes))
+
+            # --no-step (step=False) MUST be refused for Red
+            logs_ns = []
+            rc_ns = vb.cmd_card(
+                argparse.Namespace(
+                    cmd="burn", bdf=SYNTH_BDF, plan=p_plan, snapshot=p_snap,
+                    plan_sha256=psha, snapshot_sha256=ssha, outdir=td,
+                    allow_group=["speed_select"], allow_red_group=[],
+                    yes=False, step=False, test_row_only=False,
+                    complete_partial=False, partial_journal="",
+                    media_keep_off_nvdec=None, media_keep_off_nvjpg_ofa=None, media_sweep=None,
+                ),
+                log=logs_ns.append,
+            )
+            self.assertEqual(rc_ns, vb.RC_REFUSED)
+            self.assertTrue(any("--no-step" in ln for ln in logs_ns), "\n".join(logs_ns))
+
+            # Clean zero-ceremony Red burn: never prompts for ENABLE RED or ENABLE/SWEEP before session() (BURN <n> + GO <row>)
+            prompts_seen = []
+            seen_sessions = []
+            orig = (vb.is_root, vb.take_lock, vb.host_checks, vb.open_card, vb.session, vb.tty_input)
+            class _DM:
+                def close(self): pass
+                def release(self): pass
+            try:
+                vb.is_root = lambda: True
+                vb.take_lock = lambda path=None: os.open(os.path.join(td, "rlock"), os.O_RDWR | os.O_CREAT, 0o600)
+                vb.host_checks = lambda bdf: None
+                vb.open_card = lambda bdf, read_only=False: (_DM(), _DM())
+                vb.session = lambda bar, *a, **k: seen_sessions.append((k.get("confirm") is not None, k.get("step_confirm") is not None)) or vb.RC_OK
+                vb.tty_input = lambda p: prompts_seen.append(p) or ""
+                logs_ok = []
+                rc_ok = vb.cmd_card(
+                    argparse.Namespace(
+                        cmd="burn", bdf=SYNTH_BDF, plan=p_plan, snapshot=p_snap,
+                        plan_sha256=psha, snapshot_sha256=ssha, outdir=td,
+                        allow_group=["speed_select"], allow_red_group=[],
+                        yes=False, step=True, test_row_only=False,
+                        complete_partial=False, partial_journal="",
+                        media_keep_off_nvdec=None, media_keep_off_nvjpg_ofa=None, media_sweep=None,
+                    ),
+                    log=logs_ok.append,
+                )
+            finally:
+                vb.is_root, vb.take_lock, vb.host_checks, vb.open_card, vb.session, vb.tty_input = orig
+            self.assertEqual(rc_ok, vb.RC_OK, "\n".join(logs_ok))
+            self.assertEqual(prompts_seen, [], "Red burn must not prompt for ENABLE RED before BURN <n> / GO <row>")
+            self.assertEqual(seen_sessions, [(True, True)])
+
+
+class TestA100PreflightAndSoftwareAutomation(unittest.TestCase):
+    def _setup_good_kit(self, td: str):
+        base = Path(td)
+        flasher = _make_fake_elf64(base / "nvflashk")
+        rom = base / "a100_20b5.rom"
+        rom.write_bytes(_make_synthetic_rom_bytes())
+        bdir = base / "backups"
+        bdir.mkdir()
+        (bdir / "stock-cmp.rom").write_bytes(_make_synthetic_rom_bytes(0x80000))
+        (bdir / "stock-cmp.ifr").write_bytes(_make_synthetic_ifr())
+        ca.create_backup_manifest(bdir, "stock-cmp.rom", "stock-cmp.ifr", card="testcard", bdf=SYNTH_BDF)
+        return flasher, rom, bdir
+
+    def test_remote_preflight_bound_driver_isolation(self):
+        # Remote telemetry must not read local host /sys/bus/pci/devices/<bdf>/driver,
+        # and remote non-stub bound_driver or sys_module_nvidia=True must refuse.
+        with tempfile.TemporaryDirectory() as td:
+            flasher, rom, bdir = self._setup_good_kit(td)
+            plan_20b5 = {
+                "groups": ["a100_devid"],
+                "writes": [
+                    {"row": 336, "value_hex": "0x416a0942", "desc": "DEVIDA"},
+                    {"row": 337, "value_hex": "0x41ea0982", "desc": "DEVIDB"},
+                ],
+            }
+            r_ok = ca.run_preflight(
+                bdf="0000:0c:00.0", flasher=str(flasher), rom=str(rom), backup_dir=str(bdir),
+                iomem_text=GOOD_IOMEM, lspci_vv_text=GOOD_LSPCI_VV, modules_text=CLEAN_MODULES,
+                sys_module_nvidia=False, bound_driver="pci-stub", class_hex="0x030200",
+                version_output=GOOD_NVFLASH_VERSION,
+            )
+            self.assertTrue(r_ok["ok"], r_ok["errors"])
+            r_none_drv = ca.run_preflight(
+                bdf="0000:0c:00.0", flasher=str(flasher), rom=str(rom), backup_dir=str(bdir),
+                iomem_text=GOOD_IOMEM, lspci_vv_text=GOOD_LSPCI_VV, modules_text=CLEAN_MODULES,
+                sys_module_nvidia=None, bound_driver=None, class_hex="0x030200",
+                version_output=GOOD_NVFLASH_VERSION,
+            )
+            self.assertTrue(r_none_drv["ok"], r_none_drv["errors"])
+            r_mlx = ca.run_preflight(
+                bdf="0000:0c:00.0", flasher=str(flasher), rom=str(rom), backup_dir=str(bdir),
+                iomem_text=GOOD_IOMEM, lspci_vv_text=GOOD_LSPCI_VV, modules_text=CLEAN_MODULES,
+                sys_module_nvidia=False, bound_driver="mlx5_core", class_hex="0x030200",
+                version_output=GOOD_NVFLASH_VERSION,
+            )
+            self.assertFalse(r_mlx["ok"])
+            self.assertTrue(any("mlx5_core" in e for e in r_mlx["errors"]))
+            r_nv = ca.run_preflight(
+                bdf="0000:0c:00.0", flasher=str(flasher), rom=str(rom), backup_dir=str(bdir),
+                iomem_text=GOOD_IOMEM, lspci_vv_text=GOOD_LSPCI_VV, modules_text=CLEAN_MODULES,
+                sys_module_nvidia=True, bound_driver="pci-stub", class_hex="0x030200",
+                version_output=GOOD_NVFLASH_VERSION,
+            )
+            self.assertFalse(r_nv["ok"])
+            pf_bad_drv = cb.check_a100_preflight_for_burn(
+                plan_20b5, bdf="0000:0c:00.0", flasher_path=str(flasher), rom_path=str(rom),
+                backup_dir=str(bdir), iomem_text=GOOD_IOMEM, lspci_vv_text=GOOD_LSPCI_VV,
+                modules_text=CLEAN_MODULES, pci_class_text="0x030200",
+                bound_driver="vfio-pci", sys_module_nvidia=False, check_host=True,
+            )
+            self.assertFalse(pf_bad_drv["ok"])
+            self.assertTrue(any("vfio-pci" in e for e in pf_bad_drv["errors"]))
+
+    def test_audit_fixes_unbound_driver_signals_dieid_devid_rescue_ffcheck(self):
+        import subprocess
+        # Fix 0: unbound PCI device shell check ([ -L .../driver ]) returns "" not "driver"
+        with tempfile.TemporaryDirectory() as td:
+            fake_dev = Path(td) / "0000:0c:00.0"
+            fake_dev.mkdir()
+            cmd_unbound = f'[ -L "{fake_dev}/driver" ] && basename "$(readlink -f "{fake_dev}/driver")" || true'
+            out_u = subprocess.check_output(["bash", "-c", cmd_unbound], text=True).strip()
+            self.assertEqual(out_u, "", "unbound device must yield empty bound_driver, not 'driver'")
+            stub_dir = Path(td) / "pci-stub"
+            stub_dir.mkdir()
+            (fake_dev / "driver").symlink_to(stub_dir)
+            out_b = subprocess.check_output(["bash", "-c", cmd_unbound], text=True).strip()
+            self.assertEqual(out_b, "pci-stub")
+
+        # Fix 1: _uninterrupted_write ignores SIGINT, SIGTERM, SIGHUP, SIGQUIT, SIGTSTP and restores them
+        import signal
+        before_sigs = {s: signal.getsignal(s) for s in ca._UNINTERRUPTED_SIGNALS}
+        for name in ("SIGINT", "SIGTERM", "SIGHUP", "SIGQUIT", "SIGTSTP"):
+            if hasattr(signal, name):
+                self.assertIn(getattr(signal, name), ca._UNINTERRUPTED_SIGNALS)
+        with ca._uninterrupted_write():
+            for s in ca._UNINTERRUPTED_SIGNALS:
+                self.assertEqual(signal.getsignal(s), signal.SIG_IGN)
+        for s, h in before_sigs.items():
+            self.assertEqual(signal.getsignal(s), h)
+
+        # Fix 2 & Fix 3: die-ID bound backup verification + flash-vbios 0x20B5 guard
+        with tempfile.TemporaryDirectory() as td:
+            flasher, rom, bdir = self._setup_good_kit(td)
+            snap_a = _make_post_green_ext_synth_snap()
+            did_a = ca.die_id_sha256_from_snapshot(snap_a)
+            snap_b = copy.deepcopy(snap_a)
+            snap_b["rows"][8] = (int(snap_b["rows"][8], 16) ^ 0x1) if isinstance(snap_b["rows"][8], str) else (snap_b["rows"][8] ^ 1)
+            did_b = ca.die_id_sha256_from_snapshot(snap_b)
+            self.assertNotEqual(did_a, did_b)
+
+            # Unbound manifest (no die_id_sha256) must FAIL when expected_die_id_sha256 is supplied
+            r_unb = ca.verify_backup_dir(bdir, card="testcard", expected_die_id_sha256=did_a)
+            self.assertFalse(r_unb["ok"])
+            self.assertIn("die_id_sha256", r_unb["error"])
+
+            # Bind manifest to card A -> passes for A, refuses for B
+            ca.create_backup_manifest(bdir, "stock-cmp.rom", "stock-cmp.ifr",
+                                      card="testcard", bdf=SYNTH_BDF, pci_did="0x20c2", die_id_sha256=did_a)
+            self.assertTrue(ca.verify_backup_dir(bdir, card="testcard", expected_die_id_sha256=did_a)["ok"])
+            r_wrong = ca.verify_backup_dir(bdir, card="testcard", expected_die_id_sha256=did_b)
+            self.assertFalse(r_wrong["ok"])
+            self.assertIn("another card", r_wrong["error"])
+
+            # Burn gate refuses another card's backup when expected_die_id_sha256 mismatches
+            plan_20b5 = {"groups": ["a100_devid"], "writes": [{"row": 336, "value_hex": "0x416a0942", "desc": "DEVIDA"}]}
+            pf_wrong = cb.check_a100_preflight_for_burn(
+                plan_20b5, flasher_path=str(flasher), rom_path=str(rom), backup_dir=str(bdir),
+                card="testcard", expected_die_id_sha256=did_b, check_host=False,
+            )
+            self.assertFalse(pf_wrong["ok"])
+
+            # flash-vbios refuses 0x20C2 and mismatched snapshot die-ID before -6
+            iom_p = Path(td) / "iomem"
+            lsp_p = Path(td) / "lspci"
+            mod_p = Path(td) / "modules"
+            sna_p = Path(td) / "snap_a.json"
+            snb_p = Path(td) / "snap_b.json"
+            iom_p.write_text(GOOD_IOMEM, encoding="utf-8")
+            lsp_p.write_text(GOOD_LSPCI_VV, encoding="utf-8")
+            mod_p.write_text(CLEAN_MODULES, encoding="utf-8")
+            sna_p.write_text(json.dumps(snap_a), encoding="utf-8")
+            snb_p.write_text(json.dumps(snap_b), encoding="utf-8")
+            rc_20c2 = ca.main(argv=[
+                "flash-vbios", "--bdf", SYNTH_BDF, "--flasher", str(flasher), "--rom", str(rom),
+                "--backup-dir", str(bdir), "--card", "testcard", "--dry-run",
+                "--iomem-file", str(iom_p), "--lspci-file", str(lsp_p), "--modules-file", str(mod_p),
+                "--class-hex", "0x030200", "--device-hex", "0x20c2", "--snapshot", str(sna_p),
+            ])
+            self.assertEqual(rc_20c2, 1, "flash-vbios must refuse 0x20C2 card")
+            rc_wrong_did = ca.main(argv=[
+                "flash-vbios", "--bdf", SYNTH_BDF, "--flasher", str(flasher), "--rom", str(rom),
+                "--backup-dir", str(bdir), "--card", "testcard", "--dry-run",
+                "--iomem-file", str(iom_p), "--lspci-file", str(lsp_p), "--modules-file", str(mod_p),
+                "--class-hex", "0x030200", "--device-hex", "0x20b5", "--snapshot", str(snb_p),
+            ])
+            self.assertEqual(rc_wrong_did, 1, "flash-vbios must refuse backup from another die ID")
+
+        # Fix 4: standalone rescue/park/preflight accept both 0x20c210de and 0x20b510de
+        for rel in ("tools/vfi_park.py", "tools/vfi_rescue.py", "tools/vfi_preflight.py"):
+            src = (Path(REPO) / rel).read_text(encoding="utf-8")
+            self.assertIn("ALLOWED_8GB_CFG_IDS", src, f"{rel} must accept ALLOWED_8GB_CFG_IDS")
+
+        # Fix 5: ffcheck requires live tpc_reconfig for reconfig, live DEVIDA for a100_devid, and valid DEVIDB
+        snap_base = _make_post_green_ext_synth_snap()
+        st, p_rc, _, detail = _export_and_check(
+            snap_base, {"reconfig": True}, allow_red_groups=("reconfig",),
+        )
+        self.assertEqual(st, "ok", detail)
+        snap_no_trc = copy.deepcopy(snap_base)
+        snap_no_trc.get("per_gpc", {}).pop("tpc_reconfig", None)
+        res_no_trc = fc.check_plan(fc.load_snapshot(snap_no_trc), p_rc, allowed_groups=("reconfig",))
+        self.assertTrue(any("tpc_reconfig" in e for e in res_no_trc["errors"]), res_no_trc["errors"])
+
+        st2, p_dev, _, detail2 = _export_and_check(
+            snap_base,
+            {"speed_select": True, "reconfig": True, "a100_devid": True},
+            allow_red_groups=("speed_select", "reconfig", "a100_devid"),
+        )
+        self.assertEqual(st2, "ok", detail2)
+        snap_no_devida = copy.deepcopy(snap_base)
+        snap_no_devida.get("regs", {}).pop("DEVIDA", None)
+        res_no_dev = fc.check_plan(
+            fc.load_snapshot(snap_no_devida), p_dev,
+            allowed_groups=("speed_select", "reconfig", "a100_devid"),
+        )
+        self.assertTrue(any("DEVIDA" in e for e in res_no_dev["errors"]), res_no_dev["errors"])
+
+        # Corrupt replayed DEVIDB to an unexpected value (0x2082) -> ffcheck must refuse
+        snap_bad_b = copy.deepcopy(snap_base)
+        otp_b = {i: (int(v, 16) if isinstance(v, str) else int(v)) for i, v in enumerate(snap_bad_b["rows"])}
+        next_free = next(r for r in range(300, 488) if otp_b[r] == 0)
+        otp_b[next_free] = _ff_word(2, 38, 0x4104)
+        snap_bad_b = _simulate_cold_boot_snapshot(snap_bad_b, otp_b)
+        res_bad_b = fc.check_plan(
+            fc.load_snapshot(snap_bad_b), p_dev,
+            allowed_groups=("speed_select", "reconfig", "a100_devid"),
+        )
+        self.assertTrue(any("DEVIDB" in e for e in res_bad_b["errors"]), res_bad_b["errors"])
+
+    def test_live_die_id_read_and_flash_override_refusal(self):
+        from unittest import mock
+        tools_dir = str(Path(REPO) / "tools")
+        if tools_dir not in sys.path:
+            sys.path.insert(0, tools_dir)
+        import cardlock
+        import vfi_common as vc
+        import vfi_snap as vs
+
+        # 1. Exercise real read_live_die_id_sha256 with REAL mmap bar.mm + bar.mm.close() (no .mv, enforces mv32.release())
+        import mmap
+        import struct as _st
+        want_words = [0x11223344 + i for i in range(8)]
+        want_did = ca.die_id_sha256_from_rows(want_words)
+
+        class _RealMmapBar0:
+            def __init__(self, bdf):
+                self.mm = mmap.mmap(-1, 0x830000)
+                _st.pack_into("<I", self.mm, vs.CTRL, 4 << 16)  # idle FUSECTRL
+            def __enter__(self):
+                return self
+            def __exit__(self, *exc):
+                self.mm.close()  # raises BufferError if memoryview(bar.mm) was not released!
+                return False
+
+        def _fake_read_fuse_rows(rd, wr, idle, rows, timeout=0.2, stop=None):
+            self.assertTrue(idle())
+            return {r: want_words[r - 8] for r in rows}
+
+        r_fd, w_fd = os.pipe()
+        os.close(w_fd)
+        with mock.patch.object(cardlock, "take", return_value=r_fd) as m_take,              mock.patch.object(vc, "cfg_dword", return_value=0x0002),              mock.patch.object(vc, "Bar0", _RealMmapBar0),              mock.patch.object(vs, "read_fuse_rows", side_effect=_fake_read_fuse_rows):
+            got_did = ca.read_live_die_id_sha256(SYNTH_BDF)
+        m_take.assert_called_once_with(cardlock.LOCK_PATH)
+        self.assertEqual(got_did, want_did)
+        # Decode off (COMMAND & 2 == 0) returns "" cleanly under cardlock without touching BAR0
+        r_fd2, w_fd2 = os.pipe()
+        os.close(w_fd2)
+        with mock.patch.object(cardlock, "take", return_value=r_fd2) as m_take2,              mock.patch.object(vc, "cfg_dword", return_value=0x0000),              mock.patch.object(vc, "Bar0", side_effect=AssertionError("must not map BAR0 when decode off")):
+            got_off = ca.read_live_die_id_sha256(SYNTH_BDF)
+        m_take2.assert_called_once_with(cardlock.LOCK_PATH)
+        self.assertEqual(got_off, "")
+
+        # 2. Non---dry-run flash-vbios must HARD REFUSE whenever any offline test override flag is set
+        with tempfile.TemporaryDirectory() as td:
+            flasher, rom, bdir = self._setup_good_kit(td)
+            mod_p = Path(td) / "modules"
+            mod_p.write_text(CLEAN_MODULES, encoding="utf-8")
+            for extra in (
+                ["--modules-file", str(mod_p)],
+                ["--device-hex", "0x20b5"],
+                ["--class-hex", "0x030200"],
+                ["--iomem-file", str(mod_p)],
+                ["--lspci-file", str(mod_p)],
+            ):
+                rc = ca.main(argv=[
+                    "flash-vbios", "--bdf", SYNTH_BDF, "--flasher", str(flasher), "--rom", str(rom),
+                    "--backup-dir", str(bdir), "--card", "testcard", *extra,
+                ])
+                self.assertEqual(rc, 1, f"non-dry-run flash-vbios must refuse override {extra}")
+
+    def test_a100_kit_fetch_autoload_img_sync_paste_explainer(self):
+        import io as _io
+        import struct as _st
+        from unittest import mock
+
+        # 1. fetch_a100_kit: refuses non-https, refuses SHA-256 mismatch, downloads + caches cleanly on match
+        with tempfile.TemporaryDirectory() as td:
+            with self.assertRaises(ValueError):
+                ca.fetch_a100_kit(td, base_url="http://example.com/kit")
+
+            fake_blobs = {
+                fn: ("PAYLOAD-" + fn).encode("utf-8") for fn in ca.A100_KIT_FILES
+            }
+            patched_manifest = {
+                fn: {"sha256": ca.sha256_bytes(blob), "mode": meta["mode"], "role": meta["role"]}
+                for fn, (meta, blob) in ((fn, (ca.A100_KIT_FILES[fn], fake_blobs[fn])) for fn in ca.A100_KIT_FILES)
+            }
+
+            class _Resp:
+                def __init__(self, data: bytes):
+                    self._data = data
+                def read(self):
+                    return self._data
+                def __enter__(self):
+                    return self
+                def __exit__(self, *a):
+                    return False
+
+            def _good_opener(req, timeout=60):
+                fname = req.full_url.rsplit("/", 1)[-1]
+                return _Resp(fake_blobs[fname])
+
+            def _bad_opener(req, timeout=60):
+                return _Resp(b"TAMPERED")
+
+            with mock.patch.object(ca, "A100_KIT_FILES", patched_manifest):
+                with self.assertRaises(ValueError):
+                    ca.fetch_a100_kit(Path(td) / "bad", base_url="https://cmp.wiki/downloads/a100-kit", opener=_bad_opener)
+                self.assertEqual(list((Path(td) / "bad").glob("*")), [], "tampered download must leave no partial files")
+
+                res1 = ca.fetch_a100_kit(Path(td) / "good", base_url="https://cmp.wiki/downloads/a100-kit", opener=_good_opener)
+                self.assertTrue(res1["ok"])
+                self.assertTrue(all(v["status"] == "downloaded" for v in res1["files"].values()))
+                # Second call uses verified cache
+                res2 = ca.fetch_a100_kit(Path(td) / "good", base_url="https://cmp.wiki/downloads/a100-kit", opener=_bad_opener)
+                self.assertTrue(all(v["status"] == "cached" for v in res2["files"].values()))
+
+                # Autoload resolution discovers fetched kit cleanly without CLI/env args
+                rp = ca.resolve_a100_paths("default", "c1", kit_dir=Path(td) / "good")
+                self.assertEqual(rp["flasher"], str(Path(td) / "good" / ca.A100_KIT_FLASHER_NAME))
+                self.assertEqual(rp["rom"], str(Path(td) / "good" / ca.A100_KIT_ROM_NAME))
+                self.assertEqual(rp["nvflash"], str(Path(td) / "good" / ca.A100_KIT_NVFLASH_NAME))
+
+        # 2. patch_ifr target_pci_did=0x20B5 updates ONLY IMG+24 (0x20C2 -> 0x20B5) and preserves every other object
+        # Build synthetic IFR with a valid 64-byte IMG object at did=0x20C2
+        img_obj = bytearray(b"IMG\x01\x00\x40\x00\x00" + b"1001.0108.01.02\x00" + bytes(40))
+        _st.pack_into("<HHHH", img_obj, 24, 0x20C2, 0x10DE, 0x1585, 0x10DE)
+        base_ifr = bytearray(_make_synthetic_ifr(include_een=False, include_ecc=False))
+        # Append IMG object into next free directory slot of synthetic IFR
+        orig_objs = ca.parse_ifr(bytes(base_ifr))
+        img_off = len(base_ifr)
+        slot = 14 + 5 * (len(orig_objs) - 1)
+        base_ifr[slot:slot + 5] = _st.pack("<3sH", b"IMG", img_off)
+        base_ifr.extend(img_obj)
+        patched_20b5, changes = ca.patch_ifr(bytes(base_ifr), enable_ecc=True, target_pci_did=0x20B5)
+        self.assertIn("IMG(did->0x20b5)", changes)
+        self.assertIn("EEN", changes)
+        self.assertIn("ECC", changes)
+        pobjs = ca.parse_ifr(patched_20b5)
+        self.assertEqual(_st.unpack_from("<H", pobjs[b"IMG"], 24)[0], 0x20B5)
+        self.assertEqual(_st.unpack_from("<H", pobjs[b"IMG"], 28)[0], 0x1585)
+        self.assertTrue(ca.een_is_enabled(pobjs[b"EEN"]))
+
+        # 2b. patch_ifr refuses unexpected IMG+24 device ID or non-0x10DE vendor ID at IMG+26
+        bad_did_ifr = bytearray(base_ifr)
+        _st.pack_into("<HH", bad_did_ifr, img_off + 24, 0x1234, 0x10DE)
+        with self.assertRaises(ValueError):
+            ca.patch_ifr(bytes(bad_did_ifr), enable_ecc=True, target_pci_did=0x20B5)
+        bad_vid_ifr = bytearray(base_ifr)
+        _st.pack_into("<HH", bad_vid_ifr, img_off + 24, 0x20C2, 0x10DF)
+        with self.assertRaises(ValueError):
+            ca.patch_ifr(bytes(bad_vid_ifr), enable_ecc=True, target_pci_did=0x20B5)
+
+        # 2c. probe_bench_a100_recovery refuses when multiple GA100 cards match with no explicit --bdf
+        class _FakeCimp:
+            @staticmethod
+            def bench_env(profile, eff, cards):
+                return (None, {}, [])
+            @staticmethod
+            def shell_q(s):
+                return "'" + str(s) + "'"
+        sep = "__CIMP_REC_SEP__"
+        multi_out = f"0000:01:00.0\n0000:0c:00.0\n{sep}\n\n{sep}\n\n{sep}\n"
+        single_out = f"0000:0c:00.0\n{sep}\n0x20b5\n{sep}\n0x1585\n{sep}\n\tRegion 1: Memory at 0 [size=64M]\n"
+        with mock.patch.object(ca.subprocess, "run", return_value=mock.Mock(returncode=0, stdout=multi_out, stderr="")):
+            rmulti = ca.probe_bench_a100_recovery(_FakeCimp, "default", {}, {}, bdf="")
+            self.assertFalse(rmulti["ok"])
+            self.assertTrue(rmulti.get("multi_card"))
+            self.assertEqual(rmulti.get("bdfs"), ["0000:01:00.0", "0000:0c:00.0"])
+        with mock.patch.object(ca.subprocess, "run", return_value=mock.Mock(returncode=0, stdout=single_out, stderr="")):
+            rone = ca.probe_bench_a100_recovery(_FakeCimp, "default", {}, {}, bdf="")
+            self.assertTrue(rone["ok"])
+            self.assertTrue(rone["in_recovery_mode"])
+            self.assertEqual(rone["bdf"], "0000:0c:00.0")
+
+        # 3. cimp_ui bracketed paste swallow + STAGE2_EXPLAIN completeness
+        import cimp_ui as ui
+        class _PasteScr:
+            def __init__(self, seq):
+                self._seq = list(seq)
+            def getch(self):
+                return self._seq.pop(0) if self._seq else -1
+            def nodelay(self, flag):
+                pass
+            def timeout(self, ms):
+                pass
+        paste_seq = [27] + [ord(c) for c in "[200~q\ns\n"] + [27] + [ord(c) for c in "[201~"] + [ord("x")]
+        pscr = _PasteScr(paste_seq)
+        self.assertEqual(ui._read_key_no_paste(pscr), ui._PASTE_SWALLOWED)
+        self.assertEqual(ui._read_key_no_paste(pscr), ord("x"))
+
+        for req_k in ("compute", "memory", "pcie", "sys_pipe", "nvdec", "nvjpg_ofa",
+                      "speed_select", "reconfig", "col_fp64", "col_ecc", "col_row_remap",
+                      "a100_devid", "nvlink", "col_opengl", "pcie_magic_d"):
+            self.assertIn(req_k, ui.STAGE2_EXPLAIN, f"STAGE2_EXPLAIN missing {req_k}")
+
+    def test_pty_bracketed_paste_remote_backup_bar1_and_stage7(self):
+        import pty as _pty
+        import select as _sel
+        import subprocess as _sub
+        import time
+        from unittest import mock
+        import cimp_ui as ui
+
+        # 1. Real PTY curses test: ESC[200~GO 336\nESC[201~ must NOT cancel or leak
+        child_code = (
+            "import curses, json, os, sys\n"
+            "sys.path.insert(0, os.path.abspath('tools/cimp'))\n"
+            "import cimp_ui as ui\n"
+            "def _run(scr):\n"
+            "    v1 = ui._prompt_line(scr, 'TestPrompt')\n"
+            "    scr.nodelay(True)\n"
+            "    leaked = []\n"
+            "    for _ in range(16):\n"
+            "        c = scr.getch()\n"
+            "        if c == -1: break\n"
+            "        leaked.append(c)\n"
+            "    scr.nodelay(False)\n"
+            "    v2 = ui._prompt_line(scr, 'EscPrompt')\n"
+            "    return {'v1': v1, 'leaked': leaked, 'v2': v2}\n"
+            "res = curses.wrapper(_run)\n"
+            "with open(sys.argv[1], 'w') as fh: json.dump(res, fh)\n"
+        )
+        with tempfile.TemporaryDirectory() as td:
+            out_json = os.path.join(td, "pty_res.json")
+            master_fd, slave_fd = _pty.openpty()
+            env = dict(os.environ, TERM="xterm-256color", ESCDELAY="25")
+            proc = _sub.Popen(
+                [sys.executable, "-c", child_code, out_json],
+                stdin=slave_fd, stdout=slave_fd, stderr=slave_fd,
+                cwd=os.getcwd(), env=env, close_fds=True,
+            )
+            os.close(slave_fd)
+            try:
+                time.sleep(0.35)
+                # Send bracketed paste containing a newline (must NOT cancel or auto-submit)
+                os.write(master_fd, b"\x1b[200~GO 336\n\x1b[201~")
+                time.sleep(0.25)
+                # Manual Enter submits "GO 336"
+                os.write(master_fd, b"\r")
+                time.sleep(0.25)
+                # Standalone ESC still cancels the second prompt
+                os.write(master_fd, b"\x1b")
+                deadline = time.monotonic() + 8.0
+                while proc.poll() is None and time.monotonic() < deadline:
+                    if _sel.select([master_fd], [], [], 0.1)[0]:
+                        try:
+                            os.read(master_fd, 4096)
+                        except OSError:
+                            break
+                proc.wait(timeout=3)
+            finally:
+                try:
+                    os.close(master_fd)
+                except OSError:
+                    pass
+            self.assertEqual(proc.returncode, 0)
+            res = json.loads(Path(out_json).read_text(encoding="utf-8"))
+            self.assertEqual(res["v1"], "GO 336")
+            self.assertEqual(res["leaked"], [])
+            self.assertEqual(res["v2"], "")
+
+        # 2. Slow paste resets idle timeout on each byte instead of leaking its tail
+        class _SlowPasteScr:
+            def __init__(self):
+                self.seq = [ord(c) for c in "[200~"] + [ord("A"), -1, ord("B"), -1, ord("C")] + [27] + [ord(c) for c in "[201~"] + [ord("Z")]
+            def getch(self):
+                if not self.seq:
+                    return -1
+                c = self.seq.pop(0)
+                if c == -1:
+                    time.sleep(0.03)
+                return c
+            def nodelay(self, f):
+                pass
+            def timeout(self, ms):
+                pass
+        sscr = _SlowPasteScr()
+        is_p, payload = ui._consume_bracketed_paste(sscr, idle_s=0.05, total_s=1.0, restore_timeout=1000)
+        self.assertTrue(is_p)
+        self.assertEqual(bytes(payload), b"ABC")
+        self.assertEqual(sscr.getch(), ord("Z"))
+
+        # 3. BAR1 alone distinguishes recovery vs active A100 VBIOS even if subsys stays 0x1585
+        class _FakeCimp:
+            @staticmethod
+            def bench_env(profile, eff, cards):
+                return (None, {}, [])
+            @staticmethod
+            def shell_q(s):
+                return "'" + str(s) + "'"
+        sep = "__CIMP_REC_SEP__"
+        active_1585 = f"0000:0c:00.0\n{sep}\n0x20b5\n{sep}\n0x1585\n{sep}\n\tRegion 1: Memory at 0 [size=128G]\n"
+        with mock.patch.object(ca.subprocess, "run", return_value=mock.Mock(returncode=0, stdout=active_1585, stderr="")):
+            r_act = ca.probe_bench_a100_recovery(_FakeCimp, "default", {}, {}, bdf="")
+            self.assertTrue(r_act["ok"])
+            self.assertFalse(r_act["in_recovery_mode"])
+            self.assertTrue(r_act["a100_vbios_active"])
+
+        # 4. run_remote_a100_backup: refuses 0x20b5, pulls & verifies 0600 backup on 0x20c2, caches on re-run
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            snap_p = td_p / "c2-cold.json"
+            snap_obj = _make_post_green_ext_synth_snap()
+            snap_p.write_text(json.dumps(snap_obj), encoding="utf-8")
+            exp_die = ca.die_id_sha256_from_snapshot(snap_p)
+            fake_nv = td_p / "nvflash"
+            fake_nv.write_bytes(b"\x7fELF" + bytes(60))
+            fake_nv.chmod(0o700)
+            bdir = td_p / "backups" / "c2"
+
+            # Refuse when card is already 0x20b5
+            with mock.patch.object(ca, "probe_bench_a100_recovery", return_value={"ok": True, "bdf": "0000:0c:00.0", "pci_did": "0x20b5"}):
+                with self.assertRaises(ValueError):
+                    ca.run_remote_a100_backup(_FakeCimp, "default", {"bench_host": "bench"}, {}, card_label="c2", snap_path=str(snap_p), nvflash_path=str(fake_nv), backup_dir=str(bdir))
+
+            # Prepare realistic remote files that mocked scp pulls back
+            rem_dir = td_p / "remote_out"
+            rem_dir.mkdir()
+            (rem_dir / "c2-stock.rom").write_bytes(b"\x55\xaa" + bytes(ca.MIN_STOCK_ROM_BYTES))
+            (rem_dir / "c2-stock.ifr").write_bytes(_make_synthetic_ifr(include_een=False, include_ecc=False))
+            ca.create_backup_manifest(rem_dir, "c2-stock.rom", "c2-stock.ifr", card="c2", bdf="0000:0c:00.0", pci_did="0x20c2", die_id_sha256=exp_die)
+
+            def _fake_sub(cmd, **kw):
+                if cmd[0] == "scp" and cmd[-2].startswith("cimp-bench:"):
+                    fname = cmd[-2].rsplit("/", 1)[-1]
+                    Path(cmd[-1]).write_bytes((rem_dir / fname).read_bytes())
+                return mock.Mock(returncode=0, stdout="", stderr="")
+
+            with mock.patch.object(ca, "probe_bench_a100_recovery", return_value={"ok": True, "bdf": "0000:0c:00.0", "pci_did": "0x20c2"}), \
+                 mock.patch.object(ca.subprocess, "run", side_effect=_fake_sub):
+                r1 = ca.run_remote_a100_backup(_FakeCimp, "default", {"bench_host": "bench"}, {}, card_label="c2", snap_path=str(snap_p), nvflash_path=str(fake_nv), backup_dir=str(bdir))
+                self.assertTrue(r1["ok"])
+                self.assertFalse(r1["cached"])
+                # Second call uses verified local cache without touching bench
+                r2 = ca.run_remote_a100_backup(_FakeCimp, "default", {"bench_host": "bench"}, {}, card_label="c2", snap_path=str(snap_p), nvflash_path=str(fake_nv), backup_dir=str(bdir))
+                self.assertTrue(r2["ok"])
+                self.assertTrue(r2["cached"])
+
+        # 5. Stage 2 hotkey bar fits within 80 cols + Stage 7 hides [F] when a100_vbios_active + [F] catches SystemExit & toggles paste
+        self.assertLessEqual(len("[Spc]Tog [A]Core [Y]Yel [R]Red [M]HBM [Enter]Lock->3 [Bksp]Bk [?]Help [Q]Quit"), 79)
+        self.assertLessEqual(len("[Spc]Tog [A]Grn [Y]Yel [R]A100 [D]Kit [K]Bkup [Enter]Lock->3 [?]Help [Q]Quit"), 79)
+        self.assertNotIn("lack NVLink fingers", ui.STAGE2_EXPLAIN["nvlink"][2])
+        self.assertNotIn("lane training", ui.STAGE2_EXPLAIN["col_ecc"][2])
+        self.assertNotIn("serdes", ui.STAGE2_EXPLAIN["pcie_magic_d"][2])
+        self.assertIn("sets the DP speed-select undo bit", ui.STAGE2_EXPLAIN["col_fp64"][2])
+
+        # Missing Region 1 in lspci -vv -> unknown (NOT recovery mode, NOT active)
+        missing_bar1 = f"0000:0c:00.0\n{sep}\n0x20b5\n{sep}\n0x1533\n{sep}\n(lspci failed)\n"
+        with mock.patch.object(ca.subprocess, "run", return_value=mock.Mock(returncode=0, stdout=missing_bar1, stderr="")):
+            r_unk = ca.probe_bench_a100_recovery(_FakeCimp, "default", {}, {}, bdf="")
+            self.assertTrue(r_unk["ok"])
+            self.assertFalse(r_unk["bar1_known"])
+            self.assertIsNone(r_unk["bar1_gib"])
+            self.assertFalse(r_unk["in_recovery_mode"])
+            self.assertFalse(r_unk["a100_vbios_active"])
+
+        # PCIe link down (header type 7f / rev ff) -> clean refusal telling operator to Cold Cycle
+        link_down_vv = f"0000:01:00.0\n{sep}\n0x20c2\n{sep}\n0x1585\n{sep}\n01:00.0 3D controller (rev ff) (prog-if ff)\n\t!!! Unknown header type 7f\n"
+        with mock.patch.object(ca.subprocess, "run", return_value=mock.Mock(returncode=0, stdout=link_down_vv, stderr="")):
+            r_ld = ca.probe_bench_a100_recovery(_FakeCimp, "default", {}, {}, bdf="")
+            self.assertFalse(r_ld["ok"])
+            self.assertTrue(r_ld.get("link_down"))
+            self.assertIn("Cold Cycle", r_ld.get("error", ""))
+
+        # Delayed first '[' after ESC still recognized within 30ms, and truncated paste calls curses.flushinp()
+        class _DelayedTruncPasteScr:
+            def __init__(self):
+                self.seq = [-1, ord("["), ord("2"), ord("0"), ord("0"), ord("~"), ord("X")]
+            def getch(self):
+                return self.seq.pop(0) if self.seq else -1
+            def nodelay(self, f): pass
+            def timeout(self, ms): pass
+        dscr = _DelayedTruncPasteScr()
+        with mock.patch.object(ui.curses, "flushinp") as m_fl:
+            is_dp, dp_pay = ui._consume_bracketed_paste(dscr, idle_s=0.02, total_s=0.1, restore_timeout=1000)
+        self.assertTrue(is_dp)
+        self.assertEqual(bytes(dp_pay), b"X")
+        self.assertEqual(m_fl.call_count, 1)
+
+        # 6. Stage 7 [F] catches SystemExit without exiting curses and toggles bracketed paste around endwin
+        import cimp as cimp_mod
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            cfg_p = td_p / "config.json"
+            snap_p = td_p / "c2-cold.json"
+            snap_p.write_text(json.dumps(_make_post_green_ext_synth_snap()), encoding="utf-8")
+            with mock.patch.dict(os.environ, {"CIMP_CONFIG": str(cfg_p)}):
+                cimp_mod.save_file({
+                    "version": 1, "default_profile": "default",
+                    "profiles": {"default": {"bench_host": "bench.invalid", "bench_mac": "00:00:5e:00:00:01", "power": "manual", "card": "c2", "log_dir": str(td_p / "logs")}},
+                })
+                st7 = ui.UIState(cimp_mod, "default", card_label="c2", snap_path=str(snap_p), start_stage=7)
+                st7.a100_recovery_state = {"ok": True, "is_20b5": True, "in_recovery_mode": True, "a100_vbios_active": False, "bar1_gib": 0.0625}
+
+                class _FakeScr7:
+                    def __init__(self, keys):
+                        self._keys = list(keys)
+                        self.drawn = []
+                    def getmaxyx(self):
+                        return (36, 120)
+                    def erase(self): pass
+                    def refresh(self): pass
+                    def keypad(self, f): pass
+                    def timeout(self, ms): pass
+                    def nodelay(self, f): pass
+                    def addnstr(self, y, x, s, n, *a):
+                        self.drawn.append(str(s)[:n])
+                    def getch(self):
+                        return self._keys.pop(0) if self._keys else ord("q")
+
+                scr7 = _FakeScr7([ord("f"), ord("q")])
+                paste_events = []
+                fake_paths = {"flasher": str(snap_p), "rom": str(snap_p), "nvflash": str(snap_p), "backup_dir": str(td_p)}
+                with mock.patch.object(ui.curses, "noecho"), \
+                     mock.patch.object(ui.curses, "cbreak"), \
+                     mock.patch.object(ui.curses, "curs_set"), \
+                     mock.patch.object(ui.curses, "has_colors", return_value=False), \
+                     mock.patch.object(ui.curses, "flushinp"), \
+                     mock.patch.object(ui.curses, "endwin") as m_ew, \
+                     mock.patch.object(ui, "_ui_tick"), \
+                     mock.patch.object(ui, "_set_bracketed_paste", side_effect=paste_events.append), \
+                     mock.patch.object(ca, "resolve_a100_paths", return_value=fake_paths), \
+                     mock.patch.object(ca, "run_remote_a100_flash", side_effect=SystemExit("ssh timeout boom")):
+                    rc7 = ui._curses_loop(scr7, st7)
+                self.assertEqual(rc7, 0)
+                self.assertEqual(m_ew.call_count, 1)
+                self.assertEqual(paste_events, [False, True])
+                self.assertIn("ssh timeout boom", st7.status_msg)
+
+                # Once a100_vbios_active is True, Stage 7 hides [F]FlashA100 and shows A100 VBIOS ACTIVE
+                st7.a100_recovery_state = {"ok": True, "is_20b5": True, "in_recovery_mode": False, "a100_vbios_active": True, "bar1_gib": 128.0}
+                scr7b = _FakeScr7([ord("q")])
+                with mock.patch.object(ui.curses, "noecho"), \
+                     mock.patch.object(ui.curses, "cbreak"), \
+                     mock.patch.object(ui.curses, "curs_set"), \
+                     mock.patch.object(ui.curses, "has_colors", return_value=False), \
+                     mock.patch.object(ui, "_ui_tick"), \
+                     mock.patch.object(st7, "plan_targets_a100_devid", return_value=True):
+                    ui._curses_loop(scr7b, st7)
+                joined = "\n".join(scr7b.drawn)
+                self.assertIn("A100 VBIOS ACTIVE", joined)
+                self.assertNotIn("[F]FlashA100", joined)
+
+    def test_preflight_pass_and_every_hard_refusal(self):
+        with tempfile.TemporaryDirectory() as td:
+            flasher, rom, bdir = self._setup_good_kit(td)
+            ok_res = ca.run_preflight(
+                bdf=SYNTH_BDF,
+                flasher=str(flasher),
+                rom=str(rom),
+                backup_dir=str(bdir),
+                iomem_text=GOOD_IOMEM,
+                lspci_vv_text=GOOD_LSPCI_VV,
+                modules_text=CLEAN_MODULES,
+                sys_module_nvidia=False,
+                bound_driver="",
+                class_hex="0x030200",
+                list_output="NVIDIA display adapters present in system:\n <0> GA100 (10DE,20C2,10DE,1513) S:00,B:FE,D:00,F:00\n",
+                version_output=GOOD_NVFLASH_VERSION,
+                check_list=True,
+            )
+            self.assertTrue(ok_res["ok"], ok_res["errors"])
+
+            # 1. Small (< 128 GiB) MMIO window -> REFUSED
+            r_mmio = ca.run_preflight(
+                bdf=SYNTH_BDF, flasher=str(flasher), rom=str(rom), backup_dir=str(bdir),
+                iomem_text=SMALL_IOMEM, lspci_vv_text=GOOD_LSPCI_VV, modules_text=CLEAN_MODULES,
+                sys_module_nvidia=False, bound_driver="", class_hex="0x030200",
+                version_output=GOOD_NVFLASH_VERSION,
+            )
+            self.assertFalse(r_mmio["ok"])
+            self.assertTrue(any("128" in e or "MMIO" in e for e in r_mmio["errors"]))
+
+            # 2. Missing Physical Resizable BAR -> REFUSED
+            r_rebar = ca.run_preflight(
+                bdf=SYNTH_BDF, flasher=str(flasher), rom=str(rom), backup_dir=str(bdir),
+                iomem_text=GOOD_IOMEM, lspci_vv_text=NO_REBAR_LSPCI_VV, modules_text=CLEAN_MODULES,
+                sys_module_nvidia=False, bound_driver="", class_hex="0x030200",
+                version_output=GOOD_NVFLASH_VERSION,
+            )
+            self.assertFalse(r_rebar["ok"])
+            self.assertTrue(any("Resizable BAR" in e for e in r_rebar["errors"]))
+
+            # 3. Loaded nvidia module -> REFUSED
+            r_drv = ca.run_preflight(
+                bdf=SYNTH_BDF, flasher=str(flasher), rom=str(rom), backup_dir=str(bdir),
+                iomem_text=GOOD_IOMEM, lspci_vv_text=GOOD_LSPCI_VV, modules_text=DIRTY_MODULES,
+                sys_module_nvidia=True, bound_driver="", class_hex="0x030200",
+                version_output=GOOD_NVFLASH_VERSION,
+            )
+            self.assertFalse(r_drv["ok"])
+            self.assertTrue(any("nvidia" in e.lower() for e in r_drv["errors"]))
+
+            # 4. Non-0x0302 PCI class -> REFUSED
+            r_cls = ca.run_preflight(
+                bdf=SYNTH_BDF, flasher=str(flasher), rom=str(rom), backup_dir=str(bdir),
+                iomem_text=GOOD_IOMEM, lspci_vv_text=GOOD_LSPCI_VV, modules_text=CLEAN_MODULES,
+                sys_module_nvidia=False, bound_driver="", class_hex="0x030000",
+                version_output=GOOD_NVFLASH_VERSION,
+            )
+            self.assertFalse(r_cls["ok"])
+            self.assertTrue(any("0x0302" in e for e in r_cls["errors"]))
+
+            # 5. Windows .exe PE flasher -> REFUSED
+            win_exe = _make_fake_pe_exe(Path(td) / "nvflashk.exe")
+            ok_pe, msg_pe = ca.verify_flasher_elf(win_exe)
+            self.assertFalse(ok_pe)
+            self.assertIn("Windows PE", msg_pe)
+
+            # 6. OC payload / non-0x20B5 / unsigned ROM -> REFUSED
+            oc_path = Path(td) / "a100_oc.payload.bin"
+            oc_path.write_bytes(b"\x55\xaa" + b"\x00" * 1024)
+            r_oc = ca.verify_target_rom(flasher, oc_path, version_output=OC_UNSUPPORTED_VERSION)
+            self.assertFalse(r_oc["ok"])
+            r_bad_did = ca.verify_target_rom(flasher, rom, version_output=BAD_DID_NVFLASH_VERSION)
+            self.assertFalse(r_bad_did["ok"])
+            r_uns = ca.verify_target_rom(flasher, rom, version_output=UNSIGNED_NVFLASH_VERSION)
+            self.assertFalse(r_uns["ok"])
+
+            # 7. Tampered backup SHA-256 -> REFUSED
+            (bdir / "stock-cmp.ifr").write_bytes(b"TAMPERED")
+            bk_bad = ca.verify_backup_dir(bdir)
+            self.assertFalse(bk_bad["ok"])
+            self.assertIn("SHA-256", bk_bad["error"])
+
+    def test_cimp_burn_auto_preflight_gate_blocks_20b5_and_allows_20c2_rollback(self):
+        snap_pg = _make_post_green_ext_synth_snap()
+        st, plan_20b5, _, det = _export_and_check(
+            snap_pg,
+            {"speed_select": True, "reconfig": True, "a100_devid": True},
+            allow_red_groups=["speed_select", "reconfig", "a100_devid"],
+        )
+        self.assertEqual(st, "ok", det)
+
+        # Missing flasher/rom/backup_dir -> MUST refuse before burning 0x20B5!
+        pf_fail = cb.check_a100_preflight_for_burn(plan_20b5, check_host=False)
+        self.assertTrue(pf_fail["required"])
+        self.assertFalse(pf_fail["ok"])
+        self.assertGreaterEqual(len(pf_fail["errors"]), 3)
+
+        # Rollback plan (0x20C2) MUST NOT require A100 VBIOS preflight!
+        plan_rb = {"groups": ["a100_devid"], "devid_target": 0x20C2, "records": [{"chain": 2, "block": 37, "new": 0x4184}]}
+        pf_rb = cb.check_a100_preflight_for_burn(plan_rb, check_host=False)
+        self.assertFalse(pf_rb["required"])
+        self.assertTrue(pf_rb["ok"])
+
+    def test_synthetic_inforom_patch_and_oc_payload_inspect(self):
+        stock_ifr = _make_synthetic_ifr(include_een=False, include_ecc=False)
+        orig_objs = ca.parse_ifr(stock_ifr)
+        self.assertIn(b"RRL", orig_objs)
+        self.assertNotIn(b"EEN", orig_objs)
+        self.assertNotIn(b"ECC", orig_objs)
+
+        patched, changes = ca.patch_ifr(stock_ifr, enable_ecc=True)
+        self.assertTrue(changes)
+        new_objs = ca.parse_ifr(patched)
+        self.assertIn(b"EEN", new_objs)
+        self.assertIn(b"ECC", new_objs)
+        self.assertTrue(ca.een_is_enabled(new_objs[b"EEN"]))
+        for k in (b"BRD", b"OBD", b"RRL", b"RPR"):
+            self.assertEqual(new_objs[k], orig_objs[k], f"{k!r} object altered")
+
+        # Synthetic OC payload inspection
+        with tempfile.TemporaryDirectory() as td:
+            spi = bytearray(b"\xff" * (0x5E00 + 0x42400))
+            spi[0:4] = b"NVGI"
+            payload = bytearray(b"\x00" * 0x42400)
+            payload[0:2] = b"\x55\xaa"
+            payload[0x03EBF6] = 0xAA  # synthetic boost table patch byte
+            struct.pack_into("<h", payload, 0x041D67, -1000)
+            struct.pack_into("<h", payload, 0x041D69, 1000)
+            spi[0x5E00:0x5E00 + 0x42400] = payload
+            # Make base SPI have stock bytes so OC diff matches boost + clock-offset expectations
+            spi[0x5E00 + 0x03EBF6] = 0x55
+            struct.pack_into("<h", spi, 0x5E00 + 0x041D67, 0)
+            struct.pack_into("<h", spi, 0x5E00 + 0x041D69, 0)
+
+            p_spi = Path(td) / "full_spi.rom"
+            p_oc = Path(td) / "a100_oc.payload.bin"
+            p_spi.write_bytes(bytes(spi))
+            p_oc.write_bytes(bytes(payload))
+
+            info = ca.inspect_oc_payload(p_oc, p_spi)
+            self.assertTrue(info["ok"], info.get("error"))
+            self.assertFalse(info["spi_flash_allowed"])
+            self.assertEqual(info["clock_offset_limits_mhz"]["min"], -1000)
+            self.assertEqual(info["clock_offset_limits_mhz"]["max"], 1000)
+            self.assertIn("NVreg_RegistryDwords", info["install_snippet"])
+
+
+class TestRedStage2Tui(unittest.TestCase):
+    def test_tui_red_unlock_preset_and_plan_lock(self):
+        with tempfile.TemporaryDirectory() as td:
+            old_xdg = os.environ.get("XDG_CONFIG_HOME")
+            os.environ["XDG_CONFIG_HOME"] = td
+            try:
+                p_inc = os.path.join(td, "inc.json")
+                p_pg = os.path.join(td, "pg.json")
+                Path(p_inc).write_text(Path(SYNTH_SNAP_PATH).read_text(encoding="utf-8"), encoding="utf-8")
+                snap_pg = _make_post_green_ext_synth_snap()
+                Path(p_pg).write_text(json.dumps(snap_pg), encoding="utf-8")
+
+                # 1. Incomplete Green -> silent automated gate refuses Red unlock
+                st_inc = cui.UIState(cimp_mod, "default", snap_path=p_inc)
+                st_inc.load_snapshot(p_inc)
+                self.assertFalse(st_inc.red_unlock_ready()[0])
+                ok_u, _ = st_inc.unlock_red()
+                self.assertFalse(ok_u)
+                self.assertFalse(st_inc.red_unlocked)
+                self.assertEqual(len(st_inc.ext_fuses), 9)
+
+                # 2. Complete Green -> zero-ceremony unlock_red() unlocks Red directly (no ENABLE RED typed string!)
+                st = cui.UIState(cimp_mod, "default", snap_path=p_pg)
+                st.load_snapshot(p_pg)
+                self.assertTrue(st.red_unlock_ready()[0])
+                ok_u2, _ = st.unlock_red()
+                self.assertTrue(ok_u2)
+                self.assertTrue(st.red_unlocked)
+                # All Red items start OFF by default
+                self.assertEqual(st.selected_red_groups(), [])
+                keys = [x["key"] for x in st.ext_fuses]
+                for rk in cp.RED_GROUPS:
+                    self.assertIn(rk, keys)
+                # a100_magic stays permanently LOCKED
+                magic = [x for x in st.ext_fuses if x["key"] == "a100_magic"][0]
+                self.assertFalse(magic["burnable"])
+
+                # 3. [R] Red A100 preset computes valid preview + locks & cross-checks cleanly
+                ok_p, msg_p = st.enable_red_a100_preset()
+                self.assertTrue(ok_p, msg_p)
+                self.assertIsNotNone(st.preview)
+                self.assertEqual(st.preview["state"], "ok", st.preview.get("detail"))
+                self.assertEqual(len(st.preview["plan"]["column_writes"]), 6)
+
+                # 4. Individual Red toggle works directly with Space (no extra confirmation ceremony)
+                idx_nvl = keys.index("nvlink")
+                st.fuse_cursor = idx_nvl
+                ok_t, msg_t = st.toggle_fuse_at_cursor()
+                self.assertTrue(ok_t, msg_t)
+                self.assertTrue(st.groups["nvlink"])
+                self.assertEqual(st.preview["state"], "ok", st.preview.get("detail"))
+
+                # 5. Lock plan locally (writes + runs vb.cmd_check Python + Node cross-check)
+                st.plan_path = os.path.join(td, "red-plan.json")
+                locked = st.lock_plan_and_brief(sync_bench=False)
+                self.assertTrue(locked, "\n".join(st.activity[-5:]))
+                self.assertTrue(os.path.isfile(st.plan_path))
+                self.assertIn("a100_devid", st.prehunt_brief["groups"])
+                self.assertEqual(len(st.prehunt_brief["column_writes"]), 6)
+            finally:
+                if old_xdg is None:
+                    os.environ.pop("XDG_CONFIG_HOME", None)
+                else:
+                    os.environ["XDG_CONFIG_HOME"] = old_xdg
+
+
+class TestRealArtifactsOptional(unittest.TestCase):
+    def test_real_post_green_snapshot_full_otp_lifecycle(self):
+        snap_path = os.environ.get("CIMP_RED_TEST_SNAP", "").strip()
+        if not snap_path:
+            self.skipTest("set CIMP_RED_TEST_SNAP to run real post-Green snapshot simulation")
+        snap_pg = json.loads(Path(snap_path).read_text(encoding="utf-8"))
+
+        # Step 1: Yellow (sys_pipe)
+        st, y_plan, y_res, det = _export_and_check(snap_pg, {"sys_pipe": True})
+        self.assertEqual(st, "ok", det)
+        self.assertEqual(y_res["errors"], [])
+        y_snap = fc.load_snapshot(snap_pg)
+        y_card = FakeCard({r: y_snap["rows"][r] for r in range(512)})
+        self.assertEqual(
+            vb.session(fm.Bar0(y_card), y_plan, y_snap, y_res, "burn", log=noop, sleep=noop, clock=Clock()),
+            vb.RC_OK,
+        )
+        snap_y = _simulate_cold_boot_snapshot(snap_pg, y_card.otp)
+
+        # Step 2: Full Red + Column
+        red_groups = [
+            "speed_select", "reconfig", "nvlink",
+            "col_fp64", "col_ecc", "col_row_remap", "a100_devid",
+        ]
+        gdict = {g: True for g in red_groups}
+        st, r_plan, r_res, det = _export_and_check(snap_y, gdict, allow_red_groups=red_groups)
+        self.assertEqual(st, "ok", det)
+        self.assertEqual(r_res["errors"], [])
+
+        words = [r["word"] for r in r_plan["records"]]
+        self.assertIn(0x00001382, words)
+        self.assertIn(0x2D0013C2, words)
+        self.assertIn(0x00000681, words)
+        self.assertIn(0x416A0942, words)
+        self.assertIn(0x41EA0982, words)
+
+        r_snap = fc.load_snapshot(snap_y)
+        r_card = FakeCard({r: r_snap["rows"][r] for r in range(512)})
+        self.assertEqual(
+            vb.session(fm.Bar0(r_card), r_plan, r_snap, r_res, "burn", log=noop, sleep=noop, clock=Clock()),
+            vb.RC_OK,
+        )
+        self.assertEqual(r_card.otp[48], 0x000FDFF6)
+        self.assertEqual(r_card.otp[49], 0xA62FDFF6)
+        self.assertEqual((r_card.otp[6] >> 27) & 3, 3)
+        self.assertEqual((r_card.otp[7] >> 27) & 3, 3)
+        self.assertEqual((r_card.otp[6] >> 29) & 1, 0)
+
+        snap_red = _simulate_cold_boot_snapshot(snap_y, r_card.otp)
+        self.assertEqual(snap_red["pci_did"], "0x20b5")
+
+        with tempfile.TemporaryDirectory() as td:
+            p_pre, p_plan, p_post = os.path.join(td, "pre.json"), os.path.join(td, "plan.json"), os.path.join(td, "post.json")
+            Path(p_pre).write_text(json.dumps(snap_y), encoding="utf-8")
+            Path(p_post).write_text(json.dumps(snap_red), encoding="utf-8")
+            st_e, pbytes, _ = cp.run_fuseplan_export(Path(p_pre).read_bytes(), gdict, allow_red_groups=red_groups)
+            self.assertEqual(st_e, "ok")
+            Path(p_plan).write_bytes(pbytes)
+            vlogs = []
+            self.assertEqual(
+                vb.cmd_verify(
+                    argparse.Namespace(
+                        plan=p_plan, snapshot=p_pre, after=p_post, allow_group=red_groups,
+                        media_keep_off_nvdec=None, media_keep_off_nvjpg_ofa=None, media_sweep=None,
+                    ),
+                    log=vlogs.append,
+                ),
+                vb.RC_OK, "\n".join(vlogs),
+            )
+
+            # Step 3: Rollback to 0x20C2
+            st_rb, rb_plan, rb_res, det_rb = _export_and_check(
+                snap_red, {"a100_devid": True}, allow_red_groups=["a100_devid"], devid_target=0x20C2,
+            )
+            self.assertEqual(st_rb, "ok", det_rb)
+            self.assertEqual(rb_res["errors"], [])
+            self.assertEqual([r["word"] for r in rb_plan["records"]], [0x41840942, 0x41840982])
+            rb_snap = fc.load_snapshot(snap_red)
+            rb_card = FakeCard({r: rb_snap["rows"][r] for r in range(512)})
+            self.assertEqual(
+                vb.session(fm.Bar0(rb_card), rb_plan, rb_snap, rb_res, "burn", log=noop, sleep=noop, clock=Clock()),
+                vb.RC_OK,
+            )
+            snap_rb = _simulate_cold_boot_snapshot(snap_red, rb_card.otp)
+            self.assertEqual(snap_rb["pci_did"], "0x20c2")
+
+    def test_real_saved_dumps_o79_upper_byte_preservation(self):
+        dumps_dir = os.environ.get("CIMP_RED_TEST_DUMPS_DIR", "").strip()
+        if not dumps_dir:
+            self.skipTest("set CIMP_RED_TEST_DUMPS_DIR to sweep saved card dumps")
+        checked = 0
+        seen_uppers = set()
+        for p in sorted(glob.glob(os.path.join(dumps_dir, "*.json"))):
+            try:
+                raw_obj = json.loads(Path(p).read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                continue
+            rows_arr = None
+            if isinstance(raw_obj, dict) and isinstance(raw_obj.get("ff_rows"), dict):
+                rows_arr = [0] * 512
+                for k, v in raw_obj["ff_rows"].items():
+                    idx = int(k)
+                    if 0 <= idx < 512:
+                        rows_arr[idx] = int(v, 0) if isinstance(v, str) else int(v)
+            elif isinstance(raw_obj, dict) and isinstance(raw_obj.get("rows"), dict):
+                try:
+                    rows_arr = fc.load_snapshot(raw_obj, require_cold=False)["rows"]
+                except ValueError:
+                    continue
+            else:
+                continue
+            blocks, bit5 = fc.replay(rows_arr)
+            if bit5 is not None or (2, 78) not in blocks or (2, 79) not in blocks:
+                continue
+            o78, o79 = blocks[(2, 78)], blocks[(2, 79)]
+            if o78 != 0xDB6D or (o79 & 0xFF) != 0xB6:
+                continue
+            rc_map = {blk: blocks[(1, blk)] for blk in range(24, 29) if blocks.get((1, blk), 0) != 0}
+            # Project this card's real O78/O79/RECONFIG onto a Green-complete snapshot and verify both JS and Python
+            post_g = _make_post_green_ext_synth_snap(o79_upper=(o79 >> 8) & 0xFF, reconfig_blocks=rc_map)
+            st_r, rplan, rres, det_r = _export_and_check(
+                post_g, {"speed_select": True, "reconfig": True},
+                allow_red_groups=["speed_select", "reconfig"],
+            )
+            self.assertEqual(st_r, "ok", f"{os.path.basename(p)}: {det_r}")
+            self.assertEqual(rres["errors"], [], f"{os.path.basename(p)}: {rres['errors']}")
+            o79_recs = [r for r in rplan["records"] if (r["chain"], r["block"]) == (2, 79)]
+            self.assertEqual(len(o79_recs), 1)
+            self.assertEqual(o79_recs[0]["new"], o79 & 0xFF00, f"{os.path.basename(p)}: O79 upper byte mismatch")
+            rc_recs = sorted(r["block"] for r in rplan["records"] if r["chain"] == 1 and 24 <= r["block"] <= 28)
+            self.assertEqual(rc_recs, sorted(rc_map.keys()), f"{os.path.basename(p)}: dynamic reconfig blocks mismatch")
+            seen_uppers.add((o79 >> 8) & 0xFF)
+            checked += 1
+        self.assertGreaterEqual(checked, 5, f"Expected multiple real dumps, checked {checked}")
+        self.assertGreaterEqual(len(seen_uppers), 4, f"Expected diverse die-private O79 upper bytes, got {seen_uppers}")
+
+    def test_real_inforom_round_trip(self):
+        ifr_path = os.environ.get("CIMP_RED_TEST_IFR", "").strip()
+        if not ifr_path:
+            self.skipTest("set CIMP_RED_TEST_IFR to run real stock IFR round-trip test")
+        stock = Path(ifr_path).read_bytes()
+        orig = ca.parse_ifr(stock)
+        self.assertIn(b"RRL", orig)
+
+        with tempfile.TemporaryDirectory() as td:
+            out_p = Path(td) / "patched.ifr"
+            rc = ca.main(argv=["patch-inforom", "--input", ifr_path, "--output", str(out_p), "--enable-ecc"])
+            self.assertEqual(rc, 0)
+            patched = out_p.read_bytes()
+            new_objs = ca.parse_ifr(patched)
+            self.assertIn(b"EEN", new_objs)
+            self.assertIn(b"ECC", new_objs)
+            self.assertTrue(ca.een_is_enabled(new_objs[b"EEN"]))
+            for tag, blob in orig.items():
+                if tag == b"ROM":
+                    continue
+                self.assertEqual(new_objs[tag], blob, f"Original object {tag!r} modified")
+
+    def test_real_flasher_version_spi_pass_and_oc_refuse(self):
+        fl_path = os.environ.get("CIMP_RED_TEST_FLASHER", "").strip()
+        rom_path = os.environ.get("CIMP_RED_TEST_SPI_ROM", "").strip()
+        oc_path = os.environ.get("CIMP_RED_TEST_OC_PAYLOAD", "").strip()
+        if not (fl_path and rom_path and oc_path):
+            self.skipTest("set CIMP_RED_TEST_FLASHER, CIMP_RED_TEST_SPI_ROM, CIMP_RED_TEST_OC_PAYLOAD")
+
+        ok_elf, elf_msg = ca.verify_flasher_elf(fl_path, require_exec=True)
+        self.assertTrue(ok_elf, elf_msg)
+
+        spi_res = ca.verify_target_rom(fl_path, rom_path)
+        self.assertTrue(spi_res["ok"], spi_res.get("error"))
+        self.assertEqual(spi_res["device_id"].lower(), "0x20b5")
+        self.assertEqual(spi_res["license_placeholder"].lower(), "present")
+
+        oc_res = ca.verify_target_rom(fl_path, oc_path)
+        self.assertFalse(oc_res["ok"], "OC payload must be HARD REFUSED as SPI ROM")
+
+        oc_info = ca.inspect_oc_payload(oc_path, rom_path)
+        self.assertTrue(oc_info["ok"], oc_info.get("error"))
+        self.assertFalse(oc_info["spi_flash_allowed"])
+        self.assertTrue(oc_info["expected_patch_verified"])
+        self.assertEqual(oc_info["clock_offset_limits_mhz"]["min"], -1000)
+        self.assertEqual(oc_info["clock_offset_limits_mhz"]["max"], 1000)
+
+if __name__ == "__main__":
+    unittest.main()

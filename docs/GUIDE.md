@@ -11,7 +11,8 @@ IPMI power control) and the lab's EPYC server (dual-socket AMD EPYC, eight cards
 The work has three phases. **Before the glitch** you check that the card is worth it, build the bench, flash the
 firmware, take a cold baseline and write the whole burn plan. **The glitch** is the search for one "goldilocks" boot
 in which the fuse that blocks the software override reads open; this repository runs that search. **After the
-glitch** you burn the planned records with your own tool, verify them after a cold boot, and then make the driver
+glitch** a person at an interactive terminal burns the planned records (through Stage 6 of `./cimp start`,
+`./cimp burn run`, or another reviewed tool), verifies them after a cold boot, and then makes the driver
 use them: 80 GB, more SMs, Gen3 and Gen4. Each glitch by itself changes nothing permanent; the records you burn do.
 
 What the lab's cards ended up with, every value read after a cold boot:
@@ -32,13 +33,14 @@ ceiling counts the TPCs not marked defective. On the lab's EPYC server six of th
 boot; the seventh sits in one marginal slot where the guard keeps Gen4 off, and runs at Gen3 x16
 ([section 4.4](#44-pcie-gen2-gen3-gen4)).
 
-> **This repository glitches and reads. It never burns.** No tool here senses, arms or burns fuses, and no burn tool,
-> burn planner or per-card plan is included. FF records are permanent, and a wrong record can brick a card. The lab
-> burned with the burn tool of [cmp170hx-ffcalc](https://cmp.wiki/wiki/Cmp170hx-ffcalc)
-> (sayhellotojungle/cmp170hx-ffcalc), with the fixes listed on that wiki page, from per-card plans made by its own
-> planner, which is not public. You probe a powered board with needles and pull its reset line; a slipped probe can
-> damage the card or the host. Read [Unlock without bricking](https://cmp.wiki/wiki/Unlock_without_bricking) before
-> you start. Use at your own risk.
+> **Burning FF records is permanent and can brick a card.** `cimp hunt` and `tools/fuseplan/` only glitch, read or
+> compute plans (`cimp hunt` never burns, `NO_ON_HOLD=1`). The burner core (`tools/burn/vfi_burn.py`, wrapped by
+> `./cimp burn` and `./cimp start`) is arm-checked and partial-burn verified on silicon; only a person at an interactive
+> terminal can run it. No per-card plan is included: compute every plan from your own card's cold read. Earlier cards
+> in November 2026 were burned with [cmp170hx-ffcalc](https://cmp.wiki/wiki/Cmp170hx-ffcalc)
+> (sayhellotojungle/cmp170hx-ffcalc) with the fixes listed on that wiki page. You probe a powered board with needles
+> and pull its reset line; a slipped probe can damage the card or the host. Read
+> [Unlock without bricking](https://cmp.wiki/wiki/Unlock_without_bricking) before you start. Use at your own risk.
 
 Contents:
 
@@ -165,7 +167,9 @@ Prepare the host before the first shot:
 3. **Boot with `pci=noaer`**, so AER recovery does not bus-reset the slot while the Pico resets the card many times.
 4. **Memory decode on** for a cold card with no driver: `vfi_preflight.py --enable-decode`, or `setpci -s <bdf>
    COMMAND=0x0002`. That write is not a link retrain.
-5. **A venv with the patched host package** (section 1.6), and ssh by key from the machine that runs `cimp`.
+5. **A venv with the patched host package** (section 1.6), **Node.js on the bench host** (required by `arm-check`
+   and `burn` cross-checks; also install Node.js on the controller host if you run `cimp plan` or `cimp burn check`
+   there), and ssh by key from the machine that runs `cimp`.
 
 Intel root complexes retry a config read forever when a half-booted card answers with CRS: the lab's bench froze
 three times that way, each time on a config read right after handing the rail back. The tools park the card before
@@ -286,7 +290,7 @@ The full rules, with the brick reports behind them:
 - [ ] Die ID dump set for the card, so a wrong card stops at preflight
 - [ ] Release-timing gate: three boots, every release at 0 µs by the alarm
 - [ ] `./cimp config --test` all green, power control proven, a temperature band the room and fan can reach
-- [ ] A way to burn that you trust, ready before the hold (this repository has none)
+- [ ] Burn plan locked, checked, and synced to the bench (`./cimp start` Stage 3 `[S]` or `./cimp plan --register --sync-bench`), and Node.js installed on the bench host before the hold
 
 ## 2. The glitch
 
@@ -309,6 +313,7 @@ step also works by hand. You keep the physical work and every burn decision.
 
 | Command | What it is for |
 |---|---|
+| `./cimp start --card <label>` (`./cimp ui`) | single-screen 7-stage AIO terminal UI (card read, fuse checkboxes, required bench sync, auto-hunt compass, verification briefs, interactive step burn, cold cycle and verify); walkthrough in [`CIMP.md`](CIMP.md#start-all-in-one-single-screen-terminal-ui) |
 | `./cimp config`, `--test` | describe the bench once; read-only checks before every session |
 | `./cimp hunt strategy` | the search order and the stop rules |
 | `./cimp hunt <phase> --out plan.json` | plan one phase: `train`, `readmap`, `init`, `slow`, `dwell`, `overlap` |
@@ -317,6 +322,10 @@ step also works by hand. You keep the physical work and every burn decision.
 | `./cimp hunt tally <run dir>` | the map per cell and the command for the next phase |
 | `./cimp ladder`, `./cimp classify` | what each frame means; name every shot in a log |
 
+- **Interactive TUI:** `./cimp start --card <label>` guides a person step by step from cold card read through fuse
+  checkboxes, required bench sync, auto-hunt, Stage 5 pre-burn verification, interactive Stage 6 step burn, and Stage 7
+  cold cycle and verify; see the stage-by-stage walkthrough in
+  [`CIMP.md`](CIMP.md#start-all-in-one-single-screen-terminal-ui).
 - **With an agent:** it reads [`AGENTS.md`](../AGENTS.md) (the rules it never breaks, a first-session walk-through,
   the loop, exit codes, holds, troubleshooting), then [`AUTONOMOUS_AGENT.md`](AUTONOMOUS_AGENT.md). The README has a
   prompt to paste. It asks you for the fan and anything physical, and it never senses, arms or burns.
@@ -491,8 +500,12 @@ When the runner holds a goldilocks it stops; `cimp watch` rings, and an agent ha
 no park, no power cycle, no more reads unless you mean them. A power cycle throws the frame away. A held frame is not
 an unlock: nothing is permanent until a record is burned, and only a cold boot verifies one.
 
-The burn itself is yours, with your own reviewed tool and plan. What the lab's burn flow did, as described on the
-[method page](https://cmp.wiki/wiki/Voltage-glitch_unlock:_lab_method_on_a_Pico_2_W) (no command here):
+The burn decision and execution stay with a person at an interactive terminal. The burner core (`tools/burn/vfi_burn.py`,
+wrapped by `./cimp burn` and Stage 6 of `./cimp start`) is arm-checked and partial-burn verified on silicon; only a
+person at an interactive terminal can run it (`cimp hunt` never burns, `NO_ON_HOLD=1`). See the stage-by-stage flow in
+[`CIMP.md`](CIMP.md#start-all-in-one-single-screen-terminal-ui) or use your own reviewed tool. What the burn sequence
+checks and writes (matching the lab's burn flow on the
+[method page](https://cmp.wiki/wiki/Voltage-glitch_unlock:_lab_method_on_a_Pico_2_W)):
 
 1. **Check the window before arming:** fuse rows 0 to 487 identical to the cold read, every target row blank. The IFF
    rows 488 to 507 read differently in the goldilocks state; that is expected. Members also check that row 0 reads its
@@ -507,7 +520,10 @@ The burn itself is yours, with your own reviewed tool and plan. What the lab's b
 5. **Burn the rest one row at a time**, reading back each row, in the plan's order: compute (GPC last), memory (FBP
    last), PCIe with the GEN23 record. Stop at the first mismatch or controller fault.
 6. **After the last row** FUSECTRL must be idle and CRC `0x55`.
-7. **Park, power the host fully off, cold boot.** Never reboot straight from an open window.
+7. **Power the host fully off and cold boot (Stage 7 `[C]` or `./cimp cycle`).** Stage 7 `[C]` and `./cimp cycle`
+   run `tools/runner/cycle.sh` for a BMC/IPMI/WOL-confirmed full power-off and cold boot into the default glitch boot
+   entry (which must not load a GPU driver) and verify that `/proc/sys/kernel/random/boot_id` changed; no manual park
+   is needed. Do not press Ctrl-C during `cycle.sh`, and never warm-reboot straight from an open window.
 
 States that look close and are not burnable: DSOV 0 with mask `0xFFFFFEFE` (card B: the sense poisoned), CRC44
 (card E: the sense kept CRC at `0x44`), and a passive goldilocks whose sense poisons (card C). See
@@ -677,7 +693,8 @@ cap (for example `nvidia-smi -pl 180`) during tests is common practice.
 | "direct PCI access is restricted", every BAR0 or `setpci` write refused | Secure Boot on, kernel lockdown | turn Secure Boot off; check the BIOS after every update |
 | Preflight: `nvidia` loaded or a driver bound | the wrong boot entry, or a desktop service holding the GPU | the glitch entry: `pci-stub`, blacklist, updated initramfs, no desktop |
 | Preflight: a VRM profile register holds its fast value | an interrupted shot | power the card fully off |
-| `IDENTITY MISMATCH` or `DIE ID MISMATCH` | another card is in the slot, or the card's settings are wrong | stop; never edit the plan to fit |
+| `IDENTITY MISMATCH` or `DIE ID MISMATCH` | another card is in the slot, the card's settings are wrong, or a partial burn changed `SM now` (see next row) | stop; never edit the plan to fit |
+| `IDENTITY MISMATCH` after a partial burn | expected after some rows burned (`SM now` increased compared to the pre-burn profile) | do not guess or edit the plan by hand; run cold post-burn verify first (Stage 7 `[C]` then `[V]`, or `./cimp cycle` then `./cimp burn verify --card <label> --capture`), then confirm updating the profile identity (or use Stage 7 `[U]` in `cimp start`) |
 | Link Gen1 x8 (or x4) on the bench riser | normal: the glitch needs no width or speed | nothing; speed is a driver step after the burn |
 | The card never enumerates; MP2888B silent at `0x25`; NVVDD near 0 V | no core rail (card D) | a board repair; try another slot and riser first |
 | STATUS_WORD `0x2042`, READ_VOUT about 41 mV | the controller latched its output off | power cycle; restore 588 mV or shorter pulses; step down from shallow |

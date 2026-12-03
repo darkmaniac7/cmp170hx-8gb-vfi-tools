@@ -25,6 +25,14 @@ class FuseplanTest(unittest.TestCase):
         with open(os.path.join(dst, "fuseplan.html"), "rb") as a, open(os.path.join(FP, "fuseplan.html"), "rb") as b:
             self.assertEqual(a.read(), b.read(), "fuseplan.html is stale: run tools/fuseplan/build.py")
 
+    def test_pasted_sweep_bom_is_checked_before_trim(self):
+        with open(os.path.join(FP, "src", "ui.js"), encoding="utf-8") as f:
+            ui = f.read()
+        body = ui[ui.index("function mediaSweepFromUI()"):]
+        body = body[:body.index("JSON.parse(raw)")]
+        self.assertIn("\\uFEFF", body)
+        self.assertLess(body.index("\\uFEFF"), body.index("untrimmed.trim()"))
+
     def test_page_makes_no_requests(self):
         with open(os.path.join(FP, "fuseplan.html"), encoding="utf-8") as f:
             page = f.read()

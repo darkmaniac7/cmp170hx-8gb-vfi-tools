@@ -221,7 +221,7 @@ BENCH_DIR=/opt/vfi
 BENCH_PY=/opt/vfi/venv/bin/python
 PICO_PORT=/dev/ttyACM0
 POWER=${POWER:-wol}
-WOL_MAC=02:00:00:00:00:01
+WOL_MAC=00:00:5e:00:00:01
 LOG_DIR=$FAKE_DIR/logs
 ON_HOLD=${ON_HOLD:-}
 card_e() {
@@ -275,6 +275,30 @@ class BootrunTest(unittest.TestCase):
                 with open(path) as f:
                     logs[name] = f.read()
         return p.returncode, p.stdout + p.stderr, logs
+
+    def test_cardlock_is_copied_with_runner_files(self):
+        rc, out, logs = self.run_bootrun()
+        self.assertEqual(rc, 0, out)
+        self.assertIn("cardlock.py", logs["ssh.log"])
+        self.assertIn("vfi_common.py", logs["ssh.log"])
+        self.assertIn("vfi_snap.py", logs["ssh.log"])
+        self.assertIn("cardlock.take_wait", logs["remote.sh"])
+
+    def test_failed_pin_tag_import_stops_instead_of_using_the_shared_bench_dir(self):
+        py = os.path.join(self.tmp, "bin", "python3")
+        with open(py, "w") as f:
+            f.write('#!/bin/bash\ncase "$*" in *"import cimp_burn"*) echo "ImportError: boom" >&2; exit 1 ;; esac\n'
+                    'exec /usr/bin/env -u PATH python3 "$@"\n')
+        rc, out, logs = self.run_bootrun()
+        self.assertEqual(rc, 4, out)
+        self.assertIn("CORE_PIN_TAG", out)
+        self.assertIn("BENCH_STAGE_DIR", out)
+        self.assertNotIn("SCP", logs["ssh.log"])
+        self.assertNotIn("bash -s --", logs["ssh.log"])
+        # An explicit BENCH_STAGE_DIR still works without the import.
+        rc, out, logs = self.run_bootrun(BENCH_STAGE_DIR="/opt/vfi/burn-explicit")
+        self.assertEqual(rc, 0, out)
+        self.assertIn("/opt/vfi/burn-explicit", logs["ssh.log"])
 
     def test_fakes_only_boot_id_and_plan_checksum(self):
         rc, out, logs = self.run_bootrun()
@@ -420,7 +444,7 @@ class BootrunTest(unittest.TestCase):
         rc, out, logs = self.run_bootrun(NOCYCLE="0")
         self.assertEqual(rc, 0, out)
         self.assertIn("power on (Wake-on-LAN)", out)
-        self.assertIn("WOL 02:00:00:00:00:01 255.255.255.255", logs["ssh.log"])
+        self.assertIn("WOL 00:00:5e:00:00:01 255.255.255.255", logs["ssh.log"])
         self.assertIn("POWEROFF", logs["ssh.log"])
 
     def test_no_batch_mode_when_a_password_comes_from_sshpass(self):
