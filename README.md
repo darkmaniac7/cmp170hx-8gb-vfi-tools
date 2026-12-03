@@ -3,6 +3,8 @@
 Bench tools and firmware fixes for the Pico voltage-glitch ("goldilocks") method on NVIDIA CMP 170HX 8 GB cards
 (`10de:20c2`), built on [dalzyu/pico-ga100vfi](https://github.com/dalzyu/pico-ga100vfi).
 
+<a href="https://isaacmaple.com/"><img src="https://cmp.wiki/shared/im-mark.svg" width="20" height="20" alt="" align="top"></a> Built and maintained by [Isaac Maple](https://isaacmaple.com/).
+
 ## Start Here: Guides & Illustrated Walkthrough
 
 - **[1-Page Quick Start (`docs/walkthrough/QUICKSTART.md`)](docs/walkthrough/QUICKSTART.md)** - fastest safe path from fresh bench setup to a cold-verified unlock.
