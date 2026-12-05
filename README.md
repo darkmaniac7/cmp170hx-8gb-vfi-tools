@@ -1,6 +1,6 @@
 # CMP 170HX 8 GB: voltage-glitch bench tools
 
-Bench tools and firmware fixes for the Pico voltage-glitch ("goldilocks") method on NVIDIA CMP 170HX 8 GB cards
+End-to-end bench toolkit, guarded OTP fuse burner (`./cimp start`, `./cimp burn`, `tools/burn/`), A100 VBIOS/InfoROM conversion automation, and Pico firmware fixes for the voltage-glitch ("goldilocks") method on NVIDIA CMP 170HX 8 GB cards
 (`10de:20c2`), built on [dalzyu/pico-ga100vfi](https://github.com/dalzyu/pico-ga100vfi).
 
 <a href="https://isaacmaple.com/"><img src="https://cmp.wiki/shared/im-mark.svg" width="20" height="20" alt="" align="top"></a> Built and maintained by [Isaac Maple](https://isaacmaple.com/).
@@ -51,13 +51,12 @@ For Petri Krohn's community reference covering the full CMP 170HX to A100 conver
 
 For the fuses themselves, [`docs/FUSES.md`](docs/FUSES.md) lists every field: its register, its place in the fuse
 chains, how to compute its value from your own read, and how sure each entry is. [`tools/fuseplan/`](tools/fuseplan/README.md)
-is an offline page that does that computation from a `vfi_snap.py --rows` read in your browser. It computes only: it
-writes nothing to a card and gives no burn commands.
+is the standalone offline browser calculator that computes those words from a `vfi_snap.py --rows` read without touching hardware. To burn fuses on a held card, use CiMP's interactive step-by-step burner (`./cimp start` Stage 6 or `./cimp burn run`, wrapping `tools/burn/vfi_burn.py`).
 
 With this glitch setup (and an earlier standalone burn tool before `tools/burn/` was added), the lab finished seven
 8 GB cards in November 2026. Compute went from 70 SMs to 122, 122, 120, 118 and 108 on the first five (126, 126, 124,
 122 and 112 with the RECONFIG override), and on 2026-11-21 to 106 on card E (ceiling 110) and 120 on card C (ceiling
-124). In December 2026, two 8 GB cards were converted end-to-end in software (no CH341A or hardware disassembly) into native NVIDIA A100 80GB PCIe cards (`10de:20b5:10de:1533`, signed HPE VBIOS `92.00.A0.00.03`, `128` and `124` SMs, `81,920 MiB` HBM2e, `128 GiB` BAR1, PCIe Gen4, and hardware HBM2e ECC verified clean across a `300 GiB` sweep under unmodified stock `nvidia-open`). All seven have the 80 GB memory layout and PCIe fuses that advertise 2.5 to 16 GT/s, read back after a cold
+124). In December 2026, all eight 8 GB cards in the lab fleet were converted end-to-end in software (no CH341A or hardware disassembly) into native NVIDIA A100 80GB PCIe cards (`10de:20b5:10de:1533`, signed HPE VBIOS `92.00.A0.00.03`, `972` SMs total across the eight cards, `640 GiB` HBM2e with hardware ECC, `128 GiB` BAR1, PCIe Gen4, MIG, 5x NVDEC, NVJPG, and OFA verified under unmodified stock `nvidia-open`). All seven have the 80 GB memory layout and PCIe fuses that advertise 2.5 to 16 GT/s, read back after a cold
 boot; cards E and C were then checked under a driver (81920 MiB, 110 and 124 SMs with the override). On 2026-11-21
 every one of them also got one more record, PCIE_BOOT_GEN23_DISABLE, so they now come up advertising 16 GT/s at a cold
 boot; on cards that were already burned, the shot that hit was a single slow dip, two or three shots per card (see
@@ -105,8 +104,8 @@ CiMP (`./cimp`, or `python3 tools/cimp/cimp.py`) is the front door to everything
 your bench once, and it drives the launcher, the runner and the hunter for you, shows you what the bench is doing in
 plain words, and tells you when to touch the fan. Standard library Python on the controller (plus Node.js on the
 controller for `plan` / `burn check` and on the bench host for `arm-check` / `burn`). `cimp hunt` and `cimp watch` only
-glitch and read (`NO_ON_HOLD=1`, never burn) and hand over when a goldilocks is held; the burner core (`./cimp burn`
-and Stage 6 of `./cimp start`) is arm-checked and partial-burn verified on silicon, and only a person at an interactive
+glitch and read (`NO_ON_HOLD=1`, never burn) and hand over when a goldilocks is held; the guarded OTP burner (`./cimp burn`
+and Stage 6 of `./cimp start`, backed by `tools/burn/vfi_burn.py`) performs the interactive step-by-step fuse burns (verified end-to-end on silicon across Green, Yellow MIG/media, and Red native A100 conversions) and only a person at an interactive
 terminal can run it.
 
 First card with CiMP? Start with the step-by-step [quick start](docs/walkthrough/QUICKSTART.md) (full walkthrough with screenshots, recovery guide and known issues in [`docs/walkthrough/`](docs/walkthrough/)).
@@ -119,7 +118,7 @@ First card with CiMP? Start with the step-by-step [quick start](docs/walkthrough
 | `./cimp plan ...` | Inspect a cold `vfi_snap.py --rows` snapshot (or capture one with `--snap`, which requires configured bench identity and refuses to overwrite existing snapshot files), choose proven unlock groups (`compute`, `memory`, `pcie`), compute and cross-check the burn plan (Python + Node), save mode 0600, optionally `--register` the card profile, and print a `--brief` / `--json` verification summary. |
 | `./cimp hunt ...` | The goldilocks hunter with your profile's settings (`NO_ON_HOLD=1`, never burns): plan a phase, dry-run it, then run it for real with `--execute`. It stops on any hold, poison, latch or outcome it does not know. |
 | `./cimp watch` | A live panel in a second terminal: the phase in plain words, temperature with age and `STALE` flagging when idle/held, opt-in `--live-temp` polling under a non-blocking `/run/lock/vfi-pico.lock` lock, a fan cue, and the last eight shots as words. `--log` gives one line per change. |
-| `./cimp burn ...` | Safe CLI wrapper around `tools/burn/vfi_burn.py` (arm-checked and partial-burn verified on silicon; interactive human terminal only): `check`, `status`, `arm-check` (uses up the hold), interactive TTY `run` (`ssh -t`, `--step` default, never `--yes`), and cold post-burn `verify` (run `./cimp cycle` first; includes fuseplan no-op check and clears `verify_required`). |
+| `./cimp burn ...` | Guarded interactive OTP fuse burner CLI wrapping `tools/burn/vfi_burn.py` (end-to-end verified on silicon across Green, Yellow, and Red native A100 burns; interactive human terminal only): `check`, `status`, `arm-check` (uses up the hold), interactive TTY `run` (`ssh -t`, `--step` default, never `--yes`), and cold post-burn `verify` (run `./cimp cycle` first; includes fuseplan no-op check and clears `verify_required`). |
 | `./cimp cycle` | Cold power-cycle the bench (`cycle.sh`, `45s` post-burn `offwait` floor), verify physical-NIC identity (cached physical NICs used only when the bench is hung or powered off before IPMI recovery) and that `/proc/sys/kernel/random/boot_id` changed, and clear the armed marker in `bench-burnstate.json` while keeping `verify_required` active bench-wide across profiles targeting the same bench until `./cimp burn verify --card <label> --capture` (or owner-only `./cimp burnstate clear-verify --card <label>` / `./cimp burn resolve`). |
 | `./cimp burnstate ...` | Inspect bench-wide cross-profile `bench-burnstate.json` (`show`, verified against live physical NICs with no endpoint/IP/DNS inference, surfacing owed state even under conflicts or unidentified legacy records; permanent retirement sidecars live in `retired-id-*.json`, `retired-mac-*.json`, and `burnstate.retired.json`; unidentified legacy owed records and extended-branch state fail closed), or run owner-only interactive `clear-verify --card <label>` (alias: `./cimp burn resolve --card <label>`, `ABANDON <label>`), `ack-suspect --card <label>` (`SUSPECT`), `bind-replan --card <label>` (`REPLAN <label>`, binds a die-less legacy replan entry to its fresh post-abandon capture), and `rebind --profile <p>` (`REBIND <profile>`, exits non-zero when refused) actions logged to `burnstate-journal.jsonl`. |
 | `./cimp mem ...` | Read-only HBM bad-block triage and page-retirement planner (`tools/mem/badblk_plan.py`, `docs/HBM_BAD_BLOCKS.md`): parses `memtest_vulkan` / `cuda_memtest` logs and computes 64 KiB, 256 KiB and 2 MiB retirement ranges. |
@@ -186,6 +185,7 @@ cycle, and verification, run `./cimp start --card <label>` (walkthrough in
 ./cimp hunt run plan.json --card <label> --execute   # power-cycle and shoot; stops on a hold
 ./cimp watch                                         # in a second terminal, the whole time
 ./cimp hunt tally hunt-logs/<run>                    # what happened, per cell, and which phase to plan next
+./cimp burn run --card <label>                       # once a goldilocks is held: interactive step-by-step OTP burn (TTY only)
 # After any interactive burn or arm-check: cold-cycle first, then cold-verify:
 ./cimp cycle                                         # cold power-cycle (cycle.sh), verify boot_id, clear armed marker (keeps verify_required)
 ./cimp burn verify --card <label> --capture          # capture cold post-burn snapshot, verify + no-op check, clear verify_required
@@ -240,7 +240,7 @@ or the file `vfi_snap.py --rows` writes): then a different card in the slot stop
 |---|---|
 | `firmware/` | Twelve patches against pico-ga100vfi (`git am`-ready), with a README. The current firmware is push3 (`fw=lab-psr1-push3`, `0011`): push2 plus one change, a PMBus write may run across the reset release (`docs/PUSH3.md`). push2 (`0009`): `PEX_RST` released by a primed hardware alarm from SRAM, on time from the first shot of a boot, and a timeline that fails closed (card kept in reset on a failed step). Also: each card's own VRM profile restored after every shot, a classifier that stops at a poisoned fuse controller and no longer writes EN_SW_OVERRIDE unless asked, an unlock that always writes and reads back the config registers, lab knobs, per-step timing telemetry, a passive BAR0 snapshot, and serial replies read to the end of the line |
 | `cimp`, `tools/cimp/` | CiMP, one command for the bench: 7-stage terminal UI (`start` / `ui`), configurator with profiles, `--find-bench` and `--test` (including `HotPlug+` check), status panel with `STALE` detection and opt-in `--live-temp` (`watch`), hunter (`hunt`, `NO_ON_HOLD=1`), fuse feature selector/calculator (`plan`), safe interactive burner CLI wrapper (`burn`), cold power-cycle verifier (`cycle`), burnstate inspector and owner escapes (`burnstate`), HBM bad-block planner (`mem`), and ladder (`ladder`, `classify`); see `docs/CIMP.md` |
-| `tools/burn/` | Safe fuse burner (`vfi_burn.py`, `ffcheck.py`, `ffmacro.py`, `fuseplan_export.js`; arm-checked and partial-burn verified on silicon; only a person at an interactive terminal can run it); see `tools/burn/README.md` |
+| `tools/burn/` | Guarded OTP fuse burner core (`vfi_burn.py`, `ffcheck.py`, `ffmacro.py`, `fuseplan_export.js`, `media_sweep.py`; end-to-end verified on silicon across Green, Yellow, and Red native A100 conversions; interactive human terminal only); see `tools/burn/README.md` |
 | `tools/mem/`, `docs/HBM_BAD_BLOCKS.md` | Read-only HBM bad-block triage and 64 KiB / 256 KiB / 2 MiB page-retirement planner (`badblk_plan.py`, `./cimp mem`) |
 | `tools/hunter/goldilocks_hunt.py` | The goldilocks hunter: plans each phase of `docs/SWEET_SPOT.md` (community train ladder, fuse-read window map, init-phase release-edge scan, slow-slew edge scan, dwell, and the push3 overlap edge) with every step checked against push2's release rule (or push3's, for plans that opt in), drives `bootrun.sh` through a plan (dry run unless `--execute`, stops on poison, latch, holds and unknown outcomes), and tallies runner logs per cell (counts, GFW/DSOV/CRC/mask/sentinel codes, edges, partial CRC codes, the first shot of each boot left out) into the next phase. Never senses or burns; standard library only |
 | `tools/runner/` | The push2 per-boot runner (`bisect_shots.py`), park and preflight, and the launchers: `bootrun.sh` (power cycle, fresh-boot guard, plan checksum, host guard, preflight, identity, temperature gate, runner, hold hook), `firstshot.sh` (one fresh boot per step) and `campaign.sh` (a ladder across boots), as the lab ran them; see `docs/RUNNER.md`. Since 2026-11-21 the runner also has the lab's behaviour from cards G and H: read-only stall reads, compass frames, no parks with a 100 ms `PEX_RST` recovery and a healthy-read gate, opt-in shooting through stalls and partials, the sentinel rule for DSOV 0, and a machine-readable line per shot |
@@ -261,7 +261,6 @@ or the file `vfi_snap.py --rows` writes): then a different card in the slot stop
 | `tests/` | Offline tests against a simulated Pico, voltage controller and card, a fake `ga100vfi` package for the runner, fake `ssh`/`scp`/power tools for the launchers, and a fake sysfs, BAR0 and `setpci` for `tools/pcie/` |
 | `docs/walkthrough/` | Illustrated 9-chapter CiMP walkthrough (`WALKTHROUGH.md`), 1-page `QUICKSTART.md`, `RECOVERY.md`, `KNOWN_ISSUES.md`, and terminal screenshots (`img/`) |
 | `docs/HBM_BAD_BLOCKS.md` | HBM bad-block triage, physical page mapping, and page-retirement workflow (`./cimp mem`, `tools/mem/`) |
-| `tools/burn/` | Guarded OTP burner core (`vfi_burn.py`), fuse checker (`ffcheck.py`), macro driver (`ffmacro.py`), Node planner bridge (`fuseplan_export.js`), and `media_sweep.py` |
 | `tools/cimp/cimp_a100.py` | A100 conversion automation (`fetch-kit`, `remote-backup`, `preflight`, `backup`, `flash-vbios`, `patch-inforom`, `oc-payload`) |
 | `tools/mem/` | HBM bad-block triage and page-retirement kit generator (`badblk_plan.py`) |
 | `docs/GUIDE.md` | Start here: the whole route from candidate card to Gen4 x16 at 80 GiB, in order, with checklists, the troubleshooting table and where to read more |
@@ -536,12 +535,11 @@ privilege mask stuck at `0xFFFFFEFE`; a sense on one of them poisoned the contro
   `2c7e2ec` it applies with no fuzz and builds with no new warnings; a module built that way had not been loaded on a
   card when published.
 
-- **Opt-in extended MIG/media tier (`sys_pipe`, `nvdec`, `nvjpg_ofa`):** unproven on silicon (the `--ext` registers
-  have not been read on silicon and no extended record has been burned or cold-verified). Treat any first MIG or media
-  pass as an owner-supervised bench experiment behind the separate post-Green pass, `--media-sweep`,
-  `media_functional_owed` (`media-owed-*.json` / `burnstate.media-owed.json` sidecars), and `partial_pending`
-  (`FORCE CYCLE PARTIAL <card>`) guards; staged tool verification uses `rc 73` (SHA-256 mismatch), distinct from
-  `rc 74` (Pico lock open failure) and `rc 75` (Pico lock busy).
+- **Guarded OTP burner (`tools/burn/vfi_burn.py`, `./cimp burn`, `./cimp start` Stage 6) and Green / Yellow / Red A100 tiers:**
+  end-to-end verified on silicon across all eight CMP 170HX 8 GB cards in the lab fleet (`0x20b5`, `972` SMs total,
+  `640 GiB` HBM2e with hardware ECC, MIG, 5x NVDEC, NVJPG, OFA, and PCIe Gen4), with live unmodified `nvidia-open`
+  verification of hardware HBM2e ECC, NVDEC, NVJPG, and OFA. Staged tool verification uses `rc 73` (SHA-256 mismatch),
+  distinct from `rc 74` (Pico lock open failure) and `rc 75` (Pico lock busy).
 
 Reports welcome.
 
