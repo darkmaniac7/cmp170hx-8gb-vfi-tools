@@ -13,7 +13,7 @@ screen. For what to do when a message appears, see [RECOVERY.md](RECOVERY.md).
 | ID | Severity | Area | Issue |
 |---|---|---|---|
 | KI-01 | MED | Release scope | Yellow cannot be planned together with Green; a combined pass is planned, not shipped |
-| KI-02 | MED | Release scope | The Yellow tier is unproven on real silicon |
+| KI-02 | RESOLVED | Release scope | Yellow and Red native A100 tiers are now silicon-verified end to end in v2.2; `col_ecc` + `col_row_remap` require `a100_devid` (`0x20B5`) + A100 VBIOS/InfoROM before loading `nvidia.ko` for Media/ECC tests |
 | KI-03 | MED | Faults | A fault can be reported as a stop (`rc=2`) when the console fails during the abort |
 | KI-04 | MED | Upgrades | Running an older build on state this release wrote is unsupported |
 | KI-05 | LOW | Media | Sweep files are unauthenticated, and the plan's record words reveal the keep-off mask |
@@ -58,13 +58,16 @@ once Yellow has been proven on real cards.
 **Workaround.** Two passes: finish Green completely (Stage 7 `[C]` and `[V]` `COMPLETE`), then take a fresh extended
 read (Stage 1 `[E]`) and run the Yellow pass. (S7)
 
-### KI-02 (MED): Yellow is unproven on real silicon
+### KI-02 (RESOLVED in v2.2): Yellow & Red native A100 tiers verified on silicon
 
-**What happens.** Green has been burned and cold-verified on real cards. No extended record has been burned and
-cold-verified on a real card yet.
+**Current status.** Yellow (`sys_pipe`, `nvdec`, `nvjpg_ofa`, including the `GPC 0`-safe `OPT_SYS_PIPE_DISABLE =
+OPT_SYS_PIPE_DEFECTIVE & 0xFF` fix) and Red native A100 tiers (`speed_select`, `reconfig`, `col_fp64`, `col_ecc`,
+`col_row_remap`, `a100_devid`) have been verified end to end on real silicon under unmodified stock `nvidia-open`.
 
-**Workaround.** Treat the first Yellow pass on a card as a supervised bench experiment with the owner present. Never
-type `MEDIA OK` unless the functional media tests really passed. (S7)
+**Ordering note.** Once `col_ecc` and `col_row_remap` are burned, complete `a100_devid` (`0x20B5`) plus signed A100
+VBIOS flashing and InfoROM patching (`IMG`/`EEN`/`ECC`/`RRL` via Stage 7 `[F]`) and cold-boot **before** loading
+`nvidia.ko` for Stage 7 `[T]` Media/ECC tests. Never type `MEDIA OK` unless the functional media tests really passed.
+(S7)
 
 ### KI-03 (MED): a fault can be reported as a stop when the console fails during the abort
 
@@ -320,6 +323,19 @@ OPT-IN** ("Opt-in (unproven)").
 `rc=11` codes appear only in the menu's check of the locks on the bench.
 
 **Workaround.** Read the message, not the code. (S4 Step 8)
+
+## Fixed in v2.2
+
+The following workflow, hardware-guard, and HBM/Observer issues are fixed in CiMP v2.2:
+
+| Was | Fix |
+|---|---|
+| `./cimp start` required passing `--profile` and `--card` every launch | Zero-flag `./cimp start` auto-selects the sole configured profile (or `default_profile`) and auto-identifies the seated GPU by silicon Die ID (clearing stale card state on card switch or minting `die_<8hex>` for new silicon) |
+| Loading `nvidia.ko` via `--temp-driver` left GA100 `RECONFIG_OVERRIDE` dirty (`0xff`), shifting cold snapshot SM counts or polluting a subsequent hunt | `cimp mem run` and `cimp media test` stamp `/run/cimp-temp-driver-tainted.boot_id`; `bootrun.sh` (`NOCYCLE=auto`) automatically forces a cold cycle on dirty `RECONFIG_OVERRIDE[0..7]` or taint marker, and Stage 1 `[R]`/`[E]` refuses tainted snapshots (quarantining `.dirty-post-driver`) and directs you to press `[7]` then `[C]` |
+| `cimp mem run` buffered stderr silently, hung on `Ctrl+C` with open `/dev/nvidia*` handles, or withheld clearance on stock `0x20C2` cards where Remapped Rows reports `N/A` | Live unbuffered stderr streaming with 30-second soak notice, clean `Ctrl+C` remote cancel + `/dev/nvidia*` drain + PCI PM wake + `pci-stub` restore, `memtest_vulkan` v0.5.0 pass banner / exit `72` handling, and stock `0x20C2` volatile ECC acceptance (`UNLOCK_READY_RETEST_80GB`) alongside native `0x20B5` `VERIFIED_CLEAN_80GB` |
+| Stage 2 `[M]` HBM header kept a stale pre-burn 64 GiB bound after an 80 GiB unlock or did not flag unlockable stock capacity | Live 80 GiB `nvidia-smi` and post-burn topology automatically update the HBM header to `80GiB`, while unlockable stock 64 GiB snapshots display `VRAM:64->80GiB` |
+| Stage 6 `[A]` BurnAll prompt and floor modal passed an invalid `col=` keyword argument | Removed invalid `col=` kwarg so Stage 6 `[A]` Green Core BurnAll (`BURN ALL` confirmation) and Stage 4 floor modal run cleanly |
+| `cimp observe` showed only boot-cycle logs | Upgraded to Single-Pane Observer v2 (zero-flag `./cimp observe`, 7-stage pipeline stepper, glitch hunt sparklines, fuse plan/burn progress, silicon geometry, Stage 7 Media/ECC PASS, 80 GiB HBM IFTTT + Hardware Row Remapper telemetry, die/UUID corroboration, unified activity timeline, hidden-tab poll pause, and collapsible Boot & Power Cycle Inspector) |
 
 ## Fixed in this release
 

@@ -4197,22 +4197,65 @@ Order of precedence: command-line flags, then `CIMP_*` variables, then the profi
 `CIMP_BENCH_MAC` / `CIMP_WOL_MAC` / `CIMP_BENCH_ID` override that names a bench another profile owns is refused (one
 profile per bench).
 
-### Additional v2.1 / v2.2 CLI commands & Stage 6 `[A]` BurnAll
+### Additional v2.1 / v2.2 Features, Single-Pane Observer v2 & Stage 6 `[A]` BurnAll
 
-Beyond the core burn loop above, current CiMP builds include:
+Beyond the core burn loop above, CiMP v2.2 adds end-to-end observability, zero-flag card identification, HBM memory
+diagnostics, and continuous Green Core burning:
 
-- **`./cimp pico status` / `./cimp pico flash` / `./cimp pico build`**: verify and flash fresh RP2350 Pico 2 firmware
-  (`lab-psr1-push3`, also Stage 1 and Stage 4 `[U]`).
-- **`./cimp mem run` / `./cimp mem topo` / `./cimp mem compare`**: SHA-256-pinned `memtest_vulkan` v0.5.0 runner with
-  IFTTT next-step verdicts, read-only 6-stack GA100 HBM2e topology decoder, and card-bound receipt comparator (also
-  Stage 2 and Stage 7 `[M]`).
-- **`./cimp media test`**: in-app GA100 5x NVDEC, NVJPG, OFA, and HBM2e ECC hardware verifier (also Stage 7 `[T]`).
-- **`./cimp a100 ...`**: full native A100 conversion tools (`fetch-kit`, `remote-backup`, `preflight`, `backup`,
-  `flash-vbios`, `patch-inforom`, `oc-payload`, `verify-live`; also Stage 2 `[D]`/`[K]`/`[R]` and Stage 7 `[F]`).
-- **`./cimp observe`**: read-only local web console watching saved boot-cycle / SSH-readiness logs.
+#### Single-Pane Observer v2 (`./cimp observe`)
+
+Run `./cimp observe` with zero flags on the controller machine to open a read-only Single-Pane Observer v2 dashboard on
+`http://127.0.0.1:8766` (auto-resolving your profile's `log_dir` and private profile directory, zero external CDNs,
+pausing polling while hidden). It unifies the 7-stage bench pipeline stepper, live glitch hunt KPIs with dual-axis
+trough/thermal sparkline and warm-start status, fuse plan and burn progress, post-burn silicon geometry, Stage 7 Media
+& ECC PASS receipt (5x NVDEC, NVJPG, OFA, HW ECC sweep), 80 GiB HBM `VERIFIED_CLEAN_80GB` card with GA100 Hardware Row
+Remapper telemetry, unified activity timeline, and collapsible multi-boot power-cycle inspector.
+
+![Single-Pane Observer v2 Desktop Overview](img/10-v22-features/10-v22-features-01-observer-overview.png)
+
+![Single-Pane Observer v2 Verification and Boot Cycle Inspector](img/10-v22-features/10-v22-features-02-observer-verify.png)
+
+#### Zero-flag `./cimp start`, Silicon Die-ID Auto-Identification & `RECONFIG_OVERRIDE` Guard
+
+- Launching `./cimp start` with no flags automatically selects your sole configured profile (or `default_profile`) and
+  auto-identifies the seated GPU on Stage 1 `[R]`/`[E]` cold read (or Stage 2 `[M]` live HBM run) by silicon Die ID
+  (rows 8-15 SHA-256), switching cleanly to a matching registered card (clearing stale card state) or minting
+  `die_<8hex>` for new silicon.
+- Any `--temp-driver` run (`./cimp mem run` or `./cimp media test`) stamps `/run/cimp-temp-driver-tainted.boot_id` and
+  leaves GA100 `RECONFIG_OVERRIDE[0..7]` non-zero; `bootrun.sh` (`NOCYCLE=auto`) automatically forces a cold power
+  cycle, and Stage 1 `[R]`/`[E]` refuses tainted snapshots (quarantining `.dirty-post-driver`) and prompts you to press
+  `[7]` then `[C]` to cold-cycle first.
+
+![Stage 1 Zero-Flag Auto-Profile and Silicon Die-ID Auto-Identification](img/10-v22-features/10-v22-features-03-stage1-auto-id.png)
+
+#### GA100 6-Stack HBM2e Topology (`./cimp mem topo`) & Pinned `memtest_vulkan` Runner (`./cimp mem run`)
+
+- **`./cimp mem topo` (Stage 2 `[M]` -> `[T]`)**: decodes the read-only GA100 6-stack HBM2e physical layout (Sites
+  0..5, 2 FBPs = 16 GiB per stack) and shows `VRAM:64->80GiB` on unlockable stock cards.
+- **`./cimp mem run` (Stage 2 `[M]` -> `[R]`)**: executes the SHA-256-pinned `memtest_vulkan` v0.5.0 binary with live
+  unbuffered streaming (plus a 30-second soak notice), clean `Ctrl+C` remote cancellation + `/dev/nvidia*` drain +
+  `pci-stub` restoration, stock `0x20C2` volatile ECC acceptance (`UNLOCK_READY_RETEST_80GB`), and native `0x20B5` A100
+  80 GiB verification (`VERIFIED_CLEAN_80GB`, with GA100 Hardware Row Remapper telemetry).
+- **`./cimp mem compare`**: compares two card-bound receipts side by side (refusing cross-card pairing).
+
+![Stage 2 GA100 6-Stack HBM2e Physical Topology](img/10-v22-features/10-v22-features-04-stage2-hbm-topo.png)
+
+![Stage 2 memtest_vulkan v0.5.0 Live Pass and VERIFIED_CLEAN_80GB IFTTT](img/10-v22-features/10-v22-features-05-stage2-mem-run.png)
+
+#### Stage 6 `[A]` BurnAll (Green Core Only) & Native A100 Ordering
+
+- **Stage 6 `[A]` BurnAll (Green Core only)**: burns all locked Green Core rows (`compute`, `memory`, `pcie`)
+  continuously after typed `BURN ALL` in the TUI and a single `BURN <n>` inside `vfi_burn` (verifying OTP read-back
+  and controller health after every row). Explicitly refused for Yellow, Red, or column-write plans, which always use
+  `[B]` StepBurn.
+- **`./cimp pico ...`**: verify and flash fresh RP2350 Pico 2 firmware (`lab-psr1-push3`, Stage 1 and Stage 4 `[U]`).
+- **`./cimp a100 ...` & `./cimp media test`**: full software-only native A100 conversion (`fetch-kit`, `remote-backup`,
+  `preflight`, `backup`, `flash-vbios`, `patch-inforom`, `oc-payload`, `verify-live`; Stage 2 `[D]`/`[K]`/`[R]` and
+  Stage 7 `[F]`/`[T]`). Once `col_ecc` and `col_row_remap` are burned, complete `a100_devid` (`0x20B5`) plus signed
+  A100 VBIOS and InfoROM patching and cold-boot before loading `nvidia.ko` for Media/ECC tests.
 - **`./cimp support-bundle`**: atomic private (`0600`) redacted `.tar.gz` diagnostic archive.
-- **Stage 6 `[A]` BurnAll (Green Core only)**: burns all locked Green Core rows continuously after typed `BURN ALL`
-  and one `BURN <n>` inside `vfi_burn` (explicitly refused for Yellow, Red, or column-write plans).
+
+![Stage 6 BurnAll Green Core Confirmation Modal](img/10-v22-features/10-v22-features-06-stage6-burnall.png)
 
 ### Exit codes you will meet
 

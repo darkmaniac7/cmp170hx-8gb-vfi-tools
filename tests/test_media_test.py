@@ -2269,5 +2269,14 @@ class TestAdaptiveAndHunterHardening(unittest.TestCase):
                     self.assertEqual(len(got4), 1)
 
 
+    def test_media_probe_and_wrapper_wake_pci_pm_before_bar0_and_after_unload(self):
+        """Regression: fresh cold-booted native A100 0x20b5 (bound=none) leaves PCI runtime PM
+        suspended so BAR0 reads 0xffffffff unless power/control=on, enable=1, and COMMAND|=0x6 are
+        applied in both DRIVER_STATE_PY and TEMP_DRIVER_WRAPPER_SH."""
+        self.assertIn("power/control", cm.DRIVER_STATE_PY)
+        self.assertIn("COMMAND=0x0006:0x0006", cm.DRIVER_STATE_PY)
+        self.assertIn("power/control", cm.TEMP_DRIVER_WRAPPER_SH)
+        self.assertIn("COMMAND=0x0006:0x0006", cm.TEMP_DRIVER_WRAPPER_SH)
+
 if __name__ == "__main__":
     unittest.main()

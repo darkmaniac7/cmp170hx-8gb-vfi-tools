@@ -321,6 +321,28 @@ def _canonical_snapshot_sha256(snap_path: str) -> str:
         return ""
 
 
+def _bench_temp_driver_tainted(cimp_mod, profile: str, eff: dict, cards: dict, boot_id: str, session_sshpass: str = "") -> bool:
+    """Return True when bench /run/cimp-temp-driver-tainted.boot_id matches the current boot_id."""
+    bid = str(boot_id or "").strip()
+    if not bid or not eff or not eff.get("bench_host"):
+        return False
+    try:
+        if session_sshpass and hasattr(cimp_mod, "set_session_ssh_password"):
+            cimp_mod.set_session_ssh_password(profile, session_sshpass)
+        _gen, env, batch = cimp_mod.bench_env(profile, eff, cards)
+        cmd = ["ssh", "-o", "ConnectTimeout=4"] + list(batch) + [
+            "cimp-bench",
+            "cat /run/cimp-temp-driver-tainted.boot_id 2>/dev/null || true",
+        ]
+        p = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=8)
+        if p.returncode == 0:
+            tbid = (p.stdout or "").strip()
+            return bool(tbid and tbid == bid)
+    except Exception:
+        pass
+    return False
+
+
 def _snapshot_dirty_reconfig_override(snap_path: str) -> list[str]:
     """Return non-zero per_gpc.reconfig_override entries (e.g. 0xff left by nvidia.ko --temp-driver)."""
     if not snap_path or not os.path.isfile(snap_path):
@@ -3823,15 +3845,24 @@ class UIState:
         cap_ts = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
         if saved and os.path.isfile(saved):
             dirty_ro = _snapshot_dirty_reconfig_override(str(saved))
-            if dirty_ro:
+            tainted_boot = (
+                False if dirty_ro
+                else _bench_temp_driver_tainted(self.cimp, self.profile, eff_live, self.cards, cap_bid, self.session_sshpass)
+            )
+            if dirty_ro or tainted_boot:
                 try:
                     os.replace(str(saved), str(saved) + ".dirty-post-driver")
                 except OSError:
                     pass
-                self.log(
-                    "REFUSED: press [7] then [C] to cold-cycle first (post-nvidia RECONFIG_OVERRIDE=%s shifts SM count)."
-                    % dirty_ro[0]
-                )
+                if dirty_ro:
+                    self.log(
+                        "REFUSED: press [7] then [C] to cold-cycle first (post-nvidia RECONFIG_OVERRIDE=%s shifts SM count)."
+                        % dirty_ro[0]
+                    )
+                else:
+                    self.log(
+                        "REFUSED: press [7] then [C] to cold-cycle first (bench boot tainted by prior --temp-driver nvidia load)."
+                    )
                 return False
             cap_die = _snapshot_die_id_sha256(str(saved))
             if cap_die:
@@ -10269,7 +10300,8 @@ def _draw_stage4(scr, st: UIState, col: dict[str, int], top: int, bot: int) -> N
         _safe_add(scr, ly, 2, "DESC:    %s" % sel_mode["desc"], col["dim"], lw); ly += 1
 
     if st.last_hunt_summary and ly < bot - 1:
-        _safe_add(scr, ly, 2, "LAST RUN: %s" % st.last_hunt_summary, col["yellow"], max(20, w - 4)); ly += 1
+        _lr_w = lw if wide else max(20, w - 4)
+        _safe_add(scr, ly, 2, "LAST RUN: %s" % st.last_hunt_summary, col["yellow"], _lr_w); ly += 1
 
     if wide:
         ry = y
@@ -10985,7 +11017,7 @@ def _draw_help_overlay(scr, st: UIState, col: dict[str, int]) -> None:
         "SUSPECT       Stage 7 [S]/[U]: acknowledge persisted SUSPECT / post-fault PARTIAL (exact uppercase).",
         "TEMP DRIVER   Stage 7 [T]: cold-boot (DSOV=1) temp nvidia load + auto pci-stub restore (exact uppercase).",
         "MEDIA OK <card> Stage 7 [K]: acknowledge functional media tests passed after rc=7/8 (exact uppercase).",
-        "QUIT          [Q] while held/armed/verify-owed: exit UI (exact uppercase; running-hunt D/S/C case-insensitive).",
+        "QUIT          [Q] while held/armed/verify-owed: exit UI (exact uppercase; running-hunt DETACH/STOP).",
     ]
     scroll = 0
     while True:
@@ -11002,7 +11034,7 @@ def _draw_help_overlay(scr, st: UIState, col: dict[str, int]) -> None:
         for k, desc in stage_keys.get(st.stage, []):
             lines.append(("  %-14s %s" % (k, desc), 0))
         lines.append(("", 0))
-        lines.append(("TYPED CONFIRMATION WORDS (exact uppercase except SYNC/SKIP & [Q] D/S/C; Esc cancels)", col["title"]))
+        lines.append(("TYPED CONFIRMATION WORDS (exact uppercase except SYNC/SKIP & [Q] DETACH/STOP; Esc cancels)", col["title"]))
         for tw in typed_words:
             tattr = col["yellow"] if ("ARM-CHECK" in tw or "BURN" in tw or "GO " in tw or "SUSPECT" in tw or "ABANDON " in tw) else 0
             lines.append(("  " + tw, tattr))
@@ -11195,8 +11227,15 @@ def _draw_hbm_overlay(scr, st: UIState, col: dict[str, int]) -> int:
                 continue
             lattr = col["cyan"] if raw_ln.startswith(("===", "Step ")) else (
                 col["yellow"] if "HBM_DIAG" in raw_ln else 0)
-            for wln in _wrap_text(raw_ln, mw, max_lines=4):
-                display_lines.append((wln, lattr))
+            ind_len = len(raw_ln) - len(raw_ln.lstrip(" "))
+            ind = raw_ln[:min(ind_len, max(0, mw - 12))]
+            body = raw_ln[ind_len:]
+            avail = max(12, mw - len(ind))
+            if len(raw_ln) <= mw:
+                display_lines.append((raw_ln, lattr))
+            else:
+                for wln in _wrap_text(body, avail, max_lines=4):
+                    display_lines.append((ind + wln, lattr))
     elif st.hbm_report_lines:
         for raw_ln in st.hbm_report_lines:
             if not raw_ln.strip():
@@ -11425,7 +11464,7 @@ def _run_advanced_drawer(scr, st: UIState, col: dict[str, int]) -> None:
                 want_tok = "FLOOR%d" % nxt_lo
                 ans = _call_prompt(
                     scr,
-                    "Band %d..%d mV LOWERS hard floor from %d to %d mV. Type %s to confirm (Esc/Enter skips)"
+                    "Band %d..%d mV LOWERS hard floor from %d to %d mV. Type %s to confirm"
                     % (nxt_lo, nxt_hi, st.ADAPTIVE_SAFE_FLOOR_DEFAULT, nxt_lo, want_tok),
                     "",
                     title="WARNING: Lower Hard Voltage Floor (%d -> %d mV)" % (st.ADAPTIVE_SAFE_FLOOR_DEFAULT, nxt_lo),
@@ -11532,7 +11571,7 @@ def _run_pico_overlay(scr, st: UIState, col: dict[str, int]) -> None:
             cur_c = getattr(st, "pico_custom_uf2", "") or ""
             ans_c = _call_prompt(
                 scr,
-                "Path to custom RP2350 .uf2 (empty Enter = reset to built-in, Esc = cancel)",
+                "Path to custom RP2350 .uf2 (blank resets to built-in)",
                 "",
                 title="Select Custom Pico Firmware UF2",
                 explain=[
@@ -12220,7 +12259,7 @@ def _curses_loop(scr, st: UIState) -> int:
 
     def _stage2_hotkeys() -> str:
         if st.red_unlocked:
-            return "[Spc]Tog [A]Grn [Y]Yel [R]A100 [X]Adv [D]Kit [K]Bkup [Enter]Lock->3 [?]Help [Q]Quit"
+            return "[Spc]Tog [A]Grn [Y]Yel [R]A100 [M]HBM [X]Adv [D]Kit [K]Bkup [Enter]Lock [Bksp]Bk [?]Help [Q]Quit"
         return hotkeys_by_stage[2]
 
     def _run_stage7_media_test_flow(from_verify_prompt: bool = False) -> None:
@@ -12398,11 +12437,7 @@ def _curses_loop(scr, st: UIState) -> int:
             parts.append("[S]AckSuspect")
         if st.media_test_offer_pending:
             parts.append("[Y]TestNow [N]Later")
-        elif (
-            st._is_media_functional_owed()
-            or st.verify_rc in (vb.RC_OK, getattr(vb, "RC_MEDIA_UNVERIFIED", 7), getattr(vb, "RC_MEDIA_PARTIAL_UNVERIFIED", 8))
-            or st.media_test_result is not None
-        ):
+        else:
             parts.append("[T]TestMedia")
         if st._is_media_functional_owed():
             parts.append("[K]AckMedia")

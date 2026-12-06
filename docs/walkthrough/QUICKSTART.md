@@ -49,28 +49,40 @@ Full detail: [Section 1](WALKTHROUGH.md#s1).
 
 ## 2. Burn the card (the seven console stages)
 
-Full detail: [Section 2](WALKTHROUGH.md#s2). Use a terminal of at least 120 x 40.
+Full detail: [Section 2](WALKTHROUGH.md#s2). Use a terminal of at least 120 x 40. With one configured profile, you can
+run `./cimp start` with zero flags: CiMP auto-selects your sole profile and auto-identifies the seated GPU by silicon
+Die ID on Stage 1 `[R]` cold read (matching an existing card or minting `die_<8hex>` for new silicon). Pass
+`--card card1` explicitly whenever you want to pin a specific label. Optionally open Single-Pane Observer v2
+(`./cimp observe`, `http://127.0.0.1:8766`) in a browser to watch shots, burn progress, and verification receipts live.
 
 ```sh
-./cimp start --card card1
+./cimp start
 ```
 
 | Stage | Press | You type | You should see |
 |---|---|---|---|
 | 1 Welcome | `T` | | `Bench checks: ALL PASS` |
-| | `R`, then `Enter` | | `LOADED: card1-cold-...json`, `SM 70 -> 126`, `64 GB -> 80 GB` |
-| 2 Fuses | check, then `Enter` | | Three core groups `[x]`, all opt-in groups `[ ]`, `PLAN READY`, and Red opt-in fuses locked until `[R]` is pressed after Green completes |
+| | `R`, then `Enter` | | `Auto-identified seated GPU by silicon Die ID` -> `LOADED: card1-cold-...json`, `SM 70 -> 126`, `64 GB -> 80 GB` |
+| 2 Fuses | check (optional `[M]` -> `[T]` HBM topo / `[R]` memtest), then `Enter` | | Three core groups `[x]`, all opt-in groups `[ ]`, `PLAN READY`, and Red opt-in fuses locked until `[R]` is pressed after Green completes |
 | 3 Brief | read, `S`, then `Enter` | | Every invariant `PASS`, then `Bench plan synced & SHA verified` |
 | 4 Auto-Hunt | `1` (or `3`), `G` | `HUNT` | `RUNNER: RUNNING`, `STARTING (waiting for the first runner log)`; wait for `GOLDILOCKS HELD` (it moves to Stage 5 by itself) |
 | 5 Hold Gate | read the brief, `C`, then `B` | | Four `[PASS]` lines, then `CONFIRMED` and `READY` |
-| 6 Burn | `B` | `BURN <n>`, then `GO <row>` for each row | `programmed ..., read back OK` per row, then `BURN COMPLETE (rc=0)`; `Enter` opens Stage 7 |
+| 6 Burn | `B` (StepBurn) or `A` (Green Core BurnAll) | `BURN <n>`, then `GO <row>` per row (or `BURN ALL` then one `BURN <n>` for Green Core) | `programmed ..., read back OK` per row, then `BURN COMPLETE (rc=0)`; `Enter` opens Stage 7 |
 | 7 Verify | `C` | `CYCLE` | `COLD CYCLE VERIFIED: boot_id changed` |
 | | `V` | | `[COMPLETE] ALL TARGETS VERIFIED ON COLD BOOT!` and `fuseplan no-op check: OK` |
 | | `Q` | | CiMP exits |
 
+![Stage 1 Zero-Flag Auto-Profile and Silicon Die-ID Auto-Identification](img/10-v22-features/10-v22-features-03-stage1-auto-id.png)
+
 Rules for the stages:
 
+- **Stage 1 after a `--temp-driver` memory/media test:** loading `nvidia.ko` leaves GA100 `RECONFIG_OVERRIDE` dirty;
+  Stage 1 `[R]` refuses the tainted boot and tells you to press `[7]` then `[C]` to cold-cycle first (`bootrun.sh`
+  enforces the same guard automatically).
 - **Stage 2:** if CiMP asks you to type `UPDATE` on a first card, press Esc and check which card is in the bench.
+- **Native A100 pass ordering:** if you later burn Red `col_ecc` and `col_row_remap`, complete `a100_devid` (`0x20B5`)
+  plus signed A100 VBIOS and InfoROM patching (Stage 7 `[F]`) and cold-boot before loading `nvidia.ko` for Stage 7 `[T]`
+  Media/ECC tests.
 - **Stage 2:** on a first card whose `gpc` / `smc` were left empty, the lock fills them without asking.
 - **Stage 4:** keys `1`..`6` pick a hunt mode (`1` Adaptive Turbo with `[A]` SubMode, `2` Slow Single-Dip, `3`
   Community Train, `4` Init-Phase Scan, `5` Push3 Overlap, `6` Watch Active Run). Trust the `RUNNER:` line. For a

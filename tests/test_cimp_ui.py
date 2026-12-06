@@ -5568,6 +5568,23 @@ class TestVerifyOwedSuspectAndStage7Gates(_EnvIsolatedTestCase):
                         bad_calls.append((node.lineno, kw.arg))
         self.assertEqual(bad_calls, [], f"Invalid kwargs passed to _call_prompt: {bad_calls}")
 
+        # 5. Stage 1 capture_live_snapshot MUST refuse a temp-driver tainted boot even when RECONFIG_OVERRIDE=0x0 (native A100 0x20b5)
+        clean_ro_snap = Path(plans_dir) / "a10-cold-tainted.json"
+        clean_ro_snap.write_text(json.dumps(base_snap), encoding="utf-8")
+        st_t = ui.UIState(cimp_mod, "default", card_label="a1", snap_path=str(snap_a1))
+        with mock.patch.object(st_t, "_check_local_bench_preflight", return_value=(True, "")), \
+             mock.patch.object(st_t, "_controller_lock_busy", return_value=False), \
+             mock.patch.object(st_t, "_check_partial_pending_not_owed", return_value=(True, "")), \
+             mock.patch.object(st_t, "_enforce_bench_gate", return_value=(True, "", {"eff_live": st_t.eff, "live_macs": []})), \
+             mock.patch.object(st_t, "_check_persisted_boot_unconsumed", return_value=(True, "")), \
+             mock.patch.object(cp, "capture_cold_snapshot", return_value=str(clean_ro_snap)), \
+             mock.patch.object(ui, "read_bench_boot_id", return_value="bid-tainted-20b5"), \
+             mock.patch.object(ui, "_bench_temp_driver_tainted", return_value=True), \
+             mock.patch.object(cp, "record_fresh_cold_capture", side_effect=AssertionError("must not record tainted snapshot")):
+            self.assertFalse(st_t.capture_live_snapshot(ext=True))
+            self.assertIn("[7] then [C]", st_t.status_msg)
+            self.assertTrue(Path(str(clean_ro_snap) + ".dirty-post-driver").is_file())
+
 
     def test_cycle_offwait_hunt_adopt_and_help_overlay(self):
         self._save_profile()

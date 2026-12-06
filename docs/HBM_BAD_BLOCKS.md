@@ -65,6 +65,11 @@ enforces this rule by refusing `--export-dir` until offsets are mapped via `--di
   rows (`Xid 63`, `Pending: Yes`) into the InfoROM RRL table. After one GPU reset or cold boot
   (`RESET_TO_ACTIVATE_HW_REMAP`), the GPU swaps in on-die physical spare rows (up to 8 spare rows per bank across 640
   banks), preserving the full 80 GiB capacity with zero driver patches and zero FBP fuse loss.
+- **Mandatory native A100 ordering (`col_ecc` + `col_row_remap`):** Once you burn `col_ecc` and `col_row_remap`,
+  finish burning `a100_devid` (`0x20B5`) plus flashing the signed A100 VBIOS and patching InfoROM (`IMG` `0x20C2 ->
+  0x20B5` + `EEN`/`ECC`/`RRL` via Stage 7 `[F]` or `./cimp a100`) and cold-boot **before** loading `nvidia.ko` for
+  Media/ECC tests (`./cimp media test` / Stage 7 `[T]`). Stock `0x20C2` CMP VBIOS/InfoROM does not carry the A100
+  ECC/RRL structures expected when hardware ECC fuses are enabled.
 - **Limits:** Even with Hardware Row Remapper active, 8 spare rows per bank cannot repair a full bad bank column
   (`remap_failure=Yes` or `Xid 64` maps to `FBP_FUSE_LAST_RESORT`).
 
@@ -285,10 +290,24 @@ Pass `--fetch` to download and verify the pinned v0.5.0 release into `~/.cache/c
 
 Across all live execution modes (`--local`, `--host`, and `--temp-driver`), `./cimp mem run` acquires canonical
 `/run/lock/vfi-burn.lock` then `/run/lock/vfi-pico.lock` (`O_NOFOLLOW | O_CLOEXEC`, `0600`) and verifies the pinned
-binary digest before launch. Under `--temp-driver`, it additionally enforces cold-boot `DSOV=1` / `EN_SW=0`, authenticates
-the live die ID against `--snapshot`, auto-builds a private headless Vulkan ICD (`vk_egl_icd.json`) when `--vk-dir` is
-present, and fails closed (`RESTORE_FAILED`, preserving `.failed-restore-evidence.json`) if `pci-stub` restoration does
-not succeed.
+binary digest before launch:
+
+- **Live streaming & clean `Ctrl+C` restore:** stderr streams unbuffered with a 30-second soak notice before the first
+  iteration line appears, and recognizes the `memtest_vulkan` v0.5.0 pass banner (`Standard 5-minute test PASSed!`, exit
+  `72`). Pressing `Ctrl+C` cleanly cancels the remote `memtest_vulkan` worker, drains open `/dev/nvidia*` handles before
+  unbinding, wakes PCI runtime PM as needed, and restores `pci-stub`.
+- **Guarded `--temp-driver` mode & post-driver cold-cycle guard:** enforces cold-boot `DSOV=1` / `EN_SW=0`,
+  authenticates the live die ID against `--snapshot`, auto-builds a private headless Vulkan ICD (`vk_egl_icd.json`) when
+  `--vk-dir` is present, and fails closed (`RESTORE_FAILED`, preserving `.failed-restore-evidence.json`) if `pci-stub`
+  restoration fails. Because loading `nvidia.ko` leaves GA100 `RECONFIG_OVERRIDE[0..7]` dirty, `--temp-driver` stamps
+  `/run/cimp-temp-driver-tainted.boot_id` so `bootrun.sh` (`NOCYCLE=auto`) and Stage 1 `[R]`/`[E]` require a cold power
+  cycle (`[7]` -> `[C]`) before the next cold snapshot or glitch hunt.
+- **Stock `0x20C2` vs Native `0x20B5` telemetry:** stock `0x20C2` CMP 170HX cards report `N/A` for A100 Remapped Rows,
+  so `cimp mem run` accepts complete post-test volatile ECC counters + `dmesg` Xid coverage to emit
+  `UNLOCK_READY_RETEST_80GB`. Native `0x20B5` A100 cards require full Hardware Row Remapper telemetry (`Pending=No`,
+  `Failure=No`) alongside 80 GiB verification to emit `VERIFIED_CLEAN_80GB`.
+
+![Stage 2 memtest_vulkan v0.5.0 Live Pass and VERIFIED_CLEAN_80GB IFTTT](walkthrough/img/10-v22-features/10-v22-features-05-stage2-mem-run.png)
 
 ### Physical 6-stack topology decoder (`./cimp mem topo`) & receipt comparison (`./cimp mem compare`)
 
@@ -301,12 +320,15 @@ not succeed.
 ./cimp mem compare before.json after.json
 ```
 
+![Stage 2 GA100 6-Stack HBM2e Physical Topology](walkthrough/img/10-v22-features/10-v22-features-04-stage2-hbm-topo.png)
+
 ### Stage 2 / Stage 7 `[M]` TUI HBM Overlay
 
 Inside `./cimp start` Stage 2 or Stage 7, press `[M]` to open the HBM overlay without leaving the console:
-`[R]` RunMemtest (streams `cimp mem run` and displays the IFTTT banner), `[T]` Topo (6-stack physical layout),
-`[L]` Log, `[A]` Addr, `[D]` Diag, `[O]` Open, `[W]` Save, `[B]` Base (before/after compare), `[S]` Snip, `[G]` 64/80G,
-`[P]` Phys, `[E]` Export, `[C]` Clear, and `[Esc]` close.
+`[R]` RunMemtest (streams `cimp mem run` and displays the IFTTT banner; live 80 GiB `nvidia-smi` overrides a stale
+pre-burn 64 GiB snapshot automatically), `[T]` Topo (6-stack physical layout, showing `VRAM:64->80GiB` on unlockable
+stock snapshots), `[L]` Log, `[A]` Addr, `[D]` Diag, `[O]` Open, `[W]` Save, `[B]` Base (before/after compare), `[S]`
+Snip, `[G]` 64/80G, `[P]` Phys, `[E]` Export, `[C]` Clear, and `[Esc]` close.
 
 ### IFTTT Next-Step Verdict Codes (`mem_runner.py`)
 

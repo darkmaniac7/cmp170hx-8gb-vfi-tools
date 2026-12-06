@@ -474,6 +474,20 @@ else:
     out["bdf"] = m["bdf"]
     out["pci_did"] = m["pci_did"]
     out["bound_driver"] = m["bound_driver"]
+    # Wake PCI runtime PM + enable memory decode on unbound/cold-booted 0x20b5/0x20c2 GPUs
+    # (otherwise mmap(resource0) reads 0xffffffff on fresh cold boots before any driver binds).
+    if str(m.get("dev_path") or "").startswith("/sys/bus/pci/"):
+        for _rel, _val in (("power/control", "on\n"), ("enable", "1\n")):
+            try:
+                with open(os.path.join(m["dev_path"], _rel), "w", encoding="utf-8") as _wf:
+                    _wf.write(_val)
+            except OSError:
+                pass
+        try:
+            subprocess.run(["setpci", "-s", m["bdf"], "COMMAND=0x0006:0x0006"],
+                           capture_output=True, text=True, timeout=5)
+        except (OSError, subprocess.SubprocessError):
+            pass
     res0 = os.path.join(m["dev_path"], "resource0")
     if os.path.exists(res0):
         try:
@@ -2026,6 +2040,12 @@ restore_stub() {
         printf '%s\n' "$ORIG_OVERRIDE" > "${SYSFS_PCI}/devices/${BDF}/driver_override" 2>/dev/null || err="${err} restore_override_failed"
       fi
     fi
+    # Re-wake PCI runtime PM + memory decode after rmmod nvidia so BAR0 stays readable on unbound 0x20b5
+    if [ "$SYSFS_PCI" = "/sys/bus/pci" ]; then
+      echo on > "${SYSFS_PCI}/devices/${BDF}/power/control" 2>/dev/null || true
+      echo 1 > "${SYSFS_PCI}/devices/${BDF}/enable" 2>/dev/null || true
+      setpci -s "${BDF}" COMMAND=0x0006:0x0006 2>/dev/null || true
+    fi
   fi
   local bound=""
   if [ -L "${SYSFS_PCI}/devices/${BDF}/driver" ]; then
@@ -2179,7 +2199,20 @@ bdf, ven, did, sysfs_pci = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
 if ven != "0x10de" or did not in ("0x20c2", "0x20b5", "0x20f1", "0x20f5"):
     print("REFUSED: unsupported PCI device %s:%s at %s" % (ven, did, bdf))
     sys.exit(1)
-res0 = os.path.join(sysfs_pci, "devices", bdf, "resource0")
+dev_path = os.path.join(sysfs_pci, "devices", bdf)
+if sysfs_pci == "/sys/bus/pci":
+    for _rel, _val in (("power/control", "on\n"), ("enable", "1\n")):
+        try:
+            with open(os.path.join(dev_path, _rel), "w", encoding="utf-8") as _wf:
+                _wf.write(_val)
+        except OSError:
+            pass
+    try:
+        subprocess.run(["setpci", "-s", bdf, "COMMAND=0x0006:0x0006"],
+                       capture_output=True, text=True, timeout=5)
+    except (OSError, subprocess.SubprocessError):
+        pass
+res0 = os.path.join(dev_path, "resource0")
 try:
     fd = os.open(res0, os.O_RDONLY)
     try:

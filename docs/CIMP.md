@@ -770,10 +770,19 @@ Agents may run `./cimp burnstate show`, but must **never** run, script, or sugge
    - Auto-generates a private headless Vulkan ICD (`vk_egl_icd.json` with `libEGL_nvidia.so.0` and
      `api_version: "1.4.351"`) when `--vk-dir` (or `<driver_dir>/../vk*`) is present, and creates missing
      `/dev/nvidiactl`, `/dev/nvidia0`, `/dev/nvidia-modeset`, and `/dev/nvidia-uvm` device nodes under `--temp-driver`.
-   - Runs `memtest_vulkan` inside a dedicated PTY process group with multi-GPU `Bus=0xBB:DD` target selection and
-     post-run BDF/UUID/capacity identity reconciliation (refusing conflicting or unattributed multi-GPU evidence),
-     stopping cleanly on `Standard 5-minute test PASSed!` or `--duration` timeout via `Ctrl+C` (`0x03`) -> 2s grace
-     -> `os.killpg(pgid, SIGTERM)` -> 3s grace -> `SIGKILL`.
+   - Streams `memtest_vulkan` progress live (unbuffered stderr with an explicit 30-second soak notice before the first
+     iteration summary prints) inside a dedicated PTY process group with multi-GPU `Bus=0xBB:DD` target selection and
+     post-run BDF/UUID/capacity identity reconciliation (refusing conflicting or unattributed multi-GPU evidence).
+     Accepts the `memtest_vulkan` v0.5.0 pass banner (`Standard 5-minute test PASSed!`, exit `72`) or `--duration`
+     timeout cleanly via `Ctrl+C` (`0x03`) -> 2s grace -> `os.killpg(pgid, SIGTERM)` -> 3s grace -> `SIGKILL`.
+   - Pressing `Ctrl+C` during a live `--temp-driver` run cancels the remote `memtest_vulkan` process cleanly, drains
+     open `/dev/nvidia*` handles before unbinding, wakes PCI runtime PM as needed, and restores `pci-stub`.
+   - Stock `0x20C2` CMP 170HX cards do not expose A100 Hardware Row Remapper fields in `nvidia-smi -q`
+     (`Remapped Rows` reports `N/A`), so `cimp mem run` accepts complete post-test volatile ECC counters alongside
+     unbroken `dmesg` Xid coverage to emit `UNLOCK_READY_RETEST_80GB`; converted native `0x20B5` A100 cards require full
+     Hardware Row Remapper fields (`Pending=No`, `Failure=No`) alongside 80 GiB telemetry for `VERIFIED_CLEAN_80GB`.
+   - Live 80 GiB `nvidia-smi` detection automatically overrides a stale pre-burn 64 GiB snapshot in the HBM header, while
+     unlockable stock 64 GiB snapshots display `VRAM:64->80GiB` in Stage 2 `[M]`.
    - Keeps application pass status separate from `device_health` (target-attributed kernel Xids, volatile uncorrectable
      ECC, and remapped rows), saves a card-bound private (`0600`) receipt (`--save-receipt`), and emits a structured
      IFTTT Next-Step verdict:
@@ -809,6 +818,10 @@ Agents may run `./cimp burnstate show`, but must **never** run, script, or sugge
 
 Offline replay supports `--mock-log`, `--mock-nsmi`, and `--mock-dmesg` together so saved runs can be re-evaluated
 deterministically without hardware access.
+
+![Stage 2 HBM 6-Stack Physical Topology](walkthrough/img/10-v22-features/10-v22-features-04-stage2-hbm-topo.png)
+
+![Stage 2 memtest_vulkan v0.5.0 Live Pass and VERIFIED_CLEAN_80GB IFTTT](walkthrough/img/10-v22-features/10-v22-features-05-stage2-mem-run.png)
 
 ### Stage 2 `[M]` HBM Overlay Hotkeys
 
@@ -891,6 +904,15 @@ from a stock CMP 170HX 8 GB (`0x20C2`) to a native A100 80GB PCIe (`0x20B5`):
 - Reachable inside `./cimp start` Stage 7 via `[T]` TestMedia (requiring typed `TEMP DRIVER` on a `pci-stub` bench) and
   offered immediately after a `rc=7`/`rc=8` verify via `[Y] TestNow` / `[N] Later` before acknowledging with `[K]`
   (`MEDIA OK <label>`).
+- **Mandatory native A100 ordering for `col_ecc` + `col_row_remap`:** Once `col_ecc` and `col_row_remap` are burned,
+  complete `a100_devid` (`0x20B5`) plus signed A100 VBIOS flashing and InfoROM patching (`IMG` `0x20C2 -> 0x20B5`,
+  `EEN`/`ECC`/`RRL` via Stage 7 `[F]` or `cimp a100`) and cold-boot **before** loading `nvidia.ko` for Media/ECC tests.
+  Stock `0x20C2` CMP VBIOS/InfoROM lacks the A100 ECC/RRL tables expected when hardware ECC fuses are active.
+- **Post-driver `RECONFIG_OVERRIDE` cold-cycle guard:** Loading `nvidia.ko` via `--temp-driver` writes GA100
+  `RECONFIG_OVERRIDE[0..7]` (`0x820A40..0x820A5C`, shifting `TPC_STATUS`/SM counts) and stamps
+  `/run/cimp-temp-driver-tainted.boot_id`. Both `bootrun.sh` (`NOCYCLE=auto`, forcing a cold cycle on
+  `CYCLE:RECONFIG_OVERRIDE_DIRTY` or `CYCLE:TEMP_DRIVER_TAINTED`) and Stage 1 `[R]`/`[E]` (refusing dirty snapshots and
+  directing you to press `[7]` then `[C]`) prevent a tainted boot from polluting a cold snapshot or glitch run.
 
 ## support-bundle
 
@@ -913,13 +935,13 @@ only a person at an interactive terminal can run burns, and `cimp hunt` never bu
 ### Launching, flags, terminal size, and navigation
 
 ```sh
-./cimp start --card <label> [--snapshot <cold.json>] [--plan <plan.json>] \
+./cimp start [--card <label>] [--snapshot <cold.json>] [--plan <plan.json>] \
              [--hunt-plan <hunt.json>] [--stage 1..7] [--summary]
 ```
 
 | Flag | What it does |
 |---|---|
-| `--card <label>` | Card label in the CiMP profile. Always pass this explicitly. |
+| `--card <label>` | Optional explicit card label in the CiMP profile. When omitted, zero-flag `./cimp start` auto-selects your sole configured profile (or `default_profile`) and auto-identifies the seated GPU by silicon Die ID (rows 8-15 SHA-256) on Stage 1 `[R]`/`[E]` cold read or Stage 2 `[M]` live HBM run, switching cleanly to a matching registered card (clearing stale card state) or minting `die_<8hex>` for new silicon. Explicit `--card` is respected with a note if seated silicon matches a different card label. |
 | `--snapshot <cold.json>` | Pre-load an existing cold 512-row `vfi_snap.py --rows` (or `--rows --ext`) snapshot JSON. |
 | `--plan <plan.json>` | Pre-load an existing checked burn plan JSON (startup restores core groups only; extended groups always start OFF). |
 | `--hunt-plan <hunt.json>` | Custom hunt plan JSON for Stage 4 (overrides the built-in presets; see below). |
@@ -982,9 +1004,11 @@ only a person at an interactive terminal can run burns, and `cimp hunt` never bu
      `HostKeyAlias`, always `StrictHostKeyChecking=yes`), `[U]` open the Pico firmware verify/flash overlay (`cimp pico`),
      `[W]` check the repo for newer CiMP builds and optionally pull via `git pull --ff-only`, `[P]` send IPMI power ON (requires typed `POWERON`, or
      `DISCARD HOLD` if a hold is active), `[R]` capture a standard cold 512-row snapshot (`vfi_snap.py --rows`, core
-     Green default without `--ext`; a fresh post-abandon cold `DSOV=1` capture on a new boot clears `replan_required`
-     even if 0 rows changed), `[E]` capture an extended cold 512-row snapshot (`vfi_snap.py --rows --ext` with all 12
-     MIG/Media/NVLink registers), `[L]` load an existing local snapshot JSON (`[R]`, `[E]`, and `[L]` are all refused
+     Green default without `--ext`; auto-identifies the seated GPU by silicon Die ID when `--card` was not forced,
+     refuses dirty post-`nvidia.ko` `RECONFIG_OVERRIDE` boots by quarantining `.dirty-post-driver` and instructing you
+     to press `[7]` then `[C]` to cold-cycle first, and a fresh post-abandon cold `DSOV=1` capture on a new boot clears
+     `replan_required` even if 0 rows changed), `[E]` capture an extended cold 512-row snapshot (`vfi_snap.py --rows --ext`
+     with all 12 MIG/Media/NVLink registers, subject to the same Die-ID auto-identification and `RECONFIG_OVERRIDE` cold-cycle guard), `[L]` load an existing local snapshot JSON (`[R]`, `[E]`, and `[L]` are all refused
      while a cold verify is owed; loading a retired post-abandon snapshot is refused with a red `RETIRED SNAPSHOT`
      banner), `[O]` toggle opt-in live temperature polling (off by default; automatically turns OFF when entering
      `HOLD` and is refused while a `HOLD` is up or while the controller is armed because it takes
@@ -992,6 +1016,8 @@ only a person at an interactive terminal can run burns, and `cimp hunt` never bu
      the same bench identity, live physical-NIC and armed/owed gate as `[R]`, so it is refused until Stage 7 `[C]`, and
      `[V]` after a burn, and every refresh rechecks the local state and turns it OFF with the reason), `[Enter]` move
      to Stage 2 once a snapshot is loaded.
+   ![Stage 1 Zero-Flag Auto-Profile and Silicon Die-ID Auto-Identification](walkthrough/img/10-v22-features/10-v22-features-03-stage1-auto-id.png)
+
 2. **Stage 2: Card X-Ray & interactive fuse checkboxes**
    - Decodes all 9 fuse groups read-only from the card's 512-row FF replay across three sections:
      - **Green Core (default ON)**: Compute/SM (`compute`), 80 GB Memory (`memory`), PCIe Gen3/Gen4 (`pcie`). Pressing
@@ -1077,6 +1103,8 @@ only a person at an interactive terminal can run burns, and `cimp hunt` never bu
    - At the burner prompts, type **`BURN <n>`** (where `<n>` is the record count shown), and **`GO <row>`** per record (using the fuse row
      number printed on screen, for example `GO 251`, not the 1-based list index). At `GO <row>`, typos re-prompt cleanly
      without aborting; type `STOP`, `ABORT`, or press Ctrl-C to stop cleanly between rows.
+   ![Stage 6 BurnAll Green Core Confirmation Modal](walkthrough/img/10-v22-features/10-v22-features-06-stage6-burnall.png)
+
    - **Calm recovery on `rc=2` (aborted/interrupted) or `rc=6` (partial burn):** pressing Ctrl-C or typing `STOP`
      between rows stops cleanly without a hardware fault. Do **not** reboot casually, press Stage 5 `[R]`, start a new
      hunt, or delete `bench-burnstate.json`. Go directly to **Stage 7 `[C]`** (cold power cycle), then **Stage 7 `[V]`**
@@ -1221,17 +1249,45 @@ export CIMP_BENCH_HOST=bench.example.lan CIMP_WOL_MAC=00:00:5e:dd:ee:ff CIMP_LOG
 The stop rules in `docs/AUTONOMOUS_AGENT.md` apply unchanged: stop and report on any hold, latch or outcome you do not
 know, and leave every burn decision to people.
 
-## Reboot observer
+## Single-Pane Observer v2 (`./cimp observe`)
 
-Run `./cimp observe --logs ./hunt-logs --model MODEL_ID` (or omit `--logs` when `--profile` or your default profile configures `log_dir`) on the machine holding the logs. The server binds to `127.0.0.1` loopback by default (override with `--host` only if needed; for remote viewing prefer `ssh -N -L 8766:localhost:8766 WORKSTATION` and open `http://localhost:8766`). The server follows completed log lines in one run directory or its immediate children. Use `--run-prefix` to select a campaign. When both exist, the controller's nonempty `boot-NN.out` takes precedence over its runner log. The launcher writes each controller line as it arrives, so a shutdown request appears while the OS is coming back. Older launchers publish this file at the end of each attempt.
+Run `./cimp observe` with zero flags on the controller machine holding your logs and profile state (it auto-resolves
+your sole configured profile or `default_profile` `log_dir` and private profile directory, or pass `--logs`,
+`--profile`, `--profile-dir`, and `--run-prefix` explicitly). The server is strictly read-only with zero bench SSH
+connections, zero external CDN requests, and automatic redaction of credentials, GPU serials, MACs, private paths, and
+raw boot IDs. It binds to `127.0.0.1:8766` loopback by default (override `--host` only if needed; for remote viewing
+prefer `ssh -N -L 8766:localhost:8766 WORKSTATION` and open `http://localhost:8766`). Polling automatically pauses while
+the browser tab is hidden and refreshes immediately when you return.
 
-A shutdown request, a BMC off confirmation, and a changed OS boot ID are distinct observations. The first attempt establishes a baseline. ID comparisons require consecutive attempts within one run. Request-to-power-on timing ends at the first power-on command in the same open cycle. The observer uses the controller's monotonic samples when present. Legacy logs contain only time of day, so the observer reports forward intervals shorter than 12 hours, including midnight crossings. A missing or reversed monotonic sample leaves the interval unknown. Select a source to see the clock used and the supporting line numbers.
+![Single-Pane Observer v2 Desktop Overview](walkthrough/img/10-v22-features/10-v22-features-01-observer-overview.png)
 
-**Why the launcher cycled** counts the reasons recorded at the time of each request. It distinguishes an explicit force option, a caller or plan setting, the launcher's subsequent-boot policy, and a preflight decision. Older attempts show **Reason unrecorded** unless an explicit preflight message precedes the request. Filter by missing reason, missing SSH response, or measured timing to inspect an attempt.
+### What Single-Pane Observer v2 displays
 
-**SSH readiness** means the launcher received its first successful uptime response over SSH. New logs use whole seconds from the controller's monotonic clock to measure shutdown request to SSH response and, where available, power-on to SSH response. A manual power button has no controller-side power-on timestamp. Legacy uptime lines establish that SSH answered. Their numbers are the bench's own uptime, so the observer leaves elapsed time blank. The readiness signal measures OS reachability. Device readiness has its own checks.
+- **Header identity strip & safety pills:** active card label, short die ID, PCI BDF, product name, SM / VRAM geometry,
+  active run duration, and live safety pills (`HOLD`, `ARMED`, `VERIFY_OWED`, `MEDIA_OWED`, `SUSPECT`, `COLD_CYCLED`,
+  `CLEAN`, or `NO_BENCH_STATE` when profile burnstate is absent).
+- **7-stage bench workflow stepper:** tracks Stages 1 through 7 (`Setup`, `Inspect & HBM`, `Fuse Plan`, `Glitch Hunt`,
+  `Hold & Review`, `Fuse Burn`, `Cold Verify & Media`). Stage 7 turns `DONE` only when affirmative post-burn cold
+  verification (`DSOV=1`, `rc=0`) and same-card Media/ECC evidence corroborate the active silicon identity.
+- **Glitch hunt & shots bay:** live shot count, shots/sec, holds, poisons, reboots, best rail trough mV, `d_card`,
+  latest temperature, shot mode badge (`fast-shot` vs `standard`, warm-start voltage vs cold search), dual-axis SVG
+  rail-trough & thermal trace sparkline, and scrollable shot ledger.
+- **Fuse plan, burn progress & silicon geometry:** live completion bar across IFF and column ops, tier-colored group
+  chips, row state table, and post-burn cold snapshot geometry (`Active SMs`, `VRAM / FBPs`, `GPCs active`, `DSOV /
+  EN_SW`, `GFW / FB_LMR`, `DEVID / SYS_PIPE`).
+- **Stage 7 Media & ECC receipt + HBM (`cimp mem`) & IFTTT:** displays 5x NVDEC, NVJPG, OFA, and HBM2e ECC sweep
+  bandwidth/errors/Xids/driver-restore status alongside the card-bound HBM receipt (`VERIFIED_CLEAN_80GB`,
+  `UNLOCK_READY_RETEST_80GB`, `RESET_TO_ACTIVATE_HW_REMAP`, etc.) and GA100 Hardware Row Remapper telemetry
+  (`C / U / Pend`). Cross-card or uncorroborated receipts are strictly withheld from granting HBM clearance.
+- **Unified activity timeline:** merges shots, fuse burns, burnstate transitions, power cycles, and Media/HBM receipts
+  with one-click category filters (`All`, `Shots`, `Burn`, `Power/Boot`, `Mem/Media`, `AI`).
+- **Collapsible Boot & Power Cycle Inspector:** preserves full boot-cycle evidence drilldown (`boot-NN.out` taking
+  precedence over runner logs), distinct counts for shutdown requests, BMC power-off confirmations, and consecutive boot
+  ID changes, monotonic request-to-power-on and SSH-readiness timings, cycle cause breakdowns, and optional local-model
+  report review (`--model MODEL_ID`, `--model-url`, `--reports`). `--json` dumps the full telemetry snapshot offline
+  with no HTTP server or model required.
 
-**Run model review** sends aggregate measurements to an OpenAI-compatible loopback endpoint (default `http://localhost:8002/v1`). When requests are present, the report opens with recorded causes and SSH coverage. The model then selects additional evidence sentences and the browser displays those edits as they arrive. Completed revisions are written privately under the operator's XDG state directory, or the campaign directory set with `--reports`. An interrupted review leaves the last completed revision available. The observer reads local log files and has no bench connection. `--json` works without a model or a server.
+![Single-Pane Observer v2 Verification and Boot Cycle Inspector](walkthrough/img/10-v22-features/10-v22-features-02-observer-verify.png)
 
 
 ## Build Number & Repo Update Checker (`./cimp version`, `./cimp update`)

@@ -13,7 +13,31 @@ End-to-end bench toolkit, guarded OTP fuse burner (`./cimp start`, `./cimp burn`
 - **[Recovery Guide (`docs/walkthrough/RECOVERY.md`)](docs/walkthrough/RECOVERY.md)** & **[Known Issues (`docs/walkthrough/KNOWN_ISSUES.md`)](docs/walkthrough/KNOWN_ISSUES.md)** - every banner, refusal, exit code, and safe rollback step.
 - **[Full A100 Conversion Reference (`docs/ALLSPARK.md`)](docs/ALLSPARK.md)**, **[Fuse Reference (`docs/FUSES.md`)](docs/FUSES.md)**, **[Offline Fuse Planner (`tools/fuseplan/`)](tools/fuseplan/README.md)**, and **[HBM Bad-Block Triage (`docs/HBM_BAD_BLOCKS.md`)](docs/HBM_BAD_BLOCKS.md)**.
 
+### Single-Pane Observer v2 (`./cimp observe`)
+
+Run `./cimp observe` with zero flags on the controller machine (binds loopback `127.0.0.1:8766` by default, read-only,
+zero external CDN requests) to monitor the entire bench workflow from one live browser pane: 7-stage pipeline stepper,
+real-time glitch hunt KPIs with dual-axis trough/thermal sparkline and warm-start status, fuse plan and burn progress,
+silicon geometry snapshot, Stage 7 Media & ECC receipt, 80 GiB HBM IFTTT verdict with GA100 Hardware Row Remapper
+telemetry, unified activity timeline, and collapsible multi-boot power-cycle inspector.
+
+![Single-Pane Observer v2 Desktop Overview](docs/walkthrough/img/10-v22-features/10-v22-features-01-observer-overview.png)
+
+<details>
+<summary>View Stage 7 Media/ECC PASS, 80 GiB HBM VERIFIED_CLEAN_80GB, Unified Activity Timeline, and Boot & Power Cycle Inspector</summary>
+
+![Single-Pane Observer v2 Verification and Boot Cycle Inspector](docs/walkthrough/img/10-v22-features/10-v22-features-02-observer-verify.png)
+
+</details>
+
 ### CiMP All-in-One Console (`./cimp start`)
+
+Launch `./cimp start` with zero flags to auto-select your sole configured profile and auto-identify the seated GPU by
+silicon Die ID on Stage 1 cold read (or pass `--card <label>` explicitly).
+
+| Stage 2 `[M]` -> `[T]`: GA100 6-Stack HBM2e Topology | Stage 6 `[A]`: BurnAll Green Core Confirmation |
+|---|---|
+| ![Stage 2 GA100 6-Stack HBM2e Topology](docs/walkthrough/img/10-v22-features/10-v22-features-04-stage2-hbm-topo.png) | ![Stage 6 BurnAll Green Core Confirmation](docs/walkthrough/img/10-v22-features/10-v22-features-06-stage6-burnall.png) |
 
 | Stage 2: Card X-Ray & Fuse Checkboxes | Stage 4: Live Auto-Hunt Dashboard |
 |---|---|
@@ -32,7 +56,7 @@ CiMP now automates the complete path from a stock CMP 170HX 8 GB (`10de:20c2`) t
 3. **Staged fuse unlock (matching `cimp_plan.py` pass enforcement):**
    - **Pass 1 (Green Core):** Compute SMs, 80 GB HBM2e, and PCIe Gen4 (`compute`, `memory`, `pcie`), followed by cold cycle (`[C]`) and cold verify (`[V]`).
    - **Pass 2 (Yellow + Red):** Capture a fresh cold `--ext` snapshot (Stage 1 `[E]`), then select Yellow opt-in (`sys_pipe`, `nvdec`, `nvjpg_ofa`; `OPT_SYS_PIPE_DISABLE` targets `OPT_SYS_PIPE_DEFECTIVE & 0xFF` directly so primary `SYS_PIPE 0` stays intact on `GPC 0`-defective dies) and Red (`speed_select`, `reconfig`, `col_fp64`, `col_ecc`, `col_row_remap`, and `a100_devid` `DEVIDA=0x20B5` / `DEVIDB=0x20F5`; or burn `a100_devid` as a separate final pass after verifying backups).
-4. **In-TUI VBIOS, InfoROM & hardware verification:** Cold-cycle in Stage 7 (`[C]`), press **`[F]`** when `10de:20b5` recovery mode is detected to flash the signed A100 VBIOS and sync/patch InfoROM (`IMG` PCI device ID `0x20C2 -> 0x20B5` + `EEN`/`ECC`/`RRL` with full readback verify), cold-cycle (`[C]`) and verify (`[V]`), then validate NVDEC/NVJPG/OFA + HBM2e ECC (`./cimp media test` / Stage 7 `[T]`) and 80 GiB HBM (`./cimp mem run`, with native A100 Hardware Row Remapper `Xid 63` self-healing).
+4. **In-TUI VBIOS, InfoROM & hardware verification:** Cold-cycle in Stage 7 (`[C]`), press **`[F]`** when `10de:20b5` recovery mode is detected to flash the signed A100 VBIOS and sync/patch InfoROM (`IMG` PCI device ID `0x20C2 -> 0x20B5` + `EEN`/`ECC`/`RRL` with full readback verify), cold-cycle (`[C]`) and verify (`[V]`), then validate NVDEC/NVJPG/OFA + HBM2e ECC (`./cimp media test` / Stage 7 `[T]`) and 80 GiB HBM (`./cimp mem run`, with live streaming output, clean `Ctrl+C` restore, and native A100 Hardware Row Remapper `Xid 63` self-healing). Note: once `col_ecc` and `col_row_remap` are burned, complete `a100_devid` (`0x20B5`) plus signed A100 VBIOS and InfoROM patching BEFORE loading `nvidia.ko` for Media/ECC tests; after any `--temp-driver` test run, cold-cycle (`[7]` -> `[C]`) before taking another cold snapshot or hunt (`bootrun.sh` and Stage 1 `[R]` enforce the `RECONFIG_OVERRIDE` cold-cycle guard automatically).
 
 **How it is meant to be used:** an LLM coding agent with a shell on your controller machine runs the whole thing.
 It plans each phase, power-cycles the bench, shoots, reads the logs, picks the next phase and stops when a goldilocks
@@ -114,7 +138,7 @@ First card with CiMP? Start with the step-by-step [quick start](docs/walkthrough
 
 | Command | What it is for |
 |---|---|
-| `./cimp start --card <label>` (`./cimp ui`) | Single-screen 7-stage terminal UI (bench check, cold read, fuse checkboxes, required bench sync, auto-hunt compass, pre-burn brief, interactive step burn, cold cycle and verify). See the stage-by-stage walkthrough in [`docs/CIMP.md`](docs/CIMP.md#start-all-in-one-single-screen-terminal-ui). |
+| `./cimp start` (`./cimp ui`) | Single-screen 7-stage terminal UI with zero-flag auto-profile selection and silicon Die-ID auto-identification (`die_<8hex>` for new cards; or pass `--card <label>` explicitly), bench check, cold read (`RECONFIG_OVERRIDE` guard), fuse checkboxes, `[M]` HBM topology & pinned `memtest_vulkan` runner, required bench sync, auto-hunt compass, pre-burn brief, interactive `[B]` StepBurn / `[A]` Green Core BurnAll, cold cycle, and verify. See [`docs/CIMP.md`](docs/CIMP.md#start-all-in-one-single-screen-terminal-ui). |
 | `./cimp config` | Set up a bench once, interactively: the bench host, required `bench_mac` / `wol_mac` or explicit `bench_id` expectation verified against the bench's live permanent physical NICs (`/sys/class/net/<if>/device`, `addr_assign_type == 0`, preferring non-USB NICs; plus TTY-only `--init-bench-id` requiring typed `INIT BENCH <id>` and owner-only `--reanchor-bench-id` requiring typed `REANCHOR <profile>` to recover a missing or garbled anchor on an armed bench without clearing burnstate, or `REPLACE NICS <profile>` to move the anchor after you replace one of the bench's NICs), ssh (key or password, jump host), power control (Wake-on-LAN, IPMI, or "press the button" with `POWER=manual`), the Pico port, the log directory, the temperature gate, and your cards. Identity edits refuse while the bench lock is held. Profiles keep several benches apart (`--profile`), one profile per physical bench: a second profile naming a NIC of the same bench is refused. It writes `bench.conf` and the ssh settings for you. |
 | `./cimp config --test` | Read-only checks of all of that (ping, ssh, the Pico port, the bench's Python, no `nvidia` or `nouveau` module in `/proc/modules` (FAIL, never PASS, when it cannot be read), and whether a `HotPlug+` PCIe root port needs `mask_pciehp=1`): exit 1 if anything is wrong. Run it before every session. |
 | `./cimp plan ...` | Inspect a cold `vfi_snap.py --rows` snapshot (or capture one with `--snap`, which requires configured bench identity and refuses to overwrite existing snapshot files), choose proven unlock groups (`compute`, `memory`, `pcie`), compute and cross-check the burn plan (Python + Node), save mode 0600, optionally `--register` the card profile, and print a `--brief` / `--json` verification summary. |
@@ -126,7 +150,7 @@ First card with CiMP? Start with the step-by-step [quick start](docs/walkthrough
 | `./cimp mem ...` | HBM memory toolkit (`tools/cimp/cimp_mem.py`, `docs/HBM_BAD_BLOCKS.md`, `docs/CIMP.md`): SHA-256-pinned `memtest_vulkan` v0.5.0 runner + IFTTT loop (`cimp mem run`, also Stage 2 `[M]` -> `[R] RunMemtest`), read-only 6-stack GA100 HBM2e topology decoder (`cimp mem topo`, Stage 2 `[M]` -> `[T] Topo`), receipt comparator (`cimp mem compare`), and 64 KiB bad-block triage/retirement planner alongside native A100 Hardware Row Remapper (`Xid 63`) guidance. |
 | `./cimp a100 ...` | Native A100 80GB PCIe conversion helper (`tools/cimp/cimp_a100.py`): `fetch-kit`, `remote-backup`, `preflight`, `backup`, `flash-vbios`, `patch-inforom`, `oc-payload`, and `verify-live`. |
 | `./cimp media ...` | In-app GA100 hardware media and memory verifier (`cimp media test`): exercises 5x NVDEC decode, NVJPG, OFA optical flow, and HBM2e ECC sweeps with private (`0600`) receipts (`--local`, `--host`, or `--temp-driver`). |
-| `./cimp observe ...` | Read-only local web console (`cimp observe`) inspecting saved bench boot-cycle / SSH-readiness evidence and optional local-model report review (`--json` works offline). |
+| `./cimp observe` | Read-only Single-Pane Observer v2 web dashboard (`cimp observe`, zero-flag profile auto-discovery, loopback `127.0.0.1:8766` default) showing the 7-stage bench pipeline, live glitch hunt KPIs and dual-axis trough/thermal sparkline, fuse plan & burn progress, silicon geometry, Stage 7 Media/ECC PASS card, 80 GiB HBM IFTTT & Hardware Row Remapper telemetry, unified activity timeline, and collapsible multi-boot power-cycle inspector (`--json` works offline). |
 | `./cimp pico ...` | Fresh-Pico firmware verification, flashing (normal 150 MHz `pwmvid` `lab-psr1-push3` UF2s in `firmware/prebuilt/` with `board=` and `build=` verification via `picotool` or `RP2350` mass-storage, plus opt-in `--auto-bootsel`), reproducible source build, and `ga100vfi` host setup (`docs/PICO_FLASH.md`). |
 | `./cimp support-bundle` | Export an atomic private (`0600`) redacted `.tar.gz` diagnostic archive (`cimp support-bundle`) with zero MACs, IPs, GPU serials, hostnames, die IDs, or private keys. |
 | `./cimp version`, `./cimp update` | Show the local CiMP version and build number (`v2.2.0 b<N> (<sha>)`, also shown top-right in `./cimp start`), check the repository for newer commits, and interactively pull fast-forward updates (`git pull --ff-only`) while re-verifying the frozen core SHA-256 pin. |

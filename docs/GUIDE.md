@@ -313,7 +313,8 @@ step also works by hand. You keep the physical work and every burn decision.
 
 | Command | What it is for |
 |---|---|
-| `./cimp start --card <label>` (`./cimp ui`) | single-screen 7-stage AIO terminal UI (card read, fuse checkboxes, required bench sync, auto-hunt compass, verification briefs, interactive step burn, cold cycle and verify); walkthrough in [`CIMP.md`](CIMP.md#start-all-in-one-single-screen-terminal-ui) |
+| `./cimp start` (`./cimp ui`) | single-screen 7-stage AIO terminal UI with zero-flag auto-profile and silicon Die-ID auto-identification (`die_<8hex>` for new cards; or `--card <label>`), card read (`RECONFIG_OVERRIDE` cold-cycle guard), fuse checkboxes, `[M]` HBM topology/memtest, required bench sync, auto-hunt compass, verification briefs, interactive `[B]` StepBurn / `[A]` Green Core BurnAll, cold cycle and verify; walkthrough in [`CIMP.md`](CIMP.md#start-all-in-one-single-screen-terminal-ui) |
+| `./cimp observe` | read-only Single-Pane Observer v2 web dashboard (`127.0.0.1:8766` default) unifying 7-stage pipeline progress, live glitch hunt sparklines, fuse burn progress, silicon geometry, Stage 7 Media/ECC PASS, 80 GiB HBM IFTTT, unified timeline, and multi-boot power-cycle inspector |
 | `./cimp config`, `--test` | describe the bench once; read-only checks before every session |
 | `./cimp hunt strategy` | the search order and the stop rules |
 | `./cimp hunt <phase> --out plan.json` | plan one phase: `train`, `readmap`, `init`, `slow`, `dwell`, `overlap` |
@@ -322,10 +323,14 @@ step also works by hand. You keep the physical work and every burn decision.
 | `./cimp hunt tally <run dir>` | the map per cell and the command for the next phase |
 | `./cimp ladder`, `./cimp classify` | what each frame means; name every shot in a log |
 
-- **Interactive TUI:** `./cimp start --card <label>` guides a person step by step from cold card read through fuse
-  checkboxes, required bench sync, auto-hunt, Stage 5 pre-burn verification, interactive Stage 6 step burn, and Stage 7
-  cold cycle and verify; see the stage-by-stage walkthrough in
-  [`CIMP.md`](CIMP.md#start-all-in-one-single-screen-terminal-ui).
+- **Interactive TUI & Single-Pane Observer v2:** `./cimp start` (zero flags auto-selects your sole profile and
+  auto-identifies the seated GPU by silicon Die ID on Stage 1 cold read; or pass `--card <label>`) guides a person step
+  by step through cold read, Stage 2 fuse checkboxes and `[M]` HBM topology/memtest, required bench sync, auto-hunt,
+  Stage 5 pre-burn verification, interactive Stage 6 `[B]` StepBurn or `[A]` Green Core BurnAll, and Stage 7 cold cycle,
+  verify, A100 VBIOS/InfoROM flash (`[F]`), and Media/ECC test (`[T]`). Run `./cimp observe` alongside it for a live
+  read-only browser dashboard of the entire campaign; see [`CIMP.md`](CIMP.md#single-pane-observer-v2-cimp-observe).
+
+![Single-Pane Observer v2 Desktop Overview](walkthrough/img/10-v22-features/10-v22-features-01-observer-overview.png)
 - **With an agent:** it reads [`AGENTS.md`](../AGENTS.md) (the rules it never breaks, a first-session walk-through,
   the loop, exit codes, holds, troubleshooting), then [`AUTONOMOUS_AGENT.md`](AUTONOMOUS_AGENT.md). The README has a
   prompt to paste. It asks you for the fan and anything physical, and it never senses, arms or burns.
@@ -338,8 +343,10 @@ step also works by hand. You keep the physical work and every burn decision.
 
 ### 2.3 What guards every boot and every shot
 
-Before a shot is fired: a fresh-boot guard (short uptime, a boot id that changed), the plan files' checksums on both
-machines, the preflight, the card's identity (GPC and SM masks) and die ID, and a temperature gate. The first shot of
+Before a shot is fired: a fresh-boot guard (short uptime, a boot id that changed, plus an automatic post-driver
+`RECONFIG_OVERRIDE` and `/run/cimp-temp-driver-tainted.boot_id` cold-cycle guard in `bootrun.sh` and Stage 1 `[R]`/`[E]`
+after any temporary `nvidia.ko` load), the plan files' checksums on both machines, the preflight, the card's identity
+(GPC and SM masks) and die ID, and a temperature gate. The first shot of
 every boot is not scored. After every shot the runner wants:
 
 - the release 0 to 4 µs after t = 0 by the alarm, with no write across it (otherwise **mistimed**: read, not scored);
@@ -590,9 +597,18 @@ its RECONFIG override supplies the last 4 SMs (122 to 126 on cards A and G), so 
 - **Run the memory test right after a cold boot**: one bad card failed only then.
 - **The top of VRAM:** builds without cmpunlocker's late-PMA fix (PR #32) give Xid 31 and cuda_memtest errors in the
   last few hundred MB. That is the reserved tail, not bad HBM.
-- **ECC:** cmpunlocker v0.5 can report ECC as enabled, but "ECC Enabled, 0 errors" proves nothing; nobody has shown a
-  corrected error, and one member found that ECC written through IFF records is reset during startup. Treat the HBM as
-  non-ECC.
+- **Automated HBM runner & topology (`./cimp mem run`, `./cimp mem topo`):** use `./cimp mem topo` to decode the
+  GA100 6-stack HBM2e physical layout (`VRAM:64->80GiB` unlockable) and `./cimp mem run` to execute the SHA-256-pinned
+  `memtest_vulkan` v0.5.0 runner with live unbuffered streaming, clean `Ctrl+C` `/dev/nvidia*` drain + `pci-stub`
+  restoration, and IFTTT verdicts (`UNLOCK_READY_RETEST_80GB` on stock `0x20C2` using volatile ECC counters when
+  Remapped Rows reports `N/A`, or `VERIFIED_CLEAN_80GB` on native `0x20B5` with full Hardware Row Remapper telemetry).
+  After any `--temp-driver` run, cold-cycle (`[7]` -> `[C]`) before capturing a cold snapshot or hunting.
+- **ECC (Stock CMP vs Native A100):** on stock `0x20C2` CMP 170HX cards, cmpunlocker v0.5 software ECC is not a
+  substitute for 64 KiB page retirement (`docs/HBM_BAD_BLOCKS.md`). On native A100 80GB conversions (`0x20B5` + `col_ecc`
+  + `col_row_remap` + signed A100 VBIOS + InfoROM `IMG`/`EEN`/`ECC`/`RRL`), hardware SEC-DED ECC and GA100 Hardware Row
+  Remapper (`Xid 63`) are live under stock `nvidia-open`. Important: once `col_ecc` and `col_row_remap` are burned,
+  complete `a100_devid` (`0x20B5`) plus A100 VBIOS and InfoROM patching and cold-boot **before** loading `nvidia.ko` for
+  Media/ECC tests (`./cimp media test` / Stage 7 `[T]`).
 - **HBM temperature:** one owner saw errors above about 75 C HBM, and HBM reads about 15 C above the core. Watch
   `temperature.memory`.
 
