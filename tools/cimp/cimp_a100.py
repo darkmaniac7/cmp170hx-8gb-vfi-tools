@@ -16,6 +16,7 @@ from datetime import datetime, timezone
 import fcntl
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -1038,6 +1039,8 @@ def _cmd_preflight(a, cimp_mod=None, profile: str = "default") -> int:
             eff_cfg, _src, cards_map = cimp_mod.resolve(profile)
             if a.card:
                 card_cfg = dict(cards_map.get(a.card, {}))
+                if not getattr(a, "bdf", "") and card_cfg.get("bdf"):
+                    a.bdf = str(card_cfg["bdf"]).strip()
         except Exception:
             pass
     rp = resolve_a100_paths(
@@ -1738,6 +1741,395 @@ def run_remote_a100_flash(
     return p.returncode
 
 
+# ------------------------------------------------------------------ live post-A100 verification (verify-live)
+
+VERIFY_LIVE_PY = r'''
+import ctypes, json, re, subprocess, sys, time
+
+gib = int(sys.argv[1])
+patterns = int(sys.argv[2])
+do_sweep = (sys.argv[3] == "1")
+bdf_filter = sys.argv[4] if len(sys.argv) > 4 else ""
+
+def run(cmd):
+    p = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
+    return p.returncode, p.stdout, p.stderr
+
+out = {"ok": False, "checks": {}, "sweep": None, "errors": []}
+
+rc, smi, err = run([
+    "nvidia-smi",
+    "--query-gpu=index,pci.bus_id,name,pci.device_id,pci.sub_device_id,vbios_version,memory.total,"
+    "pcie.link.gen.current,pcie.link.gen.max,ecc.mode.current,ecc.mode.pending,"
+    "ecc.errors.uncorrected.volatile.dram,ecc.errors.uncorrected.volatile.sram,"
+    "ecc.errors.corrected.volatile.dram,ecc.errors.corrected.volatile.sram,"
+    "remapped_rows.uncorrectable,remapped_rows.correctable,remapped_rows.failure",
+    "--format=csv,noheader,nounits",
+])
+if rc != 0 or not smi.strip():
+    out["errors"].append("nvidia-smi failed: " + (err or smi).strip())
+    print(json.dumps(out))
+    sys.exit(0)
+
+rows = [[c.strip() for c in ln.split(",")] for ln in smi.strip().splitlines() if ln.strip()]
+target = None
+for r in rows:
+    if not bdf_filter or bdf_filter.lower() in r[1].lower():
+        target = r
+        break
+if target is None:
+    out["errors"].append("target BDF not found in nvidia-smi")
+    print(json.dumps(out))
+    sys.exit(0)
+
+gpu_idx = int(target[0])
+info = {
+    "index": gpu_idx,
+    "bdf": target[1],
+    "name": target[2],
+    "pci_device_id": target[3],
+    "pci_sub_device_id": target[4],
+    "vbios": target[5],
+    "memory_mib": int(target[6]) if target[6].isdigit() else target[6],
+    "pcie_gen_cur": target[7],
+    "pcie_gen_max": target[8],
+    "ecc_current": target[9],
+    "ecc_pending": target[10],
+    "ecc_uncorr_dram_pre": target[11],
+    "ecc_uncorr_sram_pre": target[12],
+    "ecc_corr_dram_pre": target[13],
+    "ecc_corr_sram_pre": target[14],
+    "remapped_uncorr": target[15],
+    "remapped_corr": target[16],
+    "remapped_fail": target[17],
+}
+
+# Check BAR1 total via nvidia-smi -q
+rc_q, q_out, q_err = run(["nvidia-smi", "-i", str(gpu_idx), "-q"])
+m_bar1 = re.search(r"BAR1 Memory Usage\s+Total\s*:\s*(\d+)\s*MiB", q_out) if rc_q == 0 else None
+info["bar1_mib"] = int(m_bar1.group(1)) if m_bar1 else None
+if rc_q != 0 or info["bar1_mib"] is None:
+    out["errors"].append("BAR1 size unreadable from nvidia-smi -q (rc=%d)" % rc_q)
+
+def _norm_bdf(s):
+    parts = (s or "").strip().lower().split(":")
+    if len(parts) == 3:
+        try:
+            dom = "%04x" % int(parts[0], 16)
+            return "%s:%s:%s" % (dom, parts[1], parts[2])
+        except ValueError:
+            pass
+    return (s or "").strip().lower()
+
+# Query SM count + optionally run 4-pattern HBM2e ECC sweep via libcuda.so.1
+# Resolve CUDA device strictly by PCI Bus ID (never nvidia-smi ordinal) and check every return code explicitly.
+sm_count = None
+sweep = None
+def _ck(rc_val, op_name):
+    if rc_val != 0:
+        raise RuntimeError("%s failed rc=%d" % (op_name, rc_val))
+try:
+    cu = ctypes.CDLL("libcuda.so.1")
+    cu.cuInit.argtypes = [ctypes.c_uint]
+    cu.cuInit.restype = ctypes.c_int
+    cu.cuDeviceGetByPCIBusId.argtypes = [ctypes.POINTER(ctypes.c_int), ctypes.c_char_p]
+    cu.cuDeviceGetByPCIBusId.restype = ctypes.c_int
+    cu.cuDeviceGetPCIBusId.argtypes = [ctypes.c_char_p, ctypes.c_int, ctypes.c_int]
+    cu.cuDeviceGetPCIBusId.restype = ctypes.c_int
+    cu.cuDeviceGetAttribute.argtypes = [ctypes.POINTER(ctypes.c_int), ctypes.c_int, ctypes.c_int]
+    cu.cuDeviceGetAttribute.restype = ctypes.c_int
+    _ck(cu.cuInit(0), "cuInit")
+    dev = ctypes.c_int()
+    target_bdf_raw = str(info["bdf"]).strip()
+    target_bdf_norm = _norm_bdf(target_bdf_raw)
+    rc_dev = -1
+    for cand in (target_bdf_raw, target_bdf_norm):
+        if cand:
+            rc_dev = cu.cuDeviceGetByPCIBusId(ctypes.byref(dev), cand.encode("ascii"))
+            if rc_dev == 0:
+                break
+    if rc_dev != 0:
+        raise RuntimeError("cuDeviceGetByPCIBusId(%s) failed rc=%d" % (target_bdf_raw, rc_dev))
+    buf = ctypes.create_string_buffer(64)
+    _ck(cu.cuDeviceGetPCIBusId(buf, 64, dev), "cuDeviceGetPCIBusId")
+    cuda_bdf = buf.value.decode("ascii", errors="replace").strip()
+    info["cuda_bdf"] = cuda_bdf
+    if _norm_bdf(cuda_bdf) != target_bdf_norm:
+        raise RuntimeError("CUDA PCI bus ID mismatch: got %s expected %s" % (cuda_bdf, target_bdf_raw))
+    sm = ctypes.c_int()
+    if cu.cuDeviceGetAttribute(ctypes.byref(sm), 16, dev) == 0:
+        sm_count = sm.value
+    info["sm_count"] = sm_count
+    if sm_count is None or sm_count <= 0:
+        out["errors"].append("CUDA SM count query failed for %s" % cuda_bdf)
+
+    if do_sweep:
+        ctx = ctypes.c_void_p()
+        cu.cuCtxCreate_v2.argtypes = [ctypes.POINTER(ctypes.c_void_p), ctypes.c_uint, ctypes.c_int]
+        cu.cuCtxCreate_v2.restype = ctypes.c_int
+        _ck(cu.cuCtxCreate_v2(ctypes.byref(ctx), 0, dev), "cuCtxCreate_v2")
+        cu.cuMemAlloc_v2.argtypes = [ctypes.POINTER(ctypes.c_uint64), ctypes.c_size_t]
+        cu.cuMemAlloc_v2.restype = ctypes.c_int
+        cu.cuMemFree_v2.argtypes = [ctypes.c_uint64]
+        cu.cuMemFree_v2.restype = ctypes.c_int
+        cu.cuMemsetD32_v2.argtypes = [ctypes.c_uint64, ctypes.c_uint32, ctypes.c_size_t]
+        cu.cuMemsetD32_v2.restype = ctypes.c_int
+        cu.cuMemcpyDtoD_v2.argtypes = [ctypes.c_uint64, ctypes.c_uint64, ctypes.c_size_t]
+        cu.cuMemcpyDtoD_v2.restype = ctypes.c_int
+        cu.cuCtxSynchronize.argtypes = []
+        cu.cuCtxSynchronize.restype = ctypes.c_int
+        cu.cuCtxDestroy_v2.argtypes = [ctypes.c_void_p]
+        cu.cuCtxDestroy_v2.restype = ctypes.c_int
+        nbytes = gib * (1024 ** 3)
+        half = nbytes // 2
+        dptr = ctypes.c_uint64()
+        try:
+            rc_a = cu.cuMemAlloc_v2(ctypes.byref(dptr), nbytes)
+            if rc_a != 0:
+                out["errors"].append("cuMemAlloc_v2(%d GiB) failed rc=%d" % (gib, rc_a))
+            else:
+                try:
+                    pats = [0x00000000, 0xFFFFFFFF, 0x55555555, 0xAAAAAAAA][:max(1, patterns)]
+                    t0 = time.monotonic()
+                    for pat in pats:
+                        _ck(cu.cuMemsetD32_v2(dptr.value, pat, nbytes // 4), "cuMemsetD32_v2")
+                        _ck(cu.cuMemcpyDtoD_v2(dptr.value + half, dptr.value, half), "cuMemcpyDtoD_v2")
+                    _ck(cu.cuCtxSynchronize(), "cuCtxSynchronize")
+                    dt = max(1e-6, time.monotonic() - t0)
+                    total_gib = gib * len(pats)
+                    traffic_gib = 2.0 * total_gib
+                    sweep = {
+                        "gib_per_pattern": gib,
+                        "patterns": len(pats),
+                        "total_gib": total_gib,
+                        "elapsed_s": round(dt, 3),
+                        "bandwidth_gibs": round(traffic_gib / dt, 1),
+                    }
+                finally:
+                    cu.cuMemFree_v2(dptr.value)
+        finally:
+            cu.cuCtxDestroy_v2(ctx)
+except Exception as e:
+    out["errors"].append("CUDA sweep error: %s" % e)
+
+# Post-sweep ECC & Xid check (fail closed on probe failure)
+rc2, smi2, err2 = run([
+    "nvidia-smi", "-i", str(gpu_idx),
+    "--query-gpu=ecc.errors.uncorrected.volatile.dram,ecc.errors.uncorrected.volatile.sram,"
+    "ecc.errors.corrected.volatile.dram,ecc.errors.corrected.volatile.sram,"
+    "remapped_rows.uncorrectable,remapped_rows.correctable,remapped_rows.failure",
+    "--format=csv,noheader,nounits",
+])
+if rc2 == 0 and smi2.strip():
+    r2 = [c.strip() for c in smi2.strip().splitlines()[0].split(",")]
+    if len(r2) >= 7:
+        info["ecc_post_ok"] = True
+        info["ecc_uncorr_dram_post"] = r2[0]
+        info["ecc_uncorr_sram_post"] = r2[1]
+        info["ecc_corr_dram_post"] = r2[2]
+        info["ecc_corr_sram_post"] = r2[3]
+        info["remapped_uncorr_post"] = r2[4]
+        info["remapped_corr_post"] = r2[5]
+        info["remapped_fail_post"] = r2[6]
+    else:
+        info["ecc_post_ok"] = False
+        out["errors"].append("post-sweep ECC query returned %d columns (expected 7)" % len(r2))
+else:
+    info["ecc_post_ok"] = False
+    out["errors"].append("post-sweep ECC query failed (rc=%d): %s" % (rc2, (err2 or smi2).strip()))
+
+rc_d, dmesg_out, dmesg_err = run(["dmesg"])
+if rc_d == 0:
+    xids = [ln for ln in dmesg_out.splitlines() if "NVRM: Xid" in ln]
+    info["dmesg_ok"] = True
+    info["xid_count"] = len(xids)
+    info["xid_tail"] = xids[-5:]
+else:
+    info["dmesg_ok"] = False
+    info["xid_count"] = None
+    info["xid_tail"] = []
+    out["errors"].append("dmesg probe failed (rc=%d): %s" % (rc_d, (dmesg_err or dmesg_out).strip()))
+
+out["sweep_requested"] = do_sweep
+out["requested_gib"] = gib if do_sweep else 0
+out["requested_patterns"] = patterns if do_sweep else 0
+out["checks"] = info
+out["sweep"] = sweep
+out["ok"] = (len(out["errors"]) == 0)
+print(json.dumps(out))
+'''
+
+
+def evaluate_live_a100_report(
+    data: dict,
+    expect_sm: int = 0,
+    require_gen4: bool = False,
+    require_sweep: bool | None = None,
+    expect_gib: int = 0,
+    expect_patterns: int = 0,
+) -> tuple[bool, list[str]]:
+    """Evaluate a verify-live JSON probe dictionary against native A100 80GB PCIe criteria (fail-closed)."""
+    errs = list(data.get("errors") or [])
+    c = data.get("checks") or {}
+    if not isinstance(c, dict) or not c:
+        return False, errs or ["empty probe report"]
+    if "20B5" not in str(c.get("pci_device_id", "")).upper():
+        errs.append("PCI device ID %r is not 0x20B5" % (c.get("pci_device_id"),))
+    if "1533" not in str(c.get("pci_sub_device_id", "")).upper():
+        errs.append("PCI subsys ID %r is not 0x1533" % (c.get("pci_sub_device_id"),))
+    vb = str(c.get("vbios") or "").strip()
+    if (
+        not vb
+        or vb.lower() in ("n/a", "[n/a]", "none", "unknown", "[not supported]", "not supported")
+        or not re.match(r"^[0-9A-Fa-f]{2}(?:\.[0-9A-Fa-f]{2}){3,4}$", vb)
+    ):
+        errs.append("VBIOS %r is missing, truncated, or unreadable" % (c.get("vbios"),))
+    mem = c.get("memory_mib")
+    if isinstance(mem, bool) or not isinstance(mem, int) or mem < 80000:
+        errs.append("memory_mib %r < 80000 (expected 81920 MiB)" % (mem,))
+    bar1 = c.get("bar1_mib")
+    if isinstance(bar1, bool) or not isinstance(bar1, int):
+        errs.append("BAR1 size missing/unreadable (expected >= 128 GiB)")
+    elif bar1 < 120000:
+        errs.append("BAR1 %d MiB < 128 GiB" % bar1)
+    if str(c.get("ecc_current", "")).lower() != "enabled":
+        errs.append("HW ECC Current=%r (expected Enabled)" % (c.get("ecc_current"),))
+    if require_gen4 and str(c.get("pcie_gen_max", "")).strip() != "4":
+        errs.append("PCIe max gen=%r (expected 4)" % (c.get("pcie_gen_max"),))
+    sm = c.get("sm_count")
+    if isinstance(sm, bool) or not isinstance(sm, int) or sm <= 0:
+        errs.append("SM count=%r unavailable" % (sm,))
+    elif expect_sm and sm != expect_sm:
+        errs.append("SM count=%r (expected %d)" % (sm, expect_sm))
+    if c.get("ecc_post_ok") is False:
+        errs.append("post-sweep ECC telemetry probe failed")
+    for k in ("ecc_uncorr_dram_post", "ecc_uncorr_sram_post", "ecc_corr_dram_post", "ecc_corr_sram_post",
+              "remapped_uncorr_post", "remapped_corr_post"):
+        raw_v = c.get(k)
+        val = str(raw_v).strip() if raw_v is not None else ""
+        if val != "0":
+            errs.append("%s=%r (expected '0')" % (k, raw_v))
+    rf_raw = c.get("remapped_fail_post")
+    rf_val = str(rf_raw).strip().lower() if rf_raw is not None else ""
+    if rf_val not in ("no", "0"):
+        errs.append("remapped_rows.failure=%r (expected 'No')" % (rf_raw,))
+    if c.get("dmesg_ok") is False:
+        errs.append("dmesg probe failed (Xids unverified)")
+    xid_cnt = c.get("xid_count")
+    if isinstance(xid_cnt, bool) or not isinstance(xid_cnt, int) or xid_cnt < 0:
+        errs.append("dmesg Xid count=%r unavailable (expected 0)" % (xid_cnt,))
+    elif xid_cnt > 0:
+        errs.append("dmesg shows %d NVIDIA Xid(s)" % xid_cnt)
+    need_sweep = bool(data.get("sweep_requested")) if require_sweep is None else bool(require_sweep)
+    if need_sweep:
+        sw = data.get("sweep")
+        want_gib = int(expect_gib or data.get("requested_gib") or 0)
+        want_pats = int(expect_patterns or data.get("requested_patterns") or 0)
+        if not isinstance(sw, dict):
+            errs.append("HBM2e ECC sweep missing or incomplete")
+        else:
+            got_gib = sw.get("gib_per_pattern")
+            got_pats = sw.get("patterns")
+            got_tot = sw.get("total_gib")
+            got_bw = sw.get("bandwidth_gibs")
+            got_dt = sw.get("elapsed_s")
+            if isinstance(got_gib, bool) or not isinstance(got_gib, int) or got_gib <= 0:
+                errs.append("sweep.gib_per_pattern=%r invalid" % (got_gib,))
+            elif want_gib > 0 and got_gib != want_gib:
+                errs.append("sweep.gib_per_pattern=%d != requested %d GiB" % (got_gib, want_gib))
+            if isinstance(got_pats, bool) or not isinstance(got_pats, int) or got_pats <= 0:
+                errs.append("sweep.patterns=%r invalid" % (got_pats,))
+            elif want_pats > 0 and got_pats != want_pats:
+                errs.append("sweep.patterns=%d != requested %d" % (got_pats, want_pats))
+            if isinstance(got_tot, bool) or not isinstance(got_tot, int) or got_tot <= 0:
+                errs.append("sweep.total_gib=%r invalid" % (got_tot,))
+            elif isinstance(got_gib, int) and isinstance(got_pats, int) and not isinstance(got_gib, bool) and not isinstance(got_pats, bool):
+                if got_tot != got_gib * got_pats:
+                    errs.append("sweep.total_gib=%d != %d * %d" % (got_tot, got_gib, got_pats))
+                elif want_gib > 0 and want_pats > 0 and got_tot != want_gib * want_pats:
+                    errs.append("sweep.total_gib=%d != requested %d GiB" % (got_tot, want_gib * want_pats))
+            if (
+                isinstance(got_bw, bool)
+                or not isinstance(got_bw, (int, float))
+                or not math.isfinite(got_bw)
+                or got_bw <= 0
+            ):
+                errs.append("sweep.bandwidth_gibs=%r invalid (must be finite > 0)" % (got_bw,))
+            if (
+                isinstance(got_dt, bool)
+                or not isinstance(got_dt, (int, float))
+                or not math.isfinite(got_dt)
+                or got_dt <= 0
+            ):
+                errs.append("sweep.elapsed_s=%r invalid (must be finite > 0)" % (got_dt,))
+    return len(errs) == 0, errs
+
+
+def _cmd_verify_live(a, cimp_mod=None, profile: str = "default") -> int:
+    if a.mock_json:
+        with open(a.mock_json, encoding="utf-8") as fh:
+            data = json.load(fh)
+    elif a.local:
+        p = subprocess.run(
+            [sys.executable, "-c", VERIFY_LIVE_PY, str(a.gib), str(a.patterns),
+             "0" if a.no_sweep else "1", a.bdf or ""],
+            capture_output=True, text=True, timeout=180,
+        )
+        if p.returncode != 0 or not p.stdout.strip():
+            print("FAIL: local verify-live probe failed: %s" % (p.stderr or p.stdout).strip())
+            return 1
+        data = json.loads(p.stdout.strip().splitlines()[-1])
+    else:
+        if cimp_mod is None:
+            print("FAIL: SSH verify-live requires cimp profile context (or pass --local)")
+            return 2
+        eff, _src, _cards = cimp_mod.resolve(profile)
+        pw = cimp_mod.ensure_session_ssh_password(profile, eff)
+        env, batch = _ssh_env_and_batch(cimp_mod, profile, eff, pw)
+        py_cmd = "python3 -c %s %d %d %d %s" % (
+            shlex.quote(VERIFY_LIVE_PY), int(a.gib), int(a.patterns),
+            0 if a.no_sweep else 1, shlex.quote(a.bdf or ""),
+        )
+        p = subprocess.run(
+            ["ssh"] + batch + ["cimp-bench", py_cmd],
+            env=env, capture_output=True, text=True, timeout=180,
+        )
+        if p.returncode != 0 or not p.stdout.strip():
+            print("FAIL: remote verify-live probe failed (rc=%d): %s" % (p.returncode, (p.stderr or p.stdout).strip()))
+            return 1
+        data = json.loads(p.stdout.strip().splitlines()[-1])
+
+    ok, errs = evaluate_live_a100_report(
+        data,
+        expect_sm=int(a.expect_sm or 0),
+        require_gen4=bool(a.require_gen4),
+        require_sweep=(not bool(a.no_sweep)),
+        expect_gib=0 if a.no_sweep else int(a.gib),
+        expect_patterns=0 if a.no_sweep else int(a.patterns),
+    )
+    result = {"pass": ok, "errors": errs, "checks": data.get("checks"), "sweep": data.get("sweep")}
+    if a.json:
+        print(json.dumps(result, indent=2, sort_keys=True))
+    else:
+        c = data.get("checks") or {}
+        sw = data.get("sweep")
+        print("A100 LIVE VERIFY: %s" % ("PASS" if ok else "FAIL"))
+        print("  GPU:   %s (%s) | ID=%s subsys=%s | VBIOS=%s" % (
+            c.get("name"), c.get("bdf"), c.get("pci_device_id"), c.get("pci_sub_device_id"), c.get("vbios")))
+        print("  Specs: %s MiB VRAM | BAR1=%s MiB | SMs=%s | PCIe Gen%s/%s | HW ECC=%s" % (
+            c.get("memory_mib"), c.get("bar1_mib"), c.get("sm_count"),
+            c.get("pcie_gen_cur"), c.get("pcie_gen_max"), c.get("ecc_current")))
+        if sw:
+            print("  Sweep: %d GiB (%dx %d GiB) in %.3fs -> %.1f GiB/s | post-ECC DRAM=%s/%s SRAM=%s/%s | Xids=%s" % (
+                sw["total_gib"], sw["patterns"], sw["gib_per_pattern"], sw["elapsed_s"], sw["bandwidth_gibs"],
+                c.get("ecc_uncorr_dram_post", "?"), c.get("ecc_corr_dram_post", "?"),
+                c.get("ecc_uncorr_sram_post", "?"), c.get("ecc_corr_sram_post", "?"),
+                c.get("xid_count", "?")))
+        for e in errs:
+            print("  ERROR: %s" % e)
+    return 0 if ok else 1
+
+
 def build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(prog="cimp a100", description=__doc__.splitlines()[0])
     sub = ap.add_subparsers(dest="a100_cmd", required=True)
@@ -1810,6 +2202,17 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--payload", required=True, help="path to a100_oc.payload.bin")
     p.add_argument("--spi-rom", default="", help="optional signed full_spi.rom to verify 0x5e00 slice diffs")
     p.add_argument("--json", action="store_true", help="print JSON result")
+
+    p = sub.add_parser("verify-live", help="verify native A100 80GB PCIe under nvidia-open + 300 GiB HBM2e ECC sweep")
+    p.add_argument("--bdf", default="", help="optional PCI BDF substring filter")
+    p.add_argument("--gib", type=int, default=75, help="GiB per pattern sweep (default 75 -> 300 GiB across 4 patterns)")
+    p.add_argument("--patterns", type=int, default=4, help="number of 32-bit patterns 1..4 (default 4)")
+    p.add_argument("--expect-sm", type=int, default=0, help="optional exact SM count check (e.g. 128)")
+    p.add_argument("--require-gen4", action="store_true", help="fail if PCIe max gen != 4")
+    p.add_argument("--no-sweep", action="store_true", help="skip CUDA HBM2e sweep (nvidia-smi + BAR1 + Xid checks only)")
+    p.add_argument("--local", action="store_true", help="run directly on this host instead of SSHing to bench")
+    p.add_argument("--mock-json", default="", help="offline test override JSON report")
+    p.add_argument("--json", action="store_true", help="print JSON result")
     return ap
 
 
@@ -1828,6 +2231,8 @@ def main(cimp_mod=None, profile: str = "default", argv: list[str] | None = None)
         return _cmd_flash_vbios(a, profile=profile)
     if a.a100_cmd == "patch-inforom":
         return _cmd_patch_inforom(a)
+    if a.a100_cmd == "verify-live":
+        return _cmd_verify_live(a, cimp_mod=cimp_mod, profile=profile)
     return _cmd_oc_payload(a)
 
 

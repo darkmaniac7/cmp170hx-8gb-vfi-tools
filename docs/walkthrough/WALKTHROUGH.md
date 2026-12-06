@@ -695,7 +695,7 @@ human at a real terminal, never by a script:
 
 | Word | When it appears | Plain meaning |
 |---|---|---|
-| `ENABLE <groups>` | burning an opt-in group (MIG, NVDEC, NVJPG/OFA) in a later, separate pass | "Yes, I really mean to burn these extra groups." |
+| `BURN ALL` | Stage 6 `[A]` BurnAll (Green Core plans only) | "Burn all locked Green Core rows continuously after one `BURN <n>`." |
 | `ABANDON <card>` | Stage 7 `[A]`, after a burn that could not be verified | "Give up on proving this burn; mark the card suspect and require a new plan." |
 | `SUSPECT` | Stage 7 `[S]` or `[U]` after a faulted burn | "I have reviewed the fault record; let me continue." |
 | `MEDIA OK <card>` | Stage 7 `[K]`, only for media groups | "I ran the real video and JPEG decode tests on the bench and they passed." |
@@ -889,17 +889,19 @@ bus. Stage 4 runs that search for you, one boot at a time, and stops on its own 
 
 ![Stage 4 before launch](img/02-green-happy/02-green-happy-07-hunt.png)
 
-**What it means:** the right side lists five modes. For a stock card that has never been burned (`SM now=70`), mode
-`2` (Community Train Ladder) is the usual first choice. Mode `1` is better for a card that has already been partly
-burned. Mode `5` only watches a hunt that is already running.
+**What it means:** current CiMP lists six Stage 4 modes (`1` Adaptive Turbo with `[A]` SubMode, `2` Slow Single-Dip,
+`3` Community Train Ladder, `4` Init-Phase Scan, `5` Push3 Overlap, `6` Watch Active Run read-only dashboard; the
+screenshot above is from an earlier 5-mode build). For a stock card (`SM now=70`), mode `1` (Adaptive Turbo, default)
+or mode `3` (Community Train Ladder) is the usual first choice; mode `2` (Slow Single-Dip) suits an already-burned
+card, and mode `6` only watches a hunt that is already running.
 
-Press:
+Press `1` (Adaptive Turbo) or `3` (Community Train Ladder) to select your mode:
 
 ```text
-2
+1
 ```
 
-The `>` marker moves to `[2]`.
+The `>` marker moves to the chosen preset.
 
 #### Step 4.2: launch the hunt
 
@@ -1385,6 +1387,8 @@ network, then press `[C]` again. Never delete files to get past it.
 
 It takes a few seconds: CiMP reads all 512 fuse rows from the cold card twice and compares them with the plan.
 
+![Cold verify running](img/03-resume-interrupted/03-resume-interrupted-14-verify-running.png)
+
 ![PARTIAL 2 of 11](img/03-resume-interrupted/03-resume-interrupted-15-verify-partial.png)
 
 **What it means:**
@@ -1401,8 +1405,8 @@ It takes a few seconds: CiMP reads all 512 fuse rows from the cold card twice an
 - `COMPLETE`: every row landed (you stopped after the last one). Skip to Step 14.
 - `NOTHING PROGRAMMED (verified on cold boot): 0 of 11 rows on the card`: you stopped before the first `GO` landed.
   The owed verify is cleared and the plan is still the right one. Follow the `NEXT:` line: `press [4] then [G] for a
-  fresh hold with the same plan` (no `[U]` and no new sync needed). The card is still stock, so use hunt mode `2` as
-  in Section 2.
+  fresh hold with the same plan` (no `[U]` and no new sync needed). The card is still stock, so use hunt mode `1`
+  (Adaptive Turbo) or `3` (Community Train) as in Section 2.
 - A row count that does not match what you typed, or any red `MISMATCH`: stop and ask the bench owner. Do not burn again.
 
 ### Step 8: Reload the remaining rows with [U]
@@ -1438,12 +1442,13 @@ owner has not acknowledged with `SUSPECT`.
 
 ```text
 [Enter]      (Stage 4)
-1            (slow single-dip preset, the usual choice for an already-burned card)
+2            (Slow Single-Dip preset, or 1 for Adaptive Turbo on an already-burned card)
 [G]
 HUNT
 ```
 
-If nothing has landed on the card yet (it still shows `SM now=70`), use mode `2` as on a stock card.
+If nothing has landed on the card yet (it still shows `SM now=70`), use mode `1` (Adaptive Turbo) or `3` (Community
+Train) as on a stock card.
 
 ![Stage 4 preset](img/03-resume-interrupted/03-resume-interrupted-19-stage4.png)
 
@@ -2106,7 +2111,7 @@ changes.
 | `INIT BENCH <id>` | `./cimp --profile <p> config --init-bench-id` | Writes the bench identity file the first time | No |
 | `REANCHOR <profile>` | `./cimp --profile <p> config --reanchor-bench-id` | Owner repairs a missing or damaged bench identity file | No |
 | `REBIND <profile>` | `./cimp burnstate rebind --profile <p>` | Owner moves a profile to a changed bench identity | No |
-| `ENABLE <group>` | Stage 2 opt-in groups | Turns on an extended (MIG or media) fuse group | No |
+| `BURN ALL` | Stage 6 `[A]` BurnAll | Runs continuous Green Core rows after one `BURN <n>` (Green Core only) | No |
 | `I RAN THE SWEEP` | Media plans | Confirms the media sweep was run on this card | No |
 | `MEDIA OK <card>` | Stage 7 `[K]` | Owner confirms media decode tests passed after a burn | No |
 
@@ -2312,7 +2317,7 @@ start a hunt, CiMP refuses:
 The STATUS line says `REFUSED: this plan/snapshot was abandoned without a verified cold match; capture a fresh cold
 snapshot on a new boot ...`. Stage 3 sync, Stage 5 and Stage 6 refuse in the same way. This is expected.
 
-Tip: inside Stage 4, the number keys `1` to `5` pick a hunt mode, they do not change stage. To get back to Stage 1
+Tip: inside Stage 4, the number keys `1` to `6` pick a hunt mode, they do not change stage. To get back to Stage 1
 from Stage 4, press Backspace three times.
 
 ```text
@@ -3360,7 +3365,7 @@ python3 tools/burn/media_sweep.py --snap ~/.config/cimp/profiles/default/plans/c
 Mode A checks the log's die ID against the snapshot and checks that the `FAIL` lines give exactly the mask you passed.
 It then asks the owner to type `I RAN THE SWEEP card1` at a real terminal, exactly as Mode B does (it needs `--card`
 and a TTY too), journals it, and binds the log's path and SHA-256 into the sweep file. Keep the log where it is: when
-the log is on disk, the burner re-hashes it; when it is not, the burn's `ENABLE ... SWEEP` prompt warns `the probe log
+the log is on disk, the burner re-hashes it; when it is not, the burn warning prints `the probe log
 is not on disk here, so it was NOT re-hashed`. Mode A ties a log to these masks; like Mode B, it does not prove that
 the sweep ran.
 
@@ -3556,48 +3561,31 @@ B
 
 ![Stage 6 before launch](img/07-yellow/07-yellow-24-burn-stage.png)
 
-**What it means.** Stage 6 lists what you will type, in order:
+**What it means.** In current CiMP, Stage 6 burns Yellow and Red rows with the same two typed prompts as Green:
 
-1. `ENABLE <sorted+groups> SWEEP <key=val,...>`: the extended-group confirmation (explained below).
-2. `BURN 2`: the number of records.
-3. `GO 266` then `GO 267`: one per row, using the row number on screen.
+1. `BURN 2`: the number of records.
+2. `GO 266` then `GO 267`: one per row, using the row number on screen.
 
-Press `B` again to launch the step-by-step burn:
+Press `B` again to launch the step-by-step burn (`[A]` BurnAll is refused for Yellow, Red, and column-write plans):
 
 ```
 B
 ```
 
-![the burner asks for the ENABLE line](img/07-yellow/07-yellow-25-enable-prompt.png)
+#### Extended-group burn confirmation (historical `ENABLE` note)
 
-#### The ENABLE line
+In current builds, there is **no separate `ENABLE ... SWEEP ...` prompt**: both Stage 6 and `vfi_burn.py` on the bench
+print a warning banner naming the extended groups and the media-sweep record (`sha256` prefix, mode, timestamp, and
+source), re-check the tools and plan on the bench, and go straight to `BURN <n>` followed by `GO <row>` for every row.
 
-The burner shows only the **format** of the line, never the actual line. You build it yourself:
+The two historical screenshots below are kept from an earlier pre-v2.1 build that showed an explicit `ENABLE` prompt
+before `BURN 2`:
 
-- the word `ENABLE`,
-- the extended groups in the plan, in this fixed order and joined by `+`: `nvdec`, `nvjpg_ofa`, `sys_pipe`,
-- if `nvdec` or `nvjpg_ofa` is in the plan: the word `SWEEP`, then each mask as `name=value` with the value in
-  two-digit hex, joined by commas.
+![Historical pre-v2.1 ENABLE prompt](img/07-yellow/07-yellow-25-enable-prompt.png)
 
-For our plan (NVDEC with mask `0x02`, plus MIG) the line is:
+![Historical pre-v2.1 ENABLE typed](img/07-yellow/07-yellow-26-enable-typed.png)
 
-```
-ENABLE nvdec+sys_pipe SWEEP nvdec=0x02
-```
-
-For a MIG-only plan it is just `ENABLE sys_pipe`.
-
-![typing the ENABLE line](img/07-yellow/07-yellow-26-enable-typed.png)
-
-**What it means.** This is a second, separate confirmation that names exactly which extended groups you are about to
-burn and the keep-off mask from your sweep file. Because CiMP never prints the mask for you, typing it means you are
-working from your own sweep record. The line is checked on the controller before anything is staged: there CiMP does
-not echo what you type, and compares it exactly (a leading or trailing space aborts). On a real bench `vfi_burn.py`
-asks for it again before `BURN <n>`, and that bench prompt does echo what you type. (The practice bench used for these
-screenshots does not repeat that second prompt.) Anything other than the exact line aborts the burn with nothing
-written.
-
-After `ENABLE`, CiMP re-checks the tools and plan on the bench and the burner asks for `BURN 2`:
+After verifying the tools and plan on the bench, the burner asks for `BURN 2`:
 
 ![the burner asks for BURN 2](img/07-yellow/07-yellow-27-burn-prompt.png)
 
@@ -3743,7 +3731,7 @@ test" on the `NEXT:` line after a successful `MEDIA OK`.*
 | `SYS_PIPE` / `NVDEC` / `NVJPG_OFA` | Stage 2, `Space` on an opt-in group | Deliberate opt-in to that extended group |
 | `UPDATE` | Stage 2, `Enter`, if the card identity changed | Update the profile's record of the card (no fuse writes) |
 | `HUNT` | Stage 4, `G` | Start the glitch hunt |
-| `ENABLE <groups> [SWEEP <masks>]` | Stage 6 burner | Exactly which extended groups and masks you are about to burn |
+| `BURN <n>` / `GO <row>` (Yellow/Red) | Stage 6 burner | Extended and Red plans use standard `BURN <n>` + `GO <row>` (no separate `ENABLE` prompt) |
 | `BURN <n>` | Stage 6 burner | Arm the controller for that many rows |
 | `GO <row>` | Stage 6 burner, per row | Burn this one row (permanent) |
 | `CYCLE` | Stage 7, `C` | Cold power-off and power-on |
@@ -3803,7 +3791,7 @@ burn run --card card1`). Run every command from the top of your CiMP checkout (t
 | `REANCHOR <profile>` | `cimp --profile <p> config --reanchor-bench-id` | owner only: rewrite a lost or garbled bench anchor |
 | `REPLACE NICS <profile>` | `cimp --profile <p> config --reanchor-bench-id` | owner only: accept a replaced NIC, or move a USB-bound anchor (Section 6, Step 5a) |
 | `MEDIA OK <card>` | `cimp burnstate ack-media --card <card>` | owner only: confirm you tested the video engines by hand |
-| `ENABLE <group>` | `cimp burn run` with an opt-in group | owner only: confirm an opt-in extended group at burn time |
+| `TEMP DRIVER` | Stage 7 `[T]` / Stage 2 `[M]` -> `[R]` on bench | confirm cold-boot temporary `nvidia` load with automatic `pci-stub` restoration |
 | `I RAN THE SWEEP <card>` | `tools/burn/media_sweep.py` (`--owner-attest` or `--log`, both with `--card`) | owner only: attest you ran the media sweep yourself |
 | `COMPLETE-PARTIAL` | `cimp burn run --complete-partial --partial-journal <file>` | owner only: finish a half-written row (Section 4, Step 10) |
 | `FORCE CYCLE PARTIAL <card>` | `cimp cycle` while a partial row is pending | owner only: cold cycle anyway |
@@ -4209,6 +4197,23 @@ Order of precedence: command-line flags, then `CIMP_*` variables, then the profi
 `CIMP_BENCH_MAC` / `CIMP_WOL_MAC` / `CIMP_BENCH_ID` override that names a bench another profile owns is refused (one
 profile per bench).
 
+### Additional v2.1 / v2.2 CLI commands & Stage 6 `[A]` BurnAll
+
+Beyond the core burn loop above, current CiMP builds include:
+
+- **`./cimp pico status` / `./cimp pico flash` / `./cimp pico build`**: verify and flash fresh RP2350 Pico 2 firmware
+  (`lab-psr1-push3`, also Stage 1 and Stage 4 `[U]`).
+- **`./cimp mem run` / `./cimp mem topo` / `./cimp mem compare`**: SHA-256-pinned `memtest_vulkan` v0.5.0 runner with
+  IFTTT next-step verdicts, read-only 6-stack GA100 HBM2e topology decoder, and card-bound receipt comparator (also
+  Stage 2 and Stage 7 `[M]`).
+- **`./cimp media test`**: in-app GA100 5x NVDEC, NVJPG, OFA, and HBM2e ECC hardware verifier (also Stage 7 `[T]`).
+- **`./cimp a100 ...`**: full native A100 conversion tools (`fetch-kit`, `remote-backup`, `preflight`, `backup`,
+  `flash-vbios`, `patch-inforom`, `oc-payload`, `verify-live`; also Stage 2 `[D]`/`[K]`/`[R]` and Stage 7 `[F]`).
+- **`./cimp observe`**: read-only local web console watching saved boot-cycle / SSH-readiness logs.
+- **`./cimp support-bundle`**: atomic private (`0600`) redacted `.tar.gz` diagnostic archive.
+- **Stage 6 `[A]` BurnAll (Green Core only)**: burns all locked Green Core rows continuously after typed `BURN ALL`
+  and one `BURN <n>` inside `vfi_burn` (explicitly refused for Yellow, Red, or column-write plans).
+
 ### Exit codes you will meet
 
 | Command | Code | Meaning |
@@ -4310,7 +4315,7 @@ words so it can type it, say no.
 |---|---|---|
 | `GO <row>` (for example `GO 251`) | the burn screen, once per row | "Burn exactly this one fuse row now." The number is the real row shown on screen. A typo just asks again. |
 | `BURN <n>` (for example `BURN 15`) | the burn screen, once, before the first row | "Yes, start burning these n rows." |
-| `ENABLE <groups>` | burning an opt-in group (MIG, NVDEC, NVJPG/OFA) | "I really mean to burn these extra groups." |
+| `BURN ALL` | Stage 6 `[A]` BurnAll (Green Core only) | "Burn all locked Green Core rows continuously after one `BURN <n>`." |
 | `I RAN THE SWEEP <card>` | the media sweep tool | "I personally ran the media sweep on the bench for this card." |
 | `MEDIA OK <card>` | Stage 7 `[K]` or `./cimp burnstate ack-media --card <card>` | "I tested video and JPEG decode on the bench myself and they work." |
 | `ABANDON <card>` | Stage 7 `[A]` or `./cimp burnstate clear-verify --card <card>` | "I give up proving this burn; mark it suspect and make me plan again." |

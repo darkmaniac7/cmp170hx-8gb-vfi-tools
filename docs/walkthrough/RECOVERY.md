@@ -107,7 +107,7 @@ Contents: [Setup and preflight](#setup-and-preflight) | [Bench identity](#bench-
 | Stage 4 `[G]` refused: `REFUSED: controller was armed/burned; run Stage 7 [C] ...` | A burn or arm-check still owes a cycle | Stage 7 `[C]`, then `[V]` | S9 Part 3 |
 | Stage 4 `[G]` (or Stage 3, 5, 6) refused: `this plan/snapshot was abandoned without a verified cold match; capture a fresh cold snapshot on a new boot ...` | Replan required after `ABANDON` | Cold cycle, Stage 1 `[R]`, new plan, `UPDATE`, sync | S5 Steps 7 to 12 |
 | Stage 4 `[G]` refused: `plan already verified COMPLETE on silicon; capture a fresh cold snapshot in Stage 1 [R] before starting a new hunt.` | This plan is done | Nothing to hunt for. Stage 1 `[R]` only if you plan more (for example Yellow) | S2 Step 7.3 |
-| Stage 4: number keys do not change stage | In Stage 4, `1` to `5` pick a hunt mode | Press Backspace three times to get back to Stage 1 | S5 Step 7 |
+| Stage 4: number keys do not change stage | In Stage 4, `1` to `6` pick a hunt mode (`1` Adaptive, `2` Slow, `3` Train, `4` Init, `5` Overlap, `6` Watch) | Press Backspace three times to get back to Stage 1 | S5 Step 7 |
 | Stage 5: any `[FAIL]` line | The burn is blocked | Press `R` to recheck. If `Live Goldilocks Window` fails, the hold is lost: hunt again | S2 Step 5.1 |
 | Stage 5: window `CLOSED` | The hold is gone (for example the bench was power cycled) | Do not burn; hunt again | S9 H2 |
 | Stage 5: a checksum line fails | The burner code or bench tools changed since review | **Stop** and find out what changed | S9 H2 |

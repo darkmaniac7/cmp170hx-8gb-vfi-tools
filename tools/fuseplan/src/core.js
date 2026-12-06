@@ -44,7 +44,7 @@
     nvjpg_ofa: { id: 'nvjpg_ofa', label: 'NVJPG / OFA', def: false,
       detail: 'Hardware JPEG and optical flow pair (chain 1 bit 146 block 9 bit 2, bit 371 block 23 bit 3; no defect register, requires media_keep_off.nvjpg_ofa and media_sweep from a functional sweep)' },
     sys_pipe: { id: 'sys_pipe', label: 'SYS_PIPE', def: false,
-      detail: 'MIG system pipes (chain 1 bits 372 to 379, block 23 bits 4 to 11; targets OPT_SYS_PIPE_DEFECTIVE | final GPC_DISABLE)' },
+      detail: 'MIG system pipes (chain 1 bits 372 to 379, block 23 bits 4 to 11; targets OPT_SYS_PIPE_DEFECTIVE)' },
     nvlink: { id: 'nvlink', label: 'NVLink', def: false,
       detail: 'CMP 170HX boards lack physical NVLink fingers; opt-in for full A100 parity or testing only.' },
     speed_select: { id: 'speed_select', label: 'Speed Selects', def: false, red: true,
@@ -1043,7 +1043,7 @@
         if (sp.defective === undefined) { missing.push('OPT_SYS_PIPE_DEFECTIVE'); }
         if (sp.status === undefined) { missing.push('OPT_SYS_PIPE_STATUS'); }
         if (sp.fused !== undefined && sp.defective !== undefined && sp.status !== undefined) {
-          targets[f.key] = (sp.defective | finalGpcDisableOf(card, groups, current)) & 0xff;
+          targets[f.key] = sp.defective & 0xff;
         }
         return;
       }
@@ -1060,7 +1060,7 @@
       if (cur === undefined) { missing.push(f.key); }
       if (def !== undefined) {
         targets[f.key] = f.key === 'sys_pipe_disable'
-          ? ((def | finalGpcDisableOf(card, groups, current)) & 0xff)
+          ? (def & 0xff)
           : def;
       }
     });
@@ -1545,7 +1545,7 @@
   }
 
   /* The plan's own simulation: replay existing rows plus the plan and check every rule. */
-  function simulatePlan(rows, records, targets, selectedKeys, includeRed) {
+  function simulatePlan(rows, records, targets, selectedKeys, includeRed, sysPipeDefective) {
     var errors = [];
     var warnings = [];
     var checks = 0;
@@ -1626,9 +1626,10 @@
       });
       if (selectedKeys.indexOf('sys_pipe_disable') >= 0) {
         checks++;
-        if ((now.sys_pipe_disable & now.gpc_disable) !== now.gpc_disable) {
+        var spDefVal = (sysPipeDefective !== undefined) ? (sysPipeDefective & 0xff) : (targets.sys_pipe_disable || 0);
+        if ((now.sys_pipe_disable & 1) && !(spDefVal & 1)) {
           fail('OPT_SYS_PIPE_DISABLE: replayed value ' + pyHex(now.sys_pipe_disable) +
-            ' enables a pipe whose GPC is disabled (OPT_GPC_DISABLE ' + pyHex(now.gpc_disable) + ').');
+            ' disables primary SYS_PIPE 0 (bit 0) when not defective (target ' + pyHex(spDefVal) + ').');
         }
       }
       checks++;
@@ -1834,7 +1835,8 @@
       report.planState = 'refused';
       return finish(report);
     }
-    var sim = simulatePlan(card.rows, seq, tg.targets, selectedKeys, anyRed);
+    var spDefForSim = (card.sys_pipe && card.sys_pipe.defective !== undefined) ? card.sys_pipe.defective : (card.words && card.words.sys_pipe_defective !== undefined ? card.words.sys_pipe_defective : undefined);
+    var sim = simulatePlan(card.rows, seq, tg.targets, selectedKeys, anyRed, spDefForSim);
     report.simulation = sim;
     sim.warnings.forEach(function (m) { report.warnings.push(m); });
     if (!sim.ok) {

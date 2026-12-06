@@ -742,14 +742,15 @@ sec('extended mig/media');
     repSpDef.planState === 'ok' && repSpDef.targets.sys_pipe_disable === 0x02 &&
     repSpDef.plan.records[0].newValue === 0x002f, repSpDef.refusals);
 
-  /* hw-risk-3: SYS_PIPE target includes dead GPCs (post-Green standalone ok; combined refused) */
-  const sDeadGpcPre = makeExtSnap();
-  sDeadGpcPre.regs.GPC_DEFECTIVE = '0x00000080';
-  sDeadGpcPre.regs.GPC_DISABLE = '0x00000093';
-  sDeadGpcPre.regs.GPC_STATUS = '0x00000093';
+  /* hw-risk-3: SYS_PIPE targets OPT_SYS_PIPE_DEFECTIVE directly without ORing dead GPC 0 (post-Green standalone ok; combined refused) */
+  const sDeadGpcPre = makeExtSnap({ sysDef: 0x80 });
+  sDeadGpcPre.regs.GPC_DEFECTIVE = '0x00000001';
+  sDeadGpcPre.regs.GPC_DISABLE = '0x00000013';
+  sDeadGpcPre.regs.GPC_STATUS = '0x00000013';
+  sDeadGpcPre.regs.PES_DEFECTIVE = '0x00000007';
+  sDeadGpcPre.per_gpc.tpc_defective[0] = '0xff';
   sDeadGpcPre.sm_ceiling_nondefective = 110;
-  sDeadGpcPre.sm_status_now = 56;
-  appendRow(sDeadGpcPre, 1, 8, (0xf800 | (0x93 << 3) | 0x6));
+  sDeadGpcPre.sm_status_now = 70;
   expectRefused('hw-risk-3: combined compute + sys_pipe on dead-GPC card refused (strict Red line 7)',
     FP.run(JSON.stringify(sDeadGpcPre), { groups: { compute: true, memory: true, pcie: true, sys_pipe: true } }),
     'separate pass after Green is verified cold');
@@ -757,23 +758,41 @@ sec('extended mig/media');
   const repDeadPost = FP.run(JSON.stringify(sDeadGpcPost), {
     groups: extGroups({ sys_pipe: true })
   });
-  check('hw-risk-3: post-Green sys_pipe alone with dead GPC 7 keeps pipe 7 off (target 0x80, block 23 0x080f)',
+  check('hw-risk-3: post-Green sys_pipe with dead GPC 0 and SYS_PIPE_DEFECTIVE=0x80 targets 0x80 not 0x81 (block 23 0x080f)',
     repDeadPost.planState === 'ok' && repDeadPost.targets.sys_pipe_disable === 0x80 &&
     repDeadPost.plan.records.length === 1 && repDeadPost.plan.records[0].newValue === 0x080f, repDeadPost.refusals);
 
-  /* green-complete-05: simulatePlan catches forged sys_pipe record enabling a disabled GPC's pipe */
+  /* green-complete-05: simulatePlan catches forged sys_pipe record disabling primary SYS_PIPE 0 (bit 0) when not defective */
   {
     const deadRows = new Map();
     sDeadGpcPost.rows.forEach((v, r) => { deadRows.set(r, parseInt(v, 16)); });
     const nextRow = repDeadPost.plan.records[0].row;
     const forgedRec = [{
       row: nextRow, chain: 1, block: 23,
-      oldValue: 0x0fef, newValue: 0x000f,
-      word: FP.encode(1, 23, 0x000f)
+      oldValue: 0x0fef, newValue: 0x081f,
+      word: FP.encode(1, 23, 0x081f)
     }];
-    const simBad = FP.simulatePlan(deadRows, forgedRec, { sys_pipe_disable: 0x00 }, ['sys_pipe_disable']);
-    check('green-complete-05: simulatePlan refuses sys_pipe record that enables a dead GPC pipe',
-      !simBad.ok && hasMsg(simBad.errors, 'enables a pipe whose GPC is disabled'), simBad.errors);
+    const simBad = FP.simulatePlan(deadRows, forgedRec, { sys_pipe_disable: 0x81 }, ['sys_pipe_disable'], false, 0x80);
+    check('green-complete-05: simulatePlan refuses sys_pipe record that disables primary SYS_PIPE 0 when not defective',
+      !simBad.ok && hasMsg(simBad.errors, 'disables primary SYS_PIPE 0'), simBad.errors);
+    const simBad2 = FP.simulatePlan(deadRows, forgedRec, { sys_pipe_disable: 0x80 }, ['sys_pipe_disable']);
+    check('green-complete-05b: simulatePlan refuses forged 0x81 record against target 0x80',
+      !simBad2.ok && hasMsg(simBad2.errors, 'disables primary SYS_PIPE 0'), simBad2.errors);
+  }
+
+  /* Recovery 0x81 -> 0x80 single-row plan on GPC 0-defective die */
+  {
+    const sRecov = clone(sDeadGpcPost);
+    sRecov.regs.OPT_SYS_PIPE_DISABLE = '0x00000081';
+    sRecov.regs.OPT_SYS_PIPE_DEFECTIVE = '0x00000080';
+    sRecov.regs.OPT_SYS_PIPE_STATUS = '0x00000081';
+    appendRow(sRecov, 1, 23, 0x081f);
+    const repRecov = FP.run(JSON.stringify(sRecov), { groups: extGroups({ sys_pipe: true }) });
+    check('sys_pipe recovery 0x81 -> 0x80 plans single block 23 row (0x081f -> 0x080f)',
+      repRecov.planState === 'ok' && repRecov.targets.sys_pipe_disable === 0x80 &&
+      repRecov.plan.records.length === 1 && repRecov.plan.records[0].chain === 1 &&
+      repRecov.plan.records[0].block === 23 && repRecov.plan.records[0].oldValue === 0x081f &&
+      repRecov.plan.records[0].newValue === 0x080f, repRecov.refusals);
   }
 
   /* NVDEC alone post-Green with explicit media_keep_off + media_sweep (0 and non-zero mask) + warning */

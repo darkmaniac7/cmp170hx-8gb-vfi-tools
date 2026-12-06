@@ -179,21 +179,21 @@ CLEAN_TREE_PATHS = (
 
 # Pinned SHA-256 digests of the 18 repo-ext burner/planner/snap core files (README.md excluded).
 FROZEN_CORE_SHA256: dict[str, str] = {
-    "tools/burn/vfi_burn.py": "7fde24e942cd572fc6dd5fcd54f7f94b7024122482097b5afc2edc7e736403c7",
-    "tools/burn/ffcheck.py": "7f57d5d30c95928708d03be65e0bb26540334b7749be513b57d1a7cd3a507a2c",
+    "tools/burn/vfi_burn.py": "a2bcd9a527fda1d42b30842997352e36e80d31c7110c505c1e5c74e6ab71a26a",
+    "tools/burn/ffcheck.py": "44013a7557eab198db0af106c54ab81929873a9755d0a64b6baf9cb9d40a3105",
     "tools/burn/ffmacro.py": "81d9cd7d1689aa5955eeb4d1ec8cee1f9872c637748c8ae985d29bbb9b475451",
     "tools/burn/fuseplan_export.js": "5cf4bbb5474cd46c69ecb92e435e2eb765cee1f99cfa1edee40512ff15321191",
     "tools/burn/media_sweep.py": "e0029e9a858caf42018ece387031be5571503227e09919fec4a0821e2fd0387b",
     "tools/fuseplan/build.py": "0010fe022867f7a1f824cd313ba99ca8919729001047a983cfc9bb60c636e970",
-    "tools/fuseplan/fuseplan.html": "4f2caa44e4ad1d9419265d73b560231b60f36e342dce0a68df0a5ab996bba670",
-    "tools/fuseplan/src/core.js": "bda1e243f8c518c47a366c35ef0dc7c8b9f1caef55d7b06d436917d3e956bbc3",
+    "tools/fuseplan/fuseplan.html": "079222a6cee811a0e6a66dfa9186a1f6e57a05f8689cf2ed7ef8a51ae8819423",
+    "tools/fuseplan/src/core.js": "2b5b81017baf3e42835f4b6e4f4947478c7cfd720cc92fe9819c6040a8b20f8f",
     "tools/fuseplan/src/page.html": "b92ba9ca3d7136370c85b9ec7f72da451705a03f39e8546a577ca5709807ab17",
     "tools/fuseplan/src/ui.js": "a739369b5f0e48bf374739e616f65b2b20995f1976ae0cdd94de45fbc6d872e2",
     "tools/fuseplan/tests/make_cases.py": "d1e60f038bd052dc6f4faf444a6548b12e25ea682c465dd3421486e8c9ea3ae2",
-    "tools/fuseplan/tests/mutants.js": "c9eaaee66466f612405778f86fba0767a3c77cfc2107ee52fbd82f98450c0f0e",
+    "tools/fuseplan/tests/mutants.js": "b5ced821e18ded124756c16a0c11fccb92518958135df9904b3a12ee4f5a1fa7",
     "tools/fuseplan/tests/ref_runner.py": "0672c73bd15ca7b2a71ec21538f389cfd804c99640ce057f8c2c2125cfc8d3d1",
     "tools/fuseplan/tests/run_all.sh": "2453d8a37d1485ea00489e7c7196edc884ae7541104f8e4f1b4a6b945ac5333c",
-    "tools/fuseplan/tests/run_tests.js": "03d4fafc21bf044f6e7aa3c7325ff85a4e698802e5751d30db37ecda23735d70",
+    "tools/fuseplan/tests/run_tests.js": "fc3a07d6cd18865ce96ce338d7d0f8e64a20ad85c94d28ec1727fd8ab15edaf1",
     "tools/cardlock.py": "725a2f03b3bdc64622b2409afd1b451dba5b78ea0b8d4fbdf83a72e1399058cc",
     "tools/vfi_snap.py": "7a5bbb001e1a5ae708f56e79275fd13c7c4a23b74385c21f8fd6b2540f695422",
     "tools/vfi_common.py": "894a0c195216ef34eba31bc0ac7945fdc616eb5b52388b625d0ba12ee3ef964b",
@@ -1280,7 +1280,7 @@ def cmd_run(cimp_mod, a) -> int:
         ))
         print("The BURN confirmation and GO per row cover these rows (there is no separate ENABLE line).")
 
-    if a.no_step:
+    if a.no_step and not getattr(a, "_ui_burn_all_confirmed", False):
         print("WARNING: --no-step omits per-row GO <row> prompts; after BURN <n>, all remaining rows program back-to-back without stopping.")
         print("This flag is outside the standard step-by-step burn path; only proceed with explicit owner approval.")
         _flush_stdin()
@@ -1420,6 +1420,8 @@ def cmd_run(cimp_mod, a) -> int:
                 cimp_mod, inner,
                 verify_staged=_staged_verify_pairs(_validate_remote_dir("bench_dir", eff["bench_dir"]), need_planner=True),
             )
+            rc4_j_out = str(getattr(a, "rc4_journal_out", "") or "").strip()
+            pre_rc4_journals = list_remote_burn_journals(cimp_mod, env, batch, routdir) if rc4_j_out else None
             w_tok = uuid.uuid4().hex
             mark_boot_armed(
                 cimp_mod, a.profile, label, cur_bid, "burn",
@@ -1480,6 +1482,13 @@ def cmd_run(cimp_mod, a) -> int:
                 )
                 return mapped
             if p.returncode in (vb.RC_REFUSED, vb.RC_WINDOW, vb.RC_WRONG_CARD):
+                if p.returncode == vb.RC_WINDOW and rc4_j_out and pre_rc4_journals is not None:
+                    try:
+                        a.rc4_journal_path = fetch_new_rc4_journal(
+                            cimp_mod, env, batch, routdir, pre_rc4_journals, rc4_j_out,
+                        )
+                    except Exception:
+                        a.rc4_journal_path = ""
                 cp.clear_pending_verify_on_clean_refusal(
                     cimp_mod, a.profile, label, cur_bid, cfg=eff_live, write_token=w_tok, live_macs=live_macs,
                 )
@@ -1521,6 +1530,83 @@ def cmd_run(cimp_mod, a) -> int:
             return p.returncode
     finally:
         os.close(lock_fd)
+
+
+_BURN_JOURNAL_RE = re.compile(r"^[0-9]{8}T[0-9]{6}Z-burn-[0-9]+\.jsonl$")
+
+
+def list_remote_burn_journals(cimp_mod, env: dict, batch: list[str], routdir: str) -> set[str] | None:
+    """Return existing burn journal filenames in routdir on cimp-bench, or None when inventory cannot be verified."""
+    try:
+        q = cimp_mod.shell_q
+        py_code = (
+            "import os, sys\n"
+            "d = sys.argv[1]\n"
+            "try:\n"
+            "    names = os.listdir(d)\n"
+            "except FileNotFoundError:\n"
+            "    sys.exit(0)\n"
+            "except OSError:\n"
+            "    sys.exit(2)\n"
+            "for n in names:\n"
+            "    print(n)\n"
+        )
+        remote_cmd = "python3 -I -c %s %s" % (q(py_code), q(routdir))
+        p = subprocess.run(
+            ["ssh"] + batch + ["cimp-bench", remote_cmd],
+            env=env, capture_output=True, text=True, timeout=10,
+        )
+        if p.returncode != 0:
+            return None
+        return {ln.strip() for ln in p.stdout.splitlines() if _BURN_JOURNAL_RE.match(ln.strip())}
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+
+
+def fetch_new_rc4_journal(
+    cimp_mod,
+    env: dict,
+    batch: list[str],
+    routdir: str,
+    pre_names: set[str] | None,
+    dest_path: str,
+) -> str:
+    """Fetch the single newly created burn journal from routdir to a 0600 local file, or return empty string."""
+    if not dest_path or pre_names is None:
+        return ""
+    post_names = list_remote_burn_journals(cimp_mod, env, batch, routdir)
+    if post_names is None:
+        return ""
+    new_names = sorted(post_names - pre_names)
+    if len(new_names) != 1:
+        return ""
+    rfile = os.path.join(routdir, new_names[0])
+    try:
+        q = cimp_mod.shell_q
+        p = subprocess.run(
+            ["ssh"] + batch + ["cimp-bench", "cat -- %s" % q(rfile)],
+            env=env, capture_output=True, timeout=15,
+        )
+        if p.returncode != 0 or not p.stdout or len(p.stdout) > 2 * 1024 * 1024:
+            return ""
+        parent = os.path.dirname(os.path.abspath(dest_path))
+        if parent:
+            os.makedirs(parent, mode=0o700, exist_ok=True)
+        tmp = "%s.tmp.%d.%s" % (dest_path, os.getpid(), uuid.uuid4().hex[:8])
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        try:
+            with os.fdopen(fd, "wb") as fh:
+                fh.write(p.stdout)
+            os.replace(tmp, dest_path)
+        except Exception:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+            return ""
+        return dest_path
+    except (OSError, subprocess.TimeoutExpired):
+        return ""
 
 
 def _read_after_dsov(after_path: str) -> int:

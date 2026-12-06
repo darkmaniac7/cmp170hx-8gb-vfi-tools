@@ -1,0 +1,74 @@
+From b2ddd46f7f04a657387ed703a7d25dfb6ece2061 Mon Sep 17 00:00:00 2001
+From: cimp <cimp@localhost>
+Date: Sat, 5 Dec 2026 19:15:22 -0600
+Subject: [PATCH] firmware: report board and build ID in v status line
+
+Embed compile-time FW_BOARD_ID (pico2-rp2350a, pico2_w-rp2350a, rp2350b)
+and FW_BUILD_ID (default p3-r1) into pwmvid.c and append `board=... build=...`
+after `fw=lab-psr1-push3` on the `v` status line.
+
+This preserves every existing `fw=lab-psr1-push3` regex while letting host
+tools detect board mismatches and stale builds from both live serial output
+and UF2 binary inspection.
+---
+ firmware/CMakeLists.txt | 17 +++++++++++++++++
+ firmware/pwmvid.c       | 10 ++++++++--
+ 2 files changed, 25 insertions(+), 2 deletions(-)
+
+diff --git a/firmware/CMakeLists.txt b/firmware/CMakeLists.txt
+index e5c1594..d95c347 100644
+--- a/firmware/CMakeLists.txt
++++ b/firmware/CMakeLists.txt
+@@ -36,6 +36,23 @@ else()
+     message(STATUS "pico-ga100vfi: normal build (stock clocks, no ADC)")
+ endif()
+ 
++if(NOT DEFINED FW_BOARD_ID OR "${FW_BOARD_ID}" STREQUAL "")
++    if(BOARD_DEF STREQUAL "BOARD_RP2350B")
++        set(FW_BOARD_ID "rp2350b")
++    elseif(PICO_BOARD STREQUAL "pico2")
++        set(FW_BOARD_ID "pico2-rp2350a")
++    else()
++        set(FW_BOARD_ID "${PICO_BOARD}-rp2350a")
++    endif()
++endif()
++if(NOT DEFINED FW_BUILD_ID OR "${FW_BUILD_ID}" STREQUAL "")
++    set(FW_BUILD_ID "p3-r1")
++endif()
++list(APPEND BOARD_DEFS
++    "FW_BOARD_ID=\"${FW_BOARD_ID}\""
++    "FW_BUILD_ID=\"${FW_BUILD_ID}\""
++)
++
+ add_executable(pwmvid pwmvid.c)
+ target_compile_definitions(pwmvid PRIVATE ${BOARD_DEFS})
+ target_link_libraries(pwmvid
+diff --git a/firmware/pwmvid.c b/firmware/pwmvid.c
+index df69c99..8ec70aa 100644
+--- a/firmware/pwmvid.c
++++ b/firmware/pwmvid.c
+@@ -1037,13 +1037,19 @@ int main(void) {
+         }
+         else if (c == '@' || c == 'g') { line[0] = (char)c; ll = 1; }
+         else if (c == 'v') {
++#ifndef FW_BOARD_ID
++#define FW_BOARD_ID "unknown"
++#endif
++#ifndef FW_BUILD_ID
++#define FW_BUILD_ID "p3-r1"
++#endif
+ #ifdef DEBUG
+             nvvdd_refresh();
+-            printf("clk=%u MHz  nvvdd=%.4f V  sample_ns=%.1f  last reset: %s  fw=lab-psr1-push3-debug\n",
++            printf("clk=%u MHz  nvvdd=%.4f V  sample_ns=%.1f  last reset: %s  fw=lab-psr1-push3-debug  board=" FW_BOARD_ID "  build=" FW_BUILD_ID "\n",
+                    clock_get_hz(clk_sys) / 1000000,
+                    nvvdd_v, sample_ns, reset_note);
+ #else
+-            printf("clk=%u MHz  last reset: %s  fw=lab-psr1-push3\n",
++            printf("clk=%u MHz  last reset: %s  fw=lab-psr1-push3  board=" FW_BOARD_ID "  build=" FW_BUILD_ID "\n",
+                    clock_get_hz(clk_sys) / 1000000, reset_note);
+ #endif
+         }
+-- 
+2.43.0
+

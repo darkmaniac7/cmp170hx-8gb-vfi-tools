@@ -612,7 +612,7 @@ def cmd_verify(a, log=print) -> int:
         return RC_FAULT
     ext_bad = []
     if "sys_pipe" in plan["groups"]:
-        tgt = (post["regs"]["OPT_SYS_PIPE_DEFECTIVE"] | res["final"]["gpc_disable"]) & 0xFF
+        tgt = post["regs"]["OPT_SYS_PIPE_DEFECTIVE"] & 0xFF
         for rname in ("OPT_SYS_PIPE_DISABLE", "OPT_SYS_PIPE_STATUS"):
             if post["regs"][rname] != tgt:
                 ext_bad.append("%s %#x != target %#x" % (rname, post["regs"][rname], tgt))

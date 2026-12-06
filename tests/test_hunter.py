@@ -472,6 +472,20 @@ class RunDriverTest(unittest.TestCase):
         self.assertEqual(calls, [])
         self.assertIn("boot 1 (if nothing tips)", out)
 
+    def test_controller_log_is_visible_before_launcher_returns(self):
+        plan = self.plan("init", "--depths", "450")
+        with open(self.bootrun, "w") as f:
+            f.write('#!/bin/bash\necho "cycle (manual): clean shutdown 01:02:03"\n'
+                    'for _ in {1..50}; do\n'
+                    '  if grep -q "clean shutdown" "${BOOTRUN_LOG%.log}.out" 2>/dev/null; then\n'
+                    '    echo "request visible during cycle" >&2; exit 1\n'
+                    '  fi\n'
+                    '  sleep 0.02\n'
+                    'done\nexit 1\n')
+        self.drive(plan, [], "--execute")
+        with open(os.path.join(self.tmp, "logs", "boot-01.out")) as stream:
+            self.assertIn("request visible during cycle", stream.read())
+
     def test_boots_carry_the_plan_env_no_hook_and_a_power_cycle(self):
         plan = self.plan("init", "--depths", "450,425")
         rc, out, calls = self.drive(plan, [DONE, DONE], "--execute")

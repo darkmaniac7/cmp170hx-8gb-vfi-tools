@@ -35,7 +35,7 @@ boot; the seventh sits in one marginal slot where the guard keeps Gen4 off, and 
 
 > **Burning FF records is permanent and can brick a card.** `cimp hunt` and `tools/fuseplan/` only glitch, read or
 > compute plans (`cimp hunt` never burns, `NO_ON_HOLD=1`). The burner core (`tools/burn/vfi_burn.py`, wrapped by
-> `./cimp burn` and `./cimp start`) is arm-checked and partial-burn verified on silicon; only a person at an interactive
+> `./cimp burn` and `./cimp start`) is verified end-to-end on silicon across Green, Yellow, and Red native A100 tiers; only a person at an interactive
 > terminal can run it. No per-card plan is included: compute every plan from your own card's cold read. Earlier cards
 > in November 2026 were burned with [cmp170hx-ffcalc](https://cmp.wiki/wiki/Cmp170hx-ffcalc)
 > (sayhellotojungle/cmp170hx-ffcalc) with the fixes listed on that wiki page. You probe a powered board with needles
@@ -501,7 +501,7 @@ no park, no power cycle, no more reads unless you mean them. A power cycle throw
 an unlock: nothing is permanent until a record is burned, and only a cold boot verifies one.
 
 The burn decision and execution stay with a person at an interactive terminal. The burner core (`tools/burn/vfi_burn.py`,
-wrapped by `./cimp burn` and Stage 6 of `./cimp start`) is arm-checked and partial-burn verified on silicon; only a
+wrapped by `./cimp burn` and Stage 6 of `./cimp start`) is verified end-to-end on silicon across Green, Yellow, and Red native A100 tiers; only a
 person at an interactive terminal can run it (`cimp hunt` never burns, `NO_ON_HOLD=1`). See the stage-by-stage flow in
 [`CIMP.md`](CIMP.md#start-all-in-one-single-screen-terminal-ui) or use your own reviewed tool. What the burn sequence
 checks and writes (matching the lab's burn flow on the

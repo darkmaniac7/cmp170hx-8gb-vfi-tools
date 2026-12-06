@@ -8,7 +8,7 @@ each value from a card's own read, and check a plan before anything is burned.
 > from your own card's cold read, never from another card's plan or from the examples on this page. Check the plan
 > with a simulator (cmp170hx-ffcalc `sim`, or the [fuse planner](../tools/fuseplan/fuseplan.html)) and have
 > someone else review it. `tools/fuseplan/` and `cimp hunt` never burn (`NO_ON_HOLD=1`); the burner core (`tools/burn/`,
-> wrapped by `./cimp burn` and `./cimp start`) is arm-checked and partial-burn verified on silicon, and only a person at
+> wrapped by `./cimp burn` and `./cimp start`) is verified end-to-end on silicon across Green, Yellow, and Red native A100 tiers, and only a person at
 > an interactive terminal can run it.
 
 Field map and record format: [cmp170hx-ffcalc](https://github.com/sayhellotojungle/cmp170hx-ffcalc) (positions checked
@@ -34,11 +34,12 @@ Community records: [ALLSPARK.md](ALLSPARK.md) (Petri Krohn's A100 conversion gui
 | 80 GB (10 of 12 FBPs) | `FBIO_DISABLE`, `FBPA_DISABLE`, `ROP_L2_DISABLE`, `FBP_DISABLE` | Lab | the 80 GB driver patch ([`driver/fb-geometry-80g.patch`](../driver/fb-geometry-80g.patch)); only cards with exactly 2 FBPs marked defective |
 | PCIe Gen3 and Gen4 | `OPT_DISABLE_GEN3_SPEED`, `PCIE_MAGIC_BITS_D` bit 25, `OPT_PCIE_BOOT_GEN3_DIS`, `OPT_PCIE_BOOT_GEN23_DIS` | Lab | a full cold boot; on the lab's hosts the driver route in [`tools/pcie`](../tools/pcie/README.md) |
 | NVLink | `NVLINK_DISABLE` | Upstream (the fuse reads 0 after the burn), Community (the feature) | a reference clock and bridges; clearing the fuse alone did not give NVLink in the lab's volatile test on a 10 GB card |
-| MIG | `SYS_PIPE_DISABLE` | Upstream (the fuse), Community (the feature: 8-way MIG on the stock 615 driver on one card) | gpu-unlock or cmpunlocker for the rest of the card; not tested by the lab |
-| NVDEC, NVJPG, OFA | `NVDEC_DISABLE` (chain 1 bits 139 to 143) and the NVJPG/OFA pair (chain 1 bits 146 and 371) | Community (5 NVDECs, NVJPG and OFA working on one card); ffcalc plans them only with `--mig` | not tested by the lab |
-| FP and integer speed selects | chain 2 blocks 78 and 79 | Community | not tested by the lab |
-| A100 identity | `PCIE_DEVIDA` (and `DEVIDB` for vGPU) | Community | an A100 VBIOS flashed right after: the card will not POST on the CMP VBIOS with an A100 ID; a board with large (64-bit) BAR support |
-| ECC, row remapper, FP64, vGPU, OpenGL, TTU | column fuses in rows 2 to 49 | Contested | not FF records at all; see [Column fuses](#column-fuses-not-ff-records) |
+| MIG | `SYS_PIPE_DISABLE` | Lab | `OPT_SYS_PIPE_DISABLE` targets `OPT_SYS_PIPE_DEFECTIVE & 0xFF` directly (never OR `GPC_DISABLE`; preserves primary `SYS_PIPE 0` on `GPC 0`-defective dies) |
+| NVDEC, NVJPG, OFA | `NVDEC_DISABLE` (chain 1 bits 139 to 143) and the NVJPG/OFA pair (chain 1 bits 146 and 371) | Lab | defect state unreadable pre-burn; verify functionally after cold boot (`./cimp media test` or Stage 7 `[T]` -> `[K] MEDIA OK`) |
+| FP and integer speed selects | chain 2 blocks 78 and 79 | Lab | cleared in the Red tier (`--speed-select` / Stage 2 `[R]`) before `a100_devid` |
+| A100 identity | `PCIE_DEVIDA` (`0x20B5`) and `DEVIDB` (`0x20F5`) | Lab | flash the signed A100 VBIOS and patch InfoROM right after (`./cimp a100` or Stage 7 `[F]`); host requires 128 GiB 64-bit BAR / ReBAR support |
+| ECC, row remapper, FP64 | column fuses in rows 6, 7, 48, 49 (`OPT_ECC_EN`, `OPT_ROW_REMAPPER_EN`, FP64 undo) | Lab | delta-only Red column opt-ins (`--col-ecc`, `--col-row-remap`, `--col-fp64`, Stage 2 `[R]`); require signed A100 VBIOS + InfoROM `EEN`/`ECC`/`RRL` to activate HW ECC and row remapping; see [Column fuses](#column-fuses-not-ff-records) |
+| vGPU, OpenGL, TTU | column fuses in rows 2, 3, 6, 7, 22, 23 | Community / Contested | not FF records; `col_opengl` is opt-in only and unused on headless GA100/A100; see [Column fuses](#column-fuses-not-ff-records) |
 
 ## How the fuses work
 
@@ -260,13 +261,19 @@ The records on the lab's cards (every other bit of each block kept):
 
 The device ID sits one bit up: DEVIDA bit `k` is block 37 bit `k+1` for `k` 0 to 14, and bit 15 is block 38 bit 0.
 Block 37 bit 0 is not part of DEVIDA: keep it as read (ffcalc puts each ID's bit 15 in bit 0 of the next block, 0 for both the CMP and the A100 ID). The Allspark card's record `0x416A0942` is block 37 data
-`0x416A`; its bit 0 is 0 and `0x416A >> 1` = `0x20B5` (A100 80GB; the guide gives `0x20F1` for A100 40GB). Per that
-guide, set DEVIDA to match the VBIOS you will flash, and DEVIDB only for vGPU, after the flash. With an A100 ID the
-card will not POST on the CMP VBIOS until the A100 VBIOS is flashed (expected, and reachable over the EEPROM path), and
-the host board needs large (64-bit) BAR support or it hangs at POST. Note that block 39 bit 0 is DEVIDB's top bit, in
-the same block as the Gen3 speed bit: a block 39 record carries both. ffcalc plans the device ID only when asked
-(`--a100`, since 2026-11-24, together with the whole `PCIE_MAGIC_BITS_D` word); its authors list that route as a
-community one they have not reproduced. The lab has not changed a device ID.
+`0x416A`; its bit 0 is 0 and `0x416A >> 1` = `0x20B5` (A100 80GB; the guide gives `0x20F1` for A100 40GB).
+
+**Hardware strap selection (P1001-B02 SKU200 schematic p. 15).** `STRAP3`, `STRAP4`, and `STRAP5` are tri-level straps
+wired to pull-ups (`R994`, `R1000`, `R240`) and pull-downs (`R993`, `R999`, `R241`). The stock `LLL` population sets
+`DEVID_SEL=0`, so the card always boots using `PCIE_DEVIDA` (`0x8204D8`). `PCIE_DEVIDB` (`0x82056C`) is used for
+SR-IOV/vGPU virtual function identity or when moving `R241` to `R240` (`DEVID_SEL=1`). Because `DEVIDA` alone controls
+normal boot under stock straps, it is safe to burn both `DEVIDA` (`0x20B5`) and `DEVIDB` (`0x20F5`) in one pass before
+flashing the A100 VBIOS (or burn `DEVIDA` alone with `--no-devidb` to save one FF row; `DEVIDA` bit 15 is already 0).
+
+With an A100 ID the card will not POST on the CMP VBIOS until the A100 VBIOS is flashed (expected, and reachable over
+the EEPROM path or nvflash recovery mode), and the host board needs large (64-bit) BAR support (Above 4G Decoding) or
+it hangs at POST. Note that block 39 bit 0 is DEVIDB's top bit, in the same block as the Gen3 speed bit: a block 39
+record carries both.
 
 ## Other FF fields (Community)
 
@@ -302,8 +309,14 @@ hardware decode; OFA API 5.0. The two single bits map onto NVJPG and OFA as a pa
 - **Those words are that card's blocks.** Its block 8 held only the NVDEC bits (its GPC and FBPA bits there were 0),
   so `0x00000201` cleared everything. On the lab's cards block 8 also carries GPC and FBPA bits: that word would
   switch them on. Build block 8 and block 23 from your own replay, keeping the GPC, FBPA and NVLink bits as planned.
-- **Targets.** `SYS_PIPE_DISABLE` targets its defective word (`0x8203AC`) ORed with the final `GPC_DISABLE` mask so
-  pipes belonging to defective GPCs stay disabled. For NVDEC, NVJPG and OFA, there is no pre-burn hardware defect
+- **Targets (`OPT_SYS_PIPE_DISABLE` `GPC 0` silicon rule).** `SYS_PIPE_DISABLE` (`0x8203A4`) targets
+  `OPT_SYS_PIPE_DEFECTIVE` (`0x8203AC`) directly. **Never OR `GPC_DISABLE` into `SYS_PIPE_DISABLE`:** primary
+  `SYS_PIPE 0` (bit 0) is required for GA100 GFW initialization and must stay enabled unless bit 0 is explicitly marked
+  defective in `OPT_SYS_PIPE_DEFECTIVE`. On a `GPC 0`-defective die (`GPC_DEFECTIVE=0x01`,
+  `OPT_SYS_PIPE_DEFECTIVE=0x80`), ORing `GPC_DISABLE` produces `0x81` (disabling `SYS_PIPE 0`), which halts GA100 GFW
+  at `progress 0x01`; recovery is a single chain 1 block 23 row clearing bit 0 (`0x81 -> 0x80`). Both `ffcheck.py` and
+  `fuseplan` target `OPT_SYS_PIPE_DEFECTIVE & 0xFF` directly and refuse any plan that disables `SYS_PIPE 0` when bit 0
+  is not defective. For NVDEC, NVJPG and OFA, there is no pre-burn hardware defect
   register: on stock cards `OPT_*_DISABLE` is all ones, so `OPT_*_STATUS == OPT_*_DISABLE` is a consistency check only
   and does not prove the engines are defect-free. Determine the keep-off mask for NVDEC (`0..0x1F`) and the NVJPG/OFA
   pair (`0` or `1`) with a volatile functional sweep before burning, and verify engine output functionally afterwards.
@@ -320,8 +333,9 @@ reference. In the lab's volatile test on a 10 GB card, `NVLINK_DISABLE` = 0 left
 
 These options are set straight from rows near the start of the array. An FF record cannot reach them. The Allspark
 guide describes each as an enable bit with a paired undo bit: burning the undo bit (0 to 1) forces the option back to 0,
-so a column burn cannot be taken back by burning more. The table gives the bit that guide burns for each option (rows
-come in redundant pairs); none of them is verified by the lab:
+so a column burn cannot be taken back by burning more. The table gives the bit burned for each option (rows
+come in redundant pairs); `OPT_ECC_EN`, `OPT_ROW_REMAPPER_EN`, and FP64 full rate are lab-verified on native A100
+conversions:
 
 | Option | Rows, bit the guide burns (Allspark) |
 |---|---|
@@ -337,9 +351,14 @@ already 1 on two cards, so that "the only state reachable by burning more bits i
 a plan that burned `ECC_EN_CONTROL`: "Never do this". IFF writes to ECC are reset by FWSEC at startup (Zagitta). In
 the lab's volatile test on a 10 GB card `OPT_ECC_EN` = 1 applied in hardware but ECC mode stayed N/A: the fuse alone
 did not turn ECC on. Members report ECC through software (cmpunlocker or gpu-unlock). Read your own rows 2 to 7 and 48 and 49 and the wiki's
-[ECC](https://cmp.wiki/wiki/ECC) page before you consider any column burn. The lab has burned none. CiMP shows these
-bits read-only (`cimp plan --inspect-only --all-fuses` and a RED line in Stage 2), with the raw words of rows 6, 7, 48
-and 49; it never offers or plans a column burn.
+[ECC](https://cmp.wiki/wiki/ECC) page before burning any column fuse. On native A100 conversions (`0x20B5` + signed
+A100 VBIOS + InfoROM `EEN`/`ECC`/`RRL`), burning `OPT_ECC_EN` (rows 6/7 bit 28), `OPT_ROW_REMAPPER_EN` (rows 48/49
+bit 5), and FP64 undo (rows 6/7 bit 27) is lab-verified and enables hardware HBM2e SEC-DED ECC plus Hardware Row
+Remapper (`Xid 63` self-healing) under unmodified `nvidia-open`. CiMP supports opt-in delta-only column writes for
+`col_ecc`, `col_row_remap`, `col_fp64`, and `col_opengl` via CLI (`--col-ecc`, `--col-row-remap`, `--col-fp64`,
+`--col-opengl`) and Stage 2 `[R]` Red unlock (requiring Green Core completion first, and never touching
+`ECC_EN_CONTROL` bit 29). Column fuses alone without an A100 VBIOS and InfoROM `EEN`/`ECC` do not enable hardware ECC
+under stock CMP VBIOS.
 
 Out of reach by any fuse, per the Allspark guide: 10-bit PCIe tags (no undo bit), NVENC, display and RT cores (not on
 the GA100 die).

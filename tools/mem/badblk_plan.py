@@ -29,7 +29,11 @@ GRAN_MAP = {k: (sz, sh, lbl) for k, sz, sh, lbl in GRANULARITIES}
 
 PAGE_SIZE_64K = 64 * 1024
 FENCEABLE_VERDICTS = frozenset({"FIXED_SINGLE_BIT", "FIXED_CLUSTERED"})
-MAX_SAFE_RETIRE_PAGES_64K = 1024
+# GA100 open kernel module hard cap: kmemsysGetMaximumBlacklistPages_GA100() returns
+# NV2080_CTRL_FB_DYNAMIC_BLACKLIST_MAX_PAGES (512). Returning > 512 triggers NV_ERR_BUFFER_TOO_SMALL
+# and causes memmgrGetBlackListPagesForHeap_GM107() to silently drop the entire blacklist.
+GA100_DRIVER_MAX_BLACKLIST_PAGES = 512
+MAX_SAFE_RETIRE_PAGES_64K = 256
 MAX_VRAM_GIB = 1024.0
 
 # Regexes covering memtest_vulkan (v0.5/v0.6) and cuda_memtest error formats.
@@ -45,13 +49,76 @@ R_EXP_ACT = re.compile(
     r"expected\s*[:=]?\s*(0x[0-9a-fA-F]+).*?(?:actual|got|read)\s*[:=]?\s*(0x[0-9a-fA-F]+)", re.I
 )
 R_BIT_TOG = re.compile(r"\b(\d+)\s+bits?\s+(?:toggled|flipped|err(?:or)?s?)\b", re.I)
-R_ITER = re.compile(r"\b(?:iteration|iter)\s*#?\s*(\d+)\b", re.I)
+R_ITER = re.compile(
+    r"(?:\b(?:iteration|iter)\s*[:=#]?\s*(\d+)\b|\b(\d+)\s+iteration\.?\b)",
+    re.I,
+)
+R_VALUES_RANGE = re.compile(r"^\s*values?\s+range\s*:", re.I)
+R_STATS_ROW = re.compile(r"^(\s*(?:SinglIdx|TogglCnt|1sInValu|0x1\?))\s*(.*)$")
 R_MODE = re.compile(r"\b(INITIAL_READ|NEXT_RE_READ)\b")
 R_PLAIN_HEX = re.compile(r"^\s*(0x[0-9a-fA-F]{4,16})\s*$")
 R_SINGLE_BIT_TAG = re.compile(r"\bSINGLE[_\s-]?BIT\b", re.I)
 R_MULTI_BIT_TAG = re.compile(r"\bMULTI[_\s-]?BIT\b", re.I)
-R_PASS_LINE = re.compile(r"Standard 5-minute test PASSed|passed with 0 errors", re.I)
+R_PASS_LINE = re.compile(
+    r"(?:Standard\s+5-minute\s+test\s+PASSed\b|\bpassed\s+with\s+0\s+errors?\b)",
+    re.I,
+)
+R_ZERO_ERROR_PHRASE = re.compile(r"\b0\s+errors?\b|\berrors?\s*[:=]\s*0\b|\bno\s+(?:any\s+)?errors?\b", re.I)
 R_FAIL_LINE = re.compile(r"\bFAIL(?:ed|ED)?\b|ERROR|Errors address range|SINGLE_BIT", re.I)
+R_DIE_ID = re.compile(r"^[0-9a-fA-F]{16,64}$")
+R_DRIVER_LOAD = re.compile(r"loading\s+NVIDIA\s+UNIX\b.*?Kernel\s+Module\s+(?:for\s+\S+\s+)?([0-9]+\.[0-9]+(?:\.[0-9]+)*)", re.I)
+R_DRIVER_VER_LINE = re.compile(r"(?:Driver\s+Version|driver_version)\s*[:=]\s*([0-9]+\.[0-9]+(?:\.[0-9]+)*)", re.I)
+R_ECC_MODE_LINE = re.compile(r"(?:ecc\.mode\.current|ECC\s+Mode(?:\s*\(Current\))?)\s*[:=]\s*\[?\s*(Enabled|Disabled|ON|OFF|N/A)\s*\]?", re.I)
+R_HBM_BLACKLIST_LINE = re.compile(r"\bHBM_BLACKLIST\b(?P<mid>.*?)\bretired\s+(?P<cnt>\d+)\s+64\s*KiB\s+page", re.I)
+R_INLINE_BDF = re.compile(r"(?<![0-9a-fA-F:])(?:[0-9a-fA-F]{4,8}:)?[0-9a-fA-F]{2}:[0-9a-fA-F]{2}\.[0-7]\b")
+R_INLINE_UUID = re.compile(
+    r"\bGPU-[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b",
+    re.I,
+)
+R_INLINE_GPU_IDX = re.compile(r"\bGPU(\d+)\b")
+R_GPU_SECTION_HDR = re.compile(
+    r"^\s*GPU\s+(?:(\d+)\s*:|([0-9a-fA-F]{4,8}:[0-9a-fA-F]{2}:[0-9a-fA-F]{2}\.[0-7]))\b",
+    re.I,
+)
+R_HW_REMAP_CORR = re.compile(
+    r"\b(?:remapped_rows\.correctable|Correctable\s+Error\s+Remapped\s+Rows?)\s*[:=]\s*(\d+)\b",
+    re.I,
+)
+R_HW_REMAP_UNCORR = re.compile(
+    r"\b(?:remapped_rows\.uncorrectable|Uncorrectable\s+Error\s+Remapped\s+Rows?)\s*[:=]\s*(\d+)\b",
+    re.I,
+)
+R_HW_REMAP_PEND = re.compile(
+    r"\b(?:remapped_rows\.pending|Remapping\s+Pending)\s*[:=]\s*(Yes|No|true|false|1|0)\b",
+    re.I,
+)
+R_HW_REMAP_FAIL = re.compile(
+    r"\b(?:remapped_rows\.failure|Remapping\s+Failure\s+Occurred)\s*[:=]\s*(Yes|No|true|false|1|0)\b",
+    re.I,
+)
+R_NSMI_UUID_LINE = re.compile(r"^\s*GPU\s+UUID\s*:\s*(GPU-[0-9a-fA-F-]+)\s*$", re.I)
+R_NSMI_CURRENT_ECC = re.compile(r"^\s*Current\s*:\s*\[?\s*(Enabled|Disabled|ON|OFF|N/A)\s*\]?\s*$", re.I)
+R_NSMI_REMAP_CORR_SUB = re.compile(r"^\s*Correctable\s+Error\s*:\s*(\d+)\s*$", re.I)
+R_NSMI_REMAP_UNCORR_SUB = re.compile(r"^\s*Uncorrectable\s+Error\s*:\s*(\d+)\s*$", re.I)
+R_NSMI_REMAP_PEND_SUB = re.compile(r"^\s*Pending\s*:\s*(Yes|No|true|false|1|0)\s*$", re.I)
+R_NSMI_ECC_ERRORS_HDR = re.compile(r"^\s*ECC\s+Errors\s*$", re.I)
+MEM_RECEIPT_SCHEMA = "cimp.mem.receipt.v1"
+KNOWN_VERDICTS = frozenset({
+    "CLEAN",
+    "INSUFFICIENT_EVIDENCE",
+    "NO_ADDRESSES_PARSED",
+    "FIXED_SINGLE_BIT",
+    "FIXED_CLUSTERED",
+    "FIXED_MULTI_BIT",
+    "WIDESPREAD_OR_SCATTERED",
+    "OUT_OF_VRAM_BOUNDS",
+})
+KNOWN_ADDRESS_SPACES = frozenset({
+    "vulkan_buffer_offset",
+    "physical",
+    "physical_mapped",
+    "mapping_failed",
+})
 
 # HBM_DIAG trace lines emitted by instrumented memdescFillPages().
 R_HBM_DIAG = re.compile(r"\bHBM_DIAG\s+(map|break)\b(.*)$")
@@ -59,7 +126,12 @@ R_KV_TOKEN = re.compile(r"\b([a-zA-Z_]+)=([^\s,;]+)")
 
 # Strict PCI BDF patterns: DDDD:BB:DD.F or BB:DD.F (device 0x00..0x1f, func 0..7).
 R_BDF_FULL = re.compile(r"^([0-9a-fA-F]{4}):([0-9a-fA-F]{2}):([0-9a-fA-F]{2})\.([0-7])$")
+R_BDF_NVIDIA8 = re.compile(r"^0000([0-9a-fA-F]{4}):([0-9a-fA-F]{2}):([0-9a-fA-F]{2})\.([0-7])$")
 R_BDF_SHORT = re.compile(r"^([0-9a-fA-F]{2}):([0-9a-fA-F]{2})\.([0-7])$")
+R_GPU_UUID = re.compile(
+    r"^(?:GPU-)?([0-9a-fA-F]{8})-([0-9a-fA-F]{4})-([0-9a-fA-F]{4})-([0-9a-fA-F]{4})-([0-9a-fA-F]{12})$",
+    re.I,
+)
 
 
 def parse_u64(s: str) -> int:
@@ -110,11 +182,11 @@ def _parse_vram_gib_arg(raw: str) -> float:
 
 
 def parse_bdf(raw: str) -> dict:
-    """Strictly validate and normalize a PCI BDF (DDDD:BB:DD.F or BB:DD.F)."""
+    """Strictly validate and normalize a PCI BDF (DDDD:BB:DD.F, 0000DDDD:BB:DD.F, or BB:DD.F)."""
     if not isinstance(raw, str):
         raise ValueError("PCI BDF must be a string")
     s = raw.strip()
-    mf = R_BDF_FULL.fullmatch(s)
+    mf = R_BDF_FULL.fullmatch(s) or R_BDF_NVIDIA8.fullmatch(s)
     if mf:
         dom = int(mf.group(1), 16)
         bus = int(mf.group(2), 16)
@@ -124,7 +196,7 @@ def parse_bdf(raw: str) -> dict:
         ms = R_BDF_SHORT.fullmatch(s)
         if not ms:
             raise ValueError(
-                "invalid PCI BDF %r (expected DDDD:BB:DD.F or BB:DD.F, e.g. 0000:41:00.0)" % raw
+                "invalid PCI BDF %r (expected DDDD:BB:DD.F, 0000DDDD:BB:DD.F, or BB:DD.F, e.g. 0000:41:00.0)" % raw
             )
         dom = 0
         bus = int(ms.group(1), 16)
@@ -142,6 +214,335 @@ def parse_bdf(raw: str) -> dict:
         "bus": bus,
         "device": dev,
         "function": fn,
+    }
+
+
+def parse_gpu_uuid(raw: str) -> dict:
+    """Strictly validate and normalize an NVIDIA GPU UUID (GPU-xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx)."""
+    if not isinstance(raw, str):
+        raise ValueError("GPU UUID must be a string, got %r" % (raw,))
+    tok = raw.strip()
+    m = R_GPU_UUID.fullmatch(tok)
+    if not m:
+        raise ValueError(
+            "invalid GPU UUID %r (expected GPU-xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx from "
+            "`nvidia-smi --query-gpu=uuid --format=csv,noheader`)"
+            % (raw,)
+        )
+    parts = [g.lower() for g in m.groups()]
+    hex32 = "".join(parts)
+    if hex32 == "0" * 32:
+        raise ValueError("invalid all-zero GPU UUID %r" % (raw,))
+    canonical = "GPU-" + "-".join(parts)
+    raw_bytes = [int(hex32[i:i + 2], 16) for i in range(0, 32, 2)]
+    return {
+        "canonical": canonical,
+        "hex32": hex32,
+        "bytes": raw_bytes,
+        "slug": "uuid-%s" % hex32[:12],
+    }
+
+
+def parse_die_id(raw: str) -> str:
+    """Validate and normalize a CiMP canonical die_id_sha256 hex digest (16-64 hex chars)."""
+    if not isinstance(raw, str) or not raw.strip():
+        raise ValueError("die ID must be a 16-64 character hex string")
+    tok = raw.strip().lower()
+    if not R_DIE_ID.fullmatch(tok):
+        raise ValueError("invalid die ID %r (expected 16-64 hex chars)" % (raw,))
+    return tok
+
+
+def normalize_ecc_mode(raw: str | None) -> str | None:
+    if raw is None:
+        return None
+    tok = str(raw).strip().upper()
+    if not tok:
+        return None
+    if tok in ("ON", "ENABLED", "1", "TRUE"):
+        return "ON"
+    if tok in ("OFF", "DISABLED", "0", "FALSE"):
+        return "OFF"
+    if tok in ("N/A", "NA", "[N/A]"):
+        return "N/A"
+    if tok == "UNKNOWN":
+        return "UNKNOWN"
+    raise ValueError("invalid ECC mode %r (expected ON, OFF, N/A, or UNKNOWN)" % (raw,))
+
+
+def _parse_bool_flag(raw: str | bool | None) -> bool | None:
+    if raw is None:
+        return None
+    if isinstance(raw, bool):
+        return raw
+    tok = str(raw).strip().lower()
+    if tok in ("yes", "true", "1", "on"):
+        return True
+    if tok in ("no", "false", "0", "off"):
+        return False
+    raise ValueError("invalid boolean value %r (expected yes/no)" % (raw,))
+
+
+def _parse_inline_bdf_canonical(raw_b: str) -> str | None:
+    try:
+        return parse_bdf(raw_b.strip())["canonical"]
+    except ValueError:
+        return None
+
+
+def _line_gpu_identity(ln: str) -> tuple[str | None, str | None, str | None]:
+    line_bdf = None
+    m_b = R_INLINE_BDF.search(ln)
+    if m_b:
+        line_bdf = _parse_inline_bdf_canonical(m_b.group(0))
+    line_uuid = None
+    m_u = R_INLINE_UUID.search(ln)
+    if m_u:
+        try:
+            line_uuid = parse_gpu_uuid(m_u.group(0))["canonical"]
+        except ValueError:
+            line_uuid = None
+    m_gi = R_INLINE_GPU_IDX.search(ln)
+    gidx = ("GPU" + m_gi.group(1)) if m_gi else None
+    return line_bdf, line_uuid, gidx
+
+
+def _select_target_entry(
+    entries: list[dict],
+    *,
+    want_uuid: str | None,
+    want_bdf: str | None,
+    multi_gpu_present: bool,
+):
+    """Select the latest card-specific entry for the target GPU, excluding conflicting hardware IDs."""
+    if not entries:
+        return None
+
+    # Rule 1: NEVER attribute a record that explicitly names a different hardware ID (UUID or PCI BDF).
+    compatible: list[dict] = []
+    for e in entries:
+        if want_uuid and e["uuid"] and e["uuid"] != want_uuid:
+            continue
+        if want_bdf and e["bdf"] and e["bdf"] != want_bdf:
+            continue
+        compatible.append(e)
+
+    if not compatible:
+        return None
+
+    distinct_all: set[str] = set()
+    for e in entries:
+        k = e["uuid"] or e["bdf"] or e["gpu_idx"]
+        if k is not None:
+            distinct_all.add(k)
+    is_multi = multi_gpu_present or (len(distinct_all) > 1)
+
+    if want_uuid:
+        uuid_hits = [e for e in compatible if e["uuid"] == want_uuid]
+        if uuid_hits:
+            return uuid_hits[-1]["value"]
+        if want_bdf:
+            bdf_hits = [e for e in compatible if e["bdf"] == want_bdf]
+            if bdf_hits:
+                return bdf_hits[-1]["value"]
+        if (not is_multi) and all(e["uuid"] is None and e["bdf"] is None for e in compatible):
+            return compatible[-1]["value"]
+        return None
+
+    if want_bdf:
+        bdf_hits = [e for e in compatible if e["bdf"] == want_bdf]
+        if bdf_hits:
+            return bdf_hits[-1]["value"]
+        if (not is_multi) and all(e["bdf"] is None for e in compatible):
+            return compatible[-1]["value"]
+        return None
+
+    if is_multi:
+        return None
+    return compatible[-1]["value"]
+
+
+def extract_runtime_context(
+    lines: list[str],
+    *,
+    target_bdf: str | None = None,
+    target_gpu_uuid: str | None = None,
+) -> dict:
+    """Extract host driver build plus target-attributed ECC mode, HBM_BLACKLIST count, and HW remapper counters."""
+    want_bdf = parse_bdf(target_bdf)["canonical"] if target_bdf else None
+    want_uuid = parse_gpu_uuid(target_gpu_uuid)["canonical"] if target_gpu_uuid else None
+
+    driver_build = None
+    ecc_entries: list[dict] = []
+    bl_entries: list[dict] = []
+    corr_entries: list[dict] = []
+    uncorr_entries: list[dict] = []
+    pend_entries: list[dict] = []
+    fail_entries: list[dict] = []
+
+    seen_gpu_idxs: set[str] = set()
+    seen_gpu_bdfs: set[str] = set()
+    seen_gpu_uuids: set[str] = set()
+
+    sec_bdf: str | None = None
+    sec_uuid: str | None = None
+    sec_idx: str | None = None
+    sec_sub: str = ""
+    sec_sub_indent: int = -1
+
+    for raw in lines:
+        ln = raw.strip()
+        if not ln:
+            sec_bdf = sec_uuid = sec_idx = None
+            sec_sub = ""
+            sec_sub_indent = -1
+            continue
+
+        indent = len(raw) - len(raw.lstrip(" \t"))
+        # Track multi-line `nvidia-smi -q` GPU section headers (e.g. `GPU 00000000:0C:00.0` or `GPU 0: ...`)
+        m_hdr = R_GPU_SECTION_HDR.match(raw)
+        if m_hdr:
+            sec_idx = ("GPU" + m_hdr.group(1)) if m_hdr.group(1) else None
+            sec_bdf = _parse_inline_bdf_canonical(m_hdr.group(2)) if m_hdr.group(2) else None
+            _, hdr_u, _ = _line_gpu_identity(ln)
+            sec_uuid = hdr_u
+            sec_sub = ""
+            sec_sub_indent = -1
+        elif indent == 0:
+            sec_bdf = sec_uuid = sec_idx = None
+            sec_sub = ""
+            sec_sub_indent = -1
+        else:
+            if sec_sub_indent >= 0 and indent <= sec_sub_indent:
+                sec_sub = ""
+                sec_sub_indent = -1
+            if ":" not in ln and (sec_bdf or sec_uuid or sec_idx):
+                sec_sub = ln.lower()
+                sec_sub_indent = indent
+
+        line_bdf, line_uuid, line_idx = _line_gpu_identity(ln)
+        if indent > 0 and (sec_bdf or sec_idx):
+            m_su = R_NSMI_UUID_LINE.match(raw)
+            if m_su:
+                try:
+                    sec_uuid = parse_gpu_uuid(m_su.group(1))["canonical"]
+                except ValueError:
+                    pass
+        if line_idx:
+            seen_gpu_idxs.add(line_idx)
+        if line_bdf:
+            seen_gpu_bdfs.add(line_bdf)
+        if line_uuid:
+            seen_gpu_uuids.add(line_uuid)
+
+        # Line-local identity overrides section header; fall back to section header only when line is indented
+        is_indented = indent > 0
+        eff_bdf = line_bdf or (sec_bdf if is_indented else None)
+        eff_uuid = line_uuid or (sec_uuid if is_indented else None)
+        eff_idx = line_idx or (sec_idx if is_indented else None)
+
+        m_drv = R_DRIVER_LOAD.search(ln) or R_DRIVER_VER_LINE.search(ln)
+        if m_drv:
+            driver_build = m_drv.group(1)
+        m_ecc = R_ECC_MODE_LINE.search(ln)
+        if m_ecc:
+            try:
+                ecc_entries.append({
+                    "value": normalize_ecc_mode(m_ecc.group(1)),
+                    "bdf": eff_bdf, "uuid": eff_uuid, "gpu_idx": eff_idx,
+                })
+            except ValueError:
+                pass
+        elif sec_sub == "ecc mode" and indent > sec_sub_indent:
+            m_ce = R_NSMI_CURRENT_ECC.match(raw)
+            if m_ce:
+                try:
+                    ecc_entries.append({
+                        "value": normalize_ecc_mode(m_ce.group(1)),
+                        "bdf": eff_bdf, "uuid": eff_uuid, "gpu_idx": eff_idx,
+                    })
+                except ValueError:
+                    pass
+        elif sec_sub == "remapped rows" and indent > sec_sub_indent:
+            m_rc = R_NSMI_REMAP_CORR_SUB.match(raw)
+            if m_rc:
+                corr_entries.append({
+                    "value": int(m_rc.group(1)),
+                    "bdf": eff_bdf, "uuid": eff_uuid, "gpu_idx": eff_idx,
+                })
+            m_ru = R_NSMI_REMAP_UNCORR_SUB.match(raw)
+            if m_ru:
+                uncorr_entries.append({
+                    "value": int(m_ru.group(1)),
+                    "bdf": eff_bdf, "uuid": eff_uuid, "gpu_idx": eff_idx,
+                })
+            m_rp = R_NSMI_REMAP_PEND_SUB.match(raw)
+            if m_rp:
+                try:
+                    pend_entries.append({
+                        "value": _parse_bool_flag(m_rp.group(1)),
+                        "bdf": eff_bdf, "uuid": eff_uuid, "gpu_idx": eff_idx,
+                    })
+                except ValueError:
+                    pass
+        m_bl = R_HBM_BLACKLIST_LINE.search(ln)
+        if m_bl:
+            # Prefer identity inside the HBM_BLACKLIST span, falling back to line-level BDF/UUID/GPU index
+            mid = m_bl.group("mid") or ""
+            mid_bdf, mid_uuid, _ = _line_gpu_identity(mid)
+            bl_entries.append({
+                "value": int(m_bl.group("cnt")),
+                "bdf": mid_bdf or eff_bdf,
+                "uuid": mid_uuid or eff_uuid,
+                "gpu_idx": eff_idx,
+            })
+        m_hc = R_HW_REMAP_CORR.search(ln)
+        if m_hc:
+            corr_entries.append({
+                "value": int(m_hc.group(1)),
+                "bdf": eff_bdf, "uuid": eff_uuid, "gpu_idx": eff_idx,
+            })
+        m_hu = R_HW_REMAP_UNCORR.search(ln)
+        if m_hu:
+            uncorr_entries.append({
+                "value": int(m_hu.group(1)),
+                "bdf": eff_bdf, "uuid": eff_uuid, "gpu_idx": eff_idx,
+            })
+        m_hp = R_HW_REMAP_PEND.search(ln)
+        if m_hp:
+            try:
+                pend_entries.append({
+                    "value": _parse_bool_flag(m_hp.group(1)),
+                    "bdf": eff_bdf, "uuid": eff_uuid, "gpu_idx": eff_idx,
+                })
+            except ValueError:
+                pass
+        m_hf = R_HW_REMAP_FAIL.search(ln)
+        if m_hf:
+            try:
+                fail_entries.append({
+                    "value": _parse_bool_flag(m_hf.group(1)),
+                    "bdf": eff_bdf, "uuid": eff_uuid, "gpu_idx": eff_idx,
+                })
+            except ValueError:
+                pass
+
+    multi_gpu_present = (
+        (len(seen_gpu_idxs) > 1)
+        or (len(seen_gpu_bdfs) > 1)
+        or (len(seen_gpu_uuids) > 1)
+    )
+    sel_kw = dict(want_uuid=want_uuid, want_bdf=want_bdf, multi_gpu_present=multi_gpu_present)
+    return {
+        "ecc_mode": _select_target_entry(ecc_entries, **sel_kw),
+        "driver_build": driver_build,
+        "driver_retired_pages_64k": _select_target_entry(bl_entries, **sel_kw),
+        "hw_remapped_rows": {
+            "correctable": _select_target_entry(corr_entries, **sel_kw),
+            "uncorrectable": _select_target_entry(uncorr_entries, **sel_kw),
+            "pending": _select_target_entry(pend_entries, **sel_kw),
+            "failure_occurred": _select_target_entry(fail_entries, **sel_kw),
+        },
     }
 
 
@@ -171,6 +572,27 @@ def _bit_positions(mask: int) -> list[int]:
     return pos
 
 
+def _stats_table_header_cols(raw: str) -> list[tuple[int, int]] | None:
+    """Return [(char_end_pos, nibble_val), ...] for a memtest_vulkan 0x0..0xF stats header."""
+    matches = list(re.finditer(r"0x([0-9a-fA-F])\b", raw))
+    if len(matches) == 16 and [int(m.group(1), 16) for m in matches] == list(range(16)):
+        return [(m.end() - 1, int(m.group(1), 16)) for m in matches]
+    return None
+
+
+def _stats_row_buckets(raw: str, cols: list[tuple[int, int]], start_col: int) -> list[int]:
+    """Map right-aligned positive integer counts in a memtest_vulkan stats row to 0..15 buckets."""
+    found = []
+    for m in re.finditer(r"\b(\d+)\b", raw[start_col:]):
+        if int(m.group(1)) <= 0:
+            continue
+        pos = start_col + m.end() - 1
+        bucket = min(cols, key=lambda c: abs(pos - c[0]))[1]
+        if bucket not in found:
+            found.append(bucket)
+    return found
+
+
 def parse_log_lines(lines: list[str]) -> dict:
     """Extract error events, modes, bit-flip counts and iteration markers from memtest log lines."""
     events = []
@@ -180,21 +602,104 @@ def parse_log_lines(lines: list[str]) -> dict:
     saw_fail = False
     cur_iter = None
     cur_mode = None
+    table_cols = None
+    table_section = None
+    table_toggle_buckets: set[int] = set()
+    nsmi_in_gpu = False
+    nsmi_sub = ""
+    nsmi_sub_indent = -1
 
     for lineno, raw in enumerate(lines, 1):
         ln = raw.strip()
         if not ln or ln.startswith("#"):
+            table_cols = None
+            table_section = None
+            table_toggle_buckets = set()
+            nsmi_in_gpu = False
+            nsmi_sub = ""
+            nsmi_sub_indent = -1
             continue
+        indent = len(raw) - len(raw.lstrip(" \t"))
+        if R_GPU_SECTION_HDR.match(raw):
+            nsmi_in_gpu = True
+            nsmi_sub = ""
+            nsmi_sub_indent = -1
+        elif indent == 0:
+            nsmi_in_gpu = False
+            nsmi_sub = ""
+            nsmi_sub_indent = -1
+        elif nsmi_in_gpu:
+            if nsmi_sub_indent >= 0 and indent <= nsmi_sub_indent:
+                nsmi_sub = ""
+                nsmi_sub_indent = -1
+            if ":" not in ln:
+                nsmi_sub = ln.lower()
+                nsmi_sub_indent = indent
+
         if R_HBM_DIAG.search(ln):
             continue
         if R_PASS_LINE.search(ln):
             saw_pass = True
-        if R_FAIL_LINE.search(ln):
-            saw_fail = True
+
+        # Exempt NVIDIA query headings/counters ONLY inside the matching nvidia-smi -q GPU subsection.
+        is_nsmi_ecc_hdr = bool(nsmi_in_gpu and indent > 0 and R_NSMI_ECC_ERRORS_HDR.match(ln))
+        is_nsmi_remap_ctr = bool(
+            nsmi_in_gpu
+            and nsmi_sub == "remapped rows"
+            and indent > nsmi_sub_indent
+            and (R_NSMI_REMAP_CORR_SUB.match(raw) or R_NSMI_REMAP_UNCORR_SUB.match(raw))
+        )
+        if not (is_nsmi_ecc_hdr or is_nsmi_remap_ctr):
+            ln_fail_check = R_ZERO_ERROR_PHRASE.sub("", ln)
+            ln_fail_check = R_HW_REMAP_UNCORR.sub("", ln_fail_check)
+            ln_fail_check = R_HW_REMAP_CORR.sub("", ln_fail_check)
+            ln_fail_check = R_HW_REMAP_PEND.sub("", ln_fail_check)
+            ln_fail_check = R_HW_REMAP_FAIL.sub("", ln_fail_check)
+            if R_FAIL_LINE.search(ln_fail_check):
+                saw_fail = True
+
+        # Skip memtest_vulkan data payload range lines ("values range: 0x...=0x...") so random
+        # data values are never misparsed as failing VRAM addresses.
+        if R_VALUES_RANGE.search(ln):
+            table_cols = None
+            table_section = None
+            table_toggle_buckets = set()
+            continue
+
+        # Parse memtest_vulkan bit-level stats table (0x0..0xF header + SinglIdx/TogglCnt/0x1? rows)
+        hdr = _stats_table_header_cols(raw)
+        if hdr is not None:
+            table_cols = hdr
+            table_section = None
+            table_toggle_buckets = set()
+            continue
+        if table_cols is not None:
+            ms = R_STATS_ROW.match(raw)
+            if ms and events:
+                lbl = ms.group(1).strip()
+                prefix_end = ms.end(1)
+                if lbl in ("SinglIdx", "TogglCnt", "1sInValu"):
+                    table_section = lbl
+                    offset = 0
+                else:
+                    # "0x1?" continuation row adds +16 to the active section
+                    offset = 16
+                buckets = [offset + b for b in _stats_row_buckets(raw, table_cols, prefix_end)]
+                ev = events[-1]
+                if table_section == "SinglIdx" and buckets:
+                    ev["bit_indices"] = sorted(set(ev.get("bit_indices") or []) | set(buckets))
+                elif table_section == "TogglCnt" and buckets:
+                    table_toggle_buckets.update(buckets)
+                    max_t = max(table_toggle_buckets)
+                    ev["bit_count"] = 1 if (table_toggle_buckets == {1}) else max(2, max_t)
+                continue
+            table_cols = None
+            table_section = None
+            table_toggle_buckets = set()
 
         mi = R_ITER.search(ln)
         if mi:
-            cur_iter = int(mi.group(1))
+            cur_iter = int(mi.group(1) or mi.group(2))
             iterations.append(cur_iter)
         mm = R_MODE.search(ln)
         if mm:
@@ -796,13 +1301,27 @@ def analyze(
         suppress_offset_warn = is_physical
 
     if not orig_events:
-        verdict = "CLEAN" if not parsed["saw_fail"] else "NO_ADDRESSES_PARSED"
-        rec = (
-            "No memory errors found in input."
-            if verdict == "CLEAN"
-            else "Log mentions failure/error but no hex error addresses were parsed; pass --addr 0x... or inspect raw output."
-        )
+        if parsed["saw_fail"]:
+            verdict = "NO_ADDRESSES_PARSED"
+            rec = (
+                "Log mentions failure/error but no hex error addresses were parsed; "
+                "pass --addr 0x... or inspect raw output."
+            )
+        elif parsed["saw_pass"]:
+            verdict = "CLEAN"
+            rec = "Completed memory test passed with zero errors."
+        else:
+            verdict = "INSUFFICIENT_EVIDENCE"
+            rec = (
+                "No error addresses and no completed pass banner were found in input; "
+                "capture a completed memtest run before treating the card as clean."
+            )
         warnings = []
+        if verdict == "INSUFFICIENT_EVIDENCE":
+            warnings.append(
+                "Input is empty or incomplete (no pass completion marker such as "
+                "`Standard 5-minute test PASSed!` or `passed with 0 errors`)."
+            )
         if physical_mapping is not None:
             warnings.extend(physical_mapping.get("errors", []))
             warnings.extend(physical_mapping.get("warnings", []))
@@ -818,6 +1337,8 @@ def analyze(
             "bit_profile": {"single_bit_events": 0, "multi_bit_events": 0, "unknown_bit_events": 0, "bit_indices": []},
             "iterations_seen": len(parsed["iterations"]),
             "max_iteration": max(parsed["iterations"]) if parsed["iterations"] else None,
+            "pass_evidence": bool(parsed["saw_pass"]),
+            "saw_fail": bool(parsed["saw_fail"]),
             "granularities": {k: align_ranges([], sz, sh) for k, sz, sh, _ in GRANULARITIES},
             "warnings": warnings,
             "reminders": _reminders(suppress_offset_warn),
@@ -948,6 +1469,8 @@ def analyze(
         },
         "iterations_seen": len(parsed["iterations"]),
         "max_iteration": max(parsed["iterations"]) if parsed["iterations"] else None,
+        "pass_evidence": bool(parsed["saw_pass"]),
+        "saw_fail": bool(parsed["saw_fail"]),
         "granularities": grans,
         "warnings": warnings,
         "reminders": _reminders(suppress_offset_warn),
@@ -988,6 +1511,17 @@ def run_triage(
     md: str | None = None,
     log_lines: list[str] | None = None,
     diag_lines: list[str] | None = None,
+    die_id_sha256: str | None = None,
+    gpu_uuid: str | None = None,
+    bdf: str | None = None,
+    card_label: str | None = None,
+    ecc_mode: str | None = None,
+    driver_build: str | None = None,
+    driver_retired_pages_64k: int | None = None,
+    hw_remapped_correctable: int | None = None,
+    hw_remapped_uncorrectable: int | None = None,
+    hw_remapped_pending: bool | None = None,
+    hw_remapped_failure: bool | None = None,
 ) -> dict:
     """High-level read-only triage and optional HBM_DIAG physical-mapping helper for CLI and TUI."""
     vram_gib = validate_vram_gib(vram_gib)
@@ -1032,8 +1566,8 @@ def run_triage(
         })
 
     phys_map = None
+    dlines: list[str] = []
     if has_diag:
-        dlines: list[str] = []
         for path in (diag_files or []):
             if path == "-":
                 dlines.extend(sys.stdin.read().splitlines())
@@ -1045,7 +1579,42 @@ def run_triage(
         diag_parsed = parse_hbm_diag_lines(dlines)
         phys_map = map_logical_to_physical(parsed["events"], diag_parsed, md=md)
 
-    return analyze(parsed, vram_gib=vram_gib, is_physical=is_physical, physical_mapping=phys_map)
+    rep = analyze(parsed, vram_gib=vram_gib, is_physical=is_physical, physical_mapping=phys_map)
+    norm_die = parse_die_id(die_id_sha256) if die_id_sha256 else None
+    norm_uuid = parse_gpu_uuid(gpu_uuid)["canonical"] if gpu_uuid else None
+    norm_bdf = parse_bdf(bdf)["canonical"] if bdf else None
+    norm_label = _sanitize_card_label(card_label) if card_label else None
+    rep["card_identity"] = {
+        "die_id_sha256": norm_die,
+        "gpu_uuid": norm_uuid,
+        "bdf": norm_bdf,
+        "card_label": norm_label,
+    }
+
+    ctx = extract_runtime_context(lines + dlines, target_bdf=norm_bdf, target_gpu_uuid=norm_uuid)
+    if ecc_mode is not None:
+        ctx["ecc_mode"] = normalize_ecc_mode(ecc_mode)
+    if driver_build is not None and str(driver_build).strip():
+        ctx["driver_build"] = str(driver_build).strip()
+    if driver_retired_pages_64k is not None:
+        if isinstance(driver_retired_pages_64k, bool) or int(driver_retired_pages_64k) < 0:
+            raise ValueError("driver_retired_pages_64k must be a non-negative integer")
+        ctx["driver_retired_pages_64k"] = int(driver_retired_pages_64k)
+    hw = ctx["hw_remapped_rows"]
+    if hw_remapped_correctable is not None:
+        if isinstance(hw_remapped_correctable, bool) or int(hw_remapped_correctable) < 0:
+            raise ValueError("hw_remapped_correctable must be a non-negative integer")
+        hw["correctable"] = int(hw_remapped_correctable)
+    if hw_remapped_uncorrectable is not None:
+        if isinstance(hw_remapped_uncorrectable, bool) or int(hw_remapped_uncorrectable) < 0:
+            raise ValueError("hw_remapped_uncorrectable must be a non-negative integer")
+        hw["uncorrectable"] = int(hw_remapped_uncorrectable)
+    if hw_remapped_pending is not None:
+        hw["pending"] = _parse_bool_flag(hw_remapped_pending)
+    if hw_remapped_failure is not None:
+        hw["failure_occurred"] = _parse_bool_flag(hw_remapped_failure)
+    rep["runtime_context"] = ctx
+    return rep
 
 
 def render_diag_snippet() -> str:
@@ -1151,18 +1720,185 @@ def _sanitize_card_label(label: str | None) -> str | None:
     return s
 
 
+def _validate_granularity_entry(
+    gk: str,
+    gv: dict,
+    *,
+    source: str = "<report>",
+    event_count: int | None = None,
+    address_span: dict | None = None,
+) -> tuple[dict, list[int]]:
+    """Validate page_bytes, range alignment/bounds/indices/counts, and return normalized entry + exact page start list."""
+    if not isinstance(gv, dict):
+        raise ValueError("invalid granularities[%r] in %s" % (gk, source))
+    up = _require_nonneg_int(gv.get("unique_pages"), "granularities.%s.unique_pages" % gk, source)
+    pb = _require_nonneg_int(gv.get("page_bytes"), "granularities.%s.page_bytes" % gk, source)
+    if gk in GRAN_MAP:
+        want_pb, shift, _ = GRAN_MAP[gk]
+        if pb != want_pb:
+            raise ValueError(
+                "granularities.%s.page_bytes=%d does not match expected %d in %s" % (gk, pb, want_pb, source)
+            )
+    else:
+        if pb <= 0 or (pb & (pb - 1)) != 0:
+            raise ValueError("invalid granularities.%s.page_bytes=%d in %s" % (gk, pb, source))
+        shift = pb.bit_length() - 1
+
+    rngs = gv.get("ranges")
+    if not isinstance(rngs, list):
+        raise ValueError("invalid granularities.%s.ranges in %s" % (gk, source))
+
+    total_pages = 0
+    prev_p1: int | None = None
+    norm_ranges: list[dict] = []
+    page_starts: list[int] = []
+    for idx, r in enumerate(rngs):
+        if not isinstance(r, dict):
+            raise ValueError("invalid range[%d] in granularities.%s in %s" % (idx, gk, source))
+        for rk in ("start", "end_exclusive", "pages", "first_page_index", "last_page_index", "mib"):
+            if rk not in r:
+                raise ValueError("missing %s in granularities.%s.ranges[%d] in %s" % (rk, gk, idx, source))
+        if not isinstance(r["start"], str) or not isinstance(r["end_exclusive"], str):
+            raise ValueError("invalid hex range bounds in granularities.%s.ranges[%d] in %s" % (gk, idx, source))
+        start_addr = parse_u64(r["start"])
+        end_excl = parse_u64(r["end_exclusive"])
+        p0 = _require_nonneg_int(r["first_page_index"], "granularities.%s.ranges[%d].first_page_index" % (gk, idx), source)
+        p1 = _require_nonneg_int(r["last_page_index"], "granularities.%s.ranges[%d].last_page_index" % (gk, idx), source)
+        cnt = _require_nonneg_int(r["pages"], "granularities.%s.ranges[%d].pages" % (gk, idx), source)
+        if isinstance(r["mib"], bool) or not isinstance(r["mib"], (int, float)) or not math.isfinite(float(r["mib"])):
+            raise ValueError("invalid mib in granularities.%s.ranges[%d] in %s" % (gk, idx, source))
+
+        if p1 < p0 or cnt == 0:
+            raise ValueError(
+                "invalid page index interval %d..%d (pages=%d) in granularities.%s.ranges[%d] in %s"
+                % (p0, p1, cnt, gk, idx, source)
+            )
+        if (start_addr & (pb - 1)) != 0 or (end_excl & (pb - 1)) != 0 or end_excl <= start_addr:
+            raise ValueError(
+                "unaligned or invalid address bounds %s..%s for page_bytes=%d in granularities.%s.ranges[%d] in %s"
+                % (r["start"], r["end_exclusive"], pb, gk, idx, source)
+            )
+        if start_addr != (p0 << shift) or end_excl != ((p1 + 1) << shift):
+            raise ValueError(
+                "inconsistent range bounds %s..%s vs page indices %d..%d in granularities.%s.ranges[%d] in %s"
+                % (r["start"], r["end_exclusive"], p0, p1, gk, idx, source)
+            )
+        if cnt != (p1 - p0 + 1) or cnt != ((end_excl - start_addr) >> shift):
+            raise ValueError(
+                "inconsistent page count %d vs index interval %d..%d in granularities.%s.ranges[%d] in %s"
+                % (cnt, p0, p1, gk, idx, source)
+            )
+        if "bytes" in r:
+            rb = _require_nonneg_int(r["bytes"], "granularities.%s.ranges[%d].bytes" % (gk, idx), source)
+            if rb != cnt * pb:
+                raise ValueError(
+                    "inconsistent bytes=%d vs pages*page_bytes=%d in granularities.%s.ranges[%d] in %s"
+                    % (rb, cnt * pb, gk, idx, source)
+                )
+        want_mib = round((cnt * pb) / (1024.0 * 1024.0), 4)
+        if abs(float(r["mib"]) - want_mib) > 1e-3:
+            raise ValueError(
+                "inconsistent mib=%s vs expected %.4f in granularities.%s.ranges[%d] in %s"
+                % (r["mib"], want_mib, gk, idx, source)
+            )
+        if prev_p1 is not None and p0 <= prev_p1:
+            raise ValueError(
+                "overlapping or unsorted page ranges in granularities.%s (prev_last=%d, next_first=%d) in %s"
+                % (gk, prev_p1, p0, source)
+            )
+        prev_p1 = p1
+        total_pages += cnt
+        nr = dict(r)
+        nr["bytes"] = cnt * pb
+        nr["mib"] = want_mib
+        norm_ranges.append(nr)
+        # Only materialize full page list for 64k within the GA100 driver hard cap (never allocate over-limit spans).
+        if gk == "64k" and total_pages <= GA100_DRIVER_MAX_BLACKLIST_PAGES:
+            for p_i in range(p0, p1 + 1):
+                page_starts.append(p_i << shift)
+
+    if up != total_pages:
+        raise ValueError(
+            "granularities.%s.unique_pages=%d does not match summed range pages=%d in %s"
+            % (gk, up, total_pages, source)
+        )
+    if "total_bytes" in gv:
+        tb = _require_nonneg_int(gv["total_bytes"], "granularities.%s.total_bytes" % gk, source)
+        if tb != total_pages * pb:
+            raise ValueError(
+                "granularities.%s.total_bytes=%d does not match unique_pages*page_bytes=%d in %s"
+                % (gk, tb, total_pages * pb, source)
+            )
+    if "total_mib" in gv:
+        tm = gv["total_mib"]
+        if isinstance(tm, bool) or not isinstance(tm, (int, float)) or not math.isfinite(float(tm)):
+            raise ValueError("invalid granularities.%s.total_mib in %s" % (gk, source))
+        want_tmib = round((total_pages * pb) / (1024.0 * 1024.0), 4)
+        if abs(float(tm) - want_tmib) > 1e-3:
+            raise ValueError(
+                "granularities.%s.total_mib=%s does not match expected %.4f in %s" % (gk, tm, want_tmib, source)
+            )
+
+    if event_count is not None:
+        if event_count == 0 and (total_pages != 0 or norm_ranges):
+            raise ValueError("granularities.%s must be empty when event_count=0 in %s" % (gk, source))
+        if event_count > 0 and (total_pages == 0 or not norm_ranges):
+            raise ValueError("granularities.%s must be non-empty when event_count=%d in %s" % (gk, event_count, source))
+
+    if address_span is not None and norm_ranges:
+        lo_s = parse_u64(address_span["min"])
+        hi_s = parse_u64(address_span["max"])
+        want_first_addr = (lo_s >> shift) << shift
+        want_last_end = ((hi_s >> shift) + 1) << shift
+        got_first_addr = parse_u64(norm_ranges[0]["start"])
+        got_last_end = parse_u64(norm_ranges[-1]["end_exclusive"])
+        if got_first_addr != want_first_addr or got_last_end != want_last_end:
+            raise ValueError(
+                "granularities.%s range span %s..%s does not match address_span %s..%s in %s"
+                % (gk, norm_ranges[0]["start"], norm_ranges[-1]["end_exclusive"],
+                   address_span["min"], address_span["max"], source)
+            )
+
+    norm_gv = dict(gv)
+    norm_gv["page_bytes"] = pb
+    norm_gv["unique_pages"] = total_pages
+    norm_gv["total_bytes"] = total_pages * pb
+    norm_gv["total_mib"] = round((total_pages * pb) / (1024.0 * 1024.0), 4)
+    norm_gv["ranges"] = norm_ranges
+    return norm_gv, page_starts
+
+
+def _validated_export_granularities(rep: dict) -> tuple[dict, dict, list[int]]:
+    """Validate 64k + 2m granularities (deriving exact totals) without enumerating over-cap page lists."""
+    grans = rep.get("granularities")
+    if not isinstance(grans, dict) or "64k" not in grans:
+        raise ValueError("report is missing granularities['64k']")
+    if "2m" not in grans:
+        raise ValueError("report is missing granularities['2m']")
+    ev_ct = rep.get("event_count") if (isinstance(rep.get("event_count"), int) and not isinstance(rep.get("event_count"), bool)) else None
+    span = rep.get("address_span") if isinstance(rep.get("address_span"), dict) else None
+    norm_g64, pages_64k = _validate_granularity_entry("64k", grans["64k"], source="<export>", event_count=ev_ct, address_span=span)
+    norm_g2m, _ = _validate_granularity_entry("2m", grans["2m"], source="<export>", event_count=ev_ct, address_span=span)
+    return norm_g64, norm_g2m, pages_64k
+
+
 def _extract_64k_pages(rep: dict) -> list[int]:
-    pages: list[int] = []
-    g64 = rep.get("granularities", {}).get("64k", {})
-    for rng in g64.get("ranges", []):
-        p0 = int(rng["first_page_index"])
-        p1 = int(rng["last_page_index"])
-        for p in range(p0, p1 + 1):
-            pages.append(p << 16)
-    return sorted(set(pages))
+    norm_g64, _norm_g2m, pages = _validated_export_granularities(rep)
+    if norm_g64["unique_pages"] > GA100_DRIVER_MAX_BLACKLIST_PAGES:
+        raise ValueError(
+            "64 KiB page count %d exceeds GA100 driver hard cap (%d); refusing to enumerate over-limit range"
+            % (norm_g64["unique_pages"], GA100_DRIVER_MAX_BLACKLIST_PAGES)
+        )
+    return pages
 
 
-def _render_blacklist_c(rep: dict, bdf_info: dict, pages_64k: list[int], card_label: str | None) -> str:
+def _render_blacklist_c(
+    rep: dict,
+    bdf_info: dict | None,
+    pages_64k: list[int],
+    card_label: str | None,
+    uuid_info: dict | None = None,
+) -> str:
     g64 = rep["granularities"]["64k"]
     g2m = rep["granularities"]["2m"]
     lines = [
@@ -1173,8 +1909,15 @@ def _render_blacklist_c(rep: dict, bdf_info: dict, pages_64k: list[int], card_la
         " * Placement:       Insert at the very top of memmgrGetBlackListPages_GA100(),",
         " *                  before PDB_PROP_GPU_ALLOW_PAGE_RETIREMENT / InfoROM checks.",
         " *",
-        " * Card PCI BDF:    %s" % bdf_info["canonical"],
     ]
+    if uuid_info is not None:
+        lines.append(
+            " * Card GPU UUID:   %s (hardware identity match; follows card across PCIe slots/hosts)"
+            % uuid_info["canonical"]
+        )
+    if bdf_info is not None:
+        suffix = " (informational; matched by GPU UUID)" if uuid_info is not None else " (slot-bound match)"
+        lines.append(" * Card PCI BDF:    %s%s" % (bdf_info["canonical"], suffix))
     if card_label:
         lines.append(" * Card label:      %s" % card_label)
     lines.extend([
@@ -1187,7 +1930,7 @@ def _render_blacklist_c(rep: dict, bdf_info: dict, pages_64k: list[int], card_la
         " * WARNING: PRIVATE TO THIS PHYSICAL CARD AND VRAM GEOMETRY.",
         " *          Do NOT copy to another card. Re-test and re-map after any 80 GB FBP burn.",
     ])
-    if bdf_info["function"] != 0:
+    if uuid_info is None and bdf_info is not None and bdf_info["function"] != 0:
         lines.append(
             " * NOTE:    Requested PCI function is .%d; GA100 RM matches (domain, bus, device)."
             % bdf_info["function"]
@@ -1196,79 +1939,184 @@ def _render_blacklist_c(rep: dict, bdf_info: dict, pages_64k: list[int], card_la
 
     page_lines = ["            0x%xULL," % p for p in pages_64k]
     n_bad = len(pages_64k)
-    code = [
-        "    if (gpuGetDomain(pGpu) == 0x%04xU &&" % bdf_info["domain"],
-        "        gpuGetBus(pGpu)    == 0x%02xU &&" % bdf_info["bus"],
-        "        gpuGetDevice(pGpu) == 0x%02xU)" % bdf_info["device"],
-        "    {",
-        "        static const NvU64 s_hbmBadPages[%d] = {" % n_bad,
-        *page_lines,
-        "        };",
-        "        const NvU32 nBad = %dU;" % n_bad,
-        "        NvU32 i;",
-        "",
-        "        if (pCount == NULL)",
-        "        {",
-        "            return NV_ERR_INVALID_ARGUMENT;",
-        "        }",
-        "        if (pBlAddrs == NULL || *pCount < nBad)",
-        "        {",
-        "            *pCount = nBad;",
-        "            return NV_ERR_BUFFER_TOO_SMALL;",
-        "        }",
-        "        for (i = 0; i < nBad; i++)",
-        "        {",
-        "            pBlAddrs[i].address = s_hbmBadPages[i];",
-        "            pBlAddrs[i].type    = NV2080_CTRL_FB_OFFLINED_PAGES_SOURCE_DPR_DBE;",
-        "        }",
-        "        *pCount = nBad;",
-        '        NV_PRINTF(LEVEL_ERROR,',
-        '                  "HBM_BLACKLIST %04x:%02x:%02x.%d retired %u 64 KiB page(s) (first=0x%llx last=0x%llx)\\n",',
-        "                  gpuGetDomain(pGpu), gpuGetBus(pGpu), gpuGetDevice(pGpu), %d," % bdf_info["function"],
-        "                  nBad, s_hbmBadPages[0], s_hbmBadPages[nBad - 1]);",
-        "        return NV_OK;",
-        "    }",
-        "",
+    guard = [
+        "#if defined(NV2080_CTRL_FB_DYNAMIC_BLACKLIST_MAX_PAGES) && (%dU > NV2080_CTRL_FB_DYNAMIC_BLACKLIST_MAX_PAGES)" % n_bad,
+        '#error "HBM_BLACKLIST page count exceeds GA100 NV2080_CTRL_FB_DYNAMIC_BLACKLIST_MAX_PAGES (512)"',
+        "#endif",
     ]
+    if uuid_info is not None:
+        b = uuid_info["bytes"]
+        row0 = ", ".join("0x%02xU" % x for x in b[:8])
+        row1 = ", ".join("0x%02xU" % x for x in b[8:])
+        code = [
+            *guard,
+            "    {",
+            "        static const NvU8 s_hbmTargetUuid[16] = {",
+            "            %s," % row0,
+            "            %s," % row1,
+            "        };",
+            "        NvBool bHbmCardMatch = NV_FALSE;",
+            "",
+            "        if (!pGpu->gpuUuid.isInitialized)",
+            "        {",
+            "            (void)gpuGetGidInfo(pGpu, NULL, NULL,",
+            "                                DRF_DEF(2080_GPU_CMD, _GPU_GET_GID_FLAGS, _TYPE, _SHA1));",
+            "        }",
+            "        if (!pGpu->gpuUuid.isInitialized)",
+            "        {",
+            '            NV_PRINTF(LEVEL_ERROR,',
+            '                      "HBM_BLACKLIST %04x:%02x:%02x.0: GPU UUID unavailable during blacklist init; static retirement skipped\\n",',
+            "                      gpuGetDomain(pGpu), gpuGetBus(pGpu), gpuGetDevice(pGpu));",
+            "        }",
+            "        else if (portMemCmp(pGpu->gpuUuid.uuid, s_hbmTargetUuid, sizeof(s_hbmTargetUuid)) == 0)",
+            "        {",
+            "            bHbmCardMatch = NV_TRUE;",
+            "        }",
+            "",
+            "        if (bHbmCardMatch)",
+            "        {",
+            "            static const NvU64 s_hbmBadPages[%d] = {" % n_bad,
+            *("    " + pl for pl in page_lines),
+            "            };",
+            "            const NvU32 nBad = %dU;" % n_bad,
+            "            NvU32 i;",
+            "",
+            "            if (pCount == NULL)",
+            "            {",
+            "                return NV_ERR_INVALID_ARGUMENT;",
+            "            }",
+            "            if (pBlAddrs == NULL || *pCount < nBad)",
+            "            {",
+            "                *pCount = nBad;",
+            "                return NV_ERR_BUFFER_TOO_SMALL;",
+            "            }",
+            "            for (i = 0; i < nBad; i++)",
+            "            {",
+            "                pBlAddrs[i].address = s_hbmBadPages[i];",
+            "                pBlAddrs[i].type    = NV2080_CTRL_FB_OFFLINED_PAGES_SOURCE_DPR_DBE;",
+            "            }",
+            "            *pCount = nBad;",
+            '            NV_PRINTF(LEVEL_ERROR,',
+            '                      "HBM_BLACKLIST %s (%04x:%02x:%02x.0) retired %u 64 KiB page(s) (first=0x%llx last=0x%llx)\\n",',
+            '                      "%s",' % uuid_info["canonical"],
+            "                      gpuGetDomain(pGpu), gpuGetBus(pGpu), gpuGetDevice(pGpu),",
+            "                      nBad, s_hbmBadPages[0], s_hbmBadPages[nBad - 1]);",
+            "            return NV_OK;",
+            "        }",
+            "    }",
+            "",
+        ]
+    else:
+        assert bdf_info is not None
+        code = [
+            *guard,
+            "    if (gpuGetDomain(pGpu) == 0x%04xU &&" % bdf_info["domain"],
+            "        gpuGetBus(pGpu)    == 0x%02xU &&" % bdf_info["bus"],
+            "        gpuGetDevice(pGpu) == 0x%02xU)" % bdf_info["device"],
+            "    {",
+            "        static const NvU64 s_hbmBadPages[%d] = {" % n_bad,
+            *page_lines,
+            "        };",
+            "        const NvU32 nBad = %dU;" % n_bad,
+            "        NvU32 i;",
+            "",
+            "        if (pCount == NULL)",
+            "        {",
+            "            return NV_ERR_INVALID_ARGUMENT;",
+            "        }",
+            "        if (pBlAddrs == NULL || *pCount < nBad)",
+            "        {",
+            "            *pCount = nBad;",
+            "            return NV_ERR_BUFFER_TOO_SMALL;",
+            "        }",
+            "        for (i = 0; i < nBad; i++)",
+            "        {",
+            "            pBlAddrs[i].address = s_hbmBadPages[i];",
+            "            pBlAddrs[i].type    = NV2080_CTRL_FB_OFFLINED_PAGES_SOURCE_DPR_DBE;",
+            "        }",
+            "        *pCount = nBad;",
+            '        NV_PRINTF(LEVEL_ERROR,',
+            '                  "HBM_BLACKLIST %04x:%02x:%02x.%d retired %u 64 KiB page(s) (first=0x%llx last=0x%llx)\\n",',
+            "                  gpuGetDomain(pGpu), gpuGetBus(pGpu), gpuGetDevice(pGpu), %d," % bdf_info["function"],
+            "                  nBad, s_hbmBadPages[0], s_hbmBadPages[nBad - 1]);",
+            "        return NV_OK;",
+            "    }",
+            "",
+        ]
     return "\n".join(lines + code)
 
 
 def _render_install_and_rollback(
     rep: dict,
-    bdf_info: dict,
+    bdf_info: dict | None,
     pages_64k: list[int],
     c_filename: str,
     card_label: str | None,
+    uuid_info: dict | None = None,
 ) -> str:
     g64 = rep["granularities"]["64k"]
     g2m = rep["granularities"]["2m"]
-    lbl_line = ("- **Card label:** `%s`\n" % card_label) if card_label else ""
+    id_lines = []
+    if uuid_info is not None:
+        id_lines.append(
+            "- **Match mode:** `gpu_uuid` (`%s`, follows this physical GPU across PCIe slots/hosts)"
+            % uuid_info["canonical"]
+        )
+    if bdf_info is not None:
+        id_lines.append(
+            "- **PCI BDF:** `%s` (domain `0x%04x`, bus `0x%02x`, device `0x%02x`, function `%d`)%s"
+            % (
+                bdf_info["canonical"], bdf_info["domain"], bdf_info["bus"], bdf_info["device"], bdf_info["function"],
+                "" if uuid_info is None else " (informational)",
+            )
+        )
+    if card_label:
+        id_lines.append("- **Card label:** `%s`" % card_label)
+    id_block = "\n".join(id_lines) + "\n"
+    all_warns = list(rep.get("warnings", []))
+    if uuid_info is None:
+        all_warns.append(
+            "SLOT-BOUND MATCH (--bdf only): moving this card to another PCIe slot or host will silently stop masking it "
+            "(and retire pages on whichever GPU takes the old slot). Re-export with --gpu-uuid GPU-... to follow the card."
+        )
     extra_warns = ""
-    if rep.get("warnings"):
+    if all_warns:
         extra_warns = "\n### Triage warnings carried from analysis\n\n" + "\n".join(
-            "- %s" % w for w in rep["warnings"]
+            "- %s" % w for w in all_warns
         ) + "\n"
+    target_desc = uuid_info["canonical"] if uuid_info is not None else bdf_info["canonical"]
+    verify_cmd = (
+        "nvidia-smi --query-gpu=uuid,pci.bus_id,memory.total --format=csv"
+        if uuid_info is not None
+        else "lspci -Dnn | grep -i nvidia"
+    )
+    expected_log = (
+        "HBM_BLACKLIST %s (<domain>:<bus>:<dev>.0) retired %d 64 KiB page(s) (first=%#x last=%#x)"
+        % (uuid_info["canonical"], len(pages_64k), pages_64k[0], pages_64k[-1])
+        if uuid_info is not None
+        else "HBM_BLACKLIST %s retired %d 64 KiB page(s) (first=%#x last=%#x)"
+        % (bdf_info["canonical"], len(pages_64k), pages_64k[0], pages_64k[-1])
+    )
 
     return (
         "# Per-Card HBM Page Retirement Install and Rollback Checklist\n\n"
         "> **PRIVATE PER-CARD KIT:** Do not copy these files to another GPU. "
-        "Re-test and re-map physical pages after any 80 GB FBP fuse burn or PCIe slot change.\n\n"
+        "Re-test and re-map physical pages after any 80 GB FBP fuse burn%s.\n\n"
         "## Card Summary\n\n"
-        "- **PCI BDF:** `%s` (domain `0x%04x`, bus `0x%02x`, device `0x%02x`, function `%d`)\n"
         "%s"
         "- **VRAM geometry:** `%.0f GiB`\n"
         "- **Triage verdict:** `%s`\n"
         "- **Address space:** `%s`\n"
-        "- **Retired 64 KiB pages:** `%d` (`%#x` .. `%#x`)\n"
+        "- **Retired 64 KiB pages:** `%d` (`%#x` .. `%#x`, GA100 driver max `%d`)\n"
         "- **Capacity cost (with small-page fallback):** `%.4f MiB` (`%d` x 64 KiB)\n"
         "- **Capacity cost (without small-page fallback, 2 MiB hugepages):** `%.4f MiB` (`%d` x 2 MiB)\n"
         "- **Generated C snippet:** `%s`\n"
         "- **Manifest:** `retirement-manifest.json`\n"
         "%s\n"
         "## 1. Capture Baseline\n\n"
-        "1. Verify the target card still sits at the expected PCI BDF:\n"
+        "1. Verify the target card identity:\n"
         "   ```sh\n"
-        "   lspci -Dnn | grep -i nvidia\n"
+        "   %s\n"
         "   ```\n"
         "   Confirm `%s` is the affected CMP 170HX card.\n"
         "2. Confirm visible VRAM matches `%.0f GiB` (`nvidia-smi --query-gpu=pci.bus_id,memory.total --format=csv`).\n"
@@ -1306,7 +2154,7 @@ def _render_install_and_rollback(
         "```\n\n"
         "Expected line:\n\n"
         "```text\n"
-        "HBM_BLACKLIST %s retired %d 64 KiB page(s) (first=%#x last=%#x)\n"
+        "%s\n"
         "```\n\n"
         "## 6. Acceptance Criteria\n\n"
         "1. Run `memtest_vulkan` standard 5-minute test on the target GPU: **must PASS with 0 errors**.\n"
@@ -1326,21 +2174,22 @@ def _render_install_and_rollback(
         "If the host boots without GPU init, log in over SSH or console, run the rollback commands above, "
         "and reboot.\n"
     ) % (
-        bdf_info["canonical"], bdf_info["domain"], bdf_info["bus"], bdf_info["device"], bdf_info["function"],
-        lbl_line,
+        "" if uuid_info is not None else " or PCIe slot change",
+        id_block,
         rep["vram_gib"],
         rep["verdict"],
         rep["address_space"],
-        len(pages_64k), pages_64k[0], pages_64k[-1],
+        len(pages_64k), pages_64k[0], pages_64k[-1], GA100_DRIVER_MAX_BLACKLIST_PAGES,
         g64["total_mib"], g64["unique_pages"],
         g2m["total_mib"], g2m["unique_pages"],
         c_filename,
         extra_warns,
-        bdf_info["canonical"],
+        verify_cmd,
+        target_desc,
         rep["vram_gib"],
         c_filename,
-        bdf_info["canonical"], len(pages_64k),
-        bdf_info["canonical"], len(pages_64k), pages_64k[0], pages_64k[-1],
+        target_desc, len(pages_64k),
+        expected_log,
     )
 
 
@@ -1368,21 +2217,25 @@ def _write_private_file(dir_fd: int, filename: str, content: str) -> None:
 def export_retirement_kit(
     rep: dict,
     export_dir: str,
-    bdf: str,
+    bdf: str = "",
     card_label: str | None = None,
     allow_large_blacklist: bool = False,
+    gpu_uuid: str | None = None,
 ) -> dict:
     """Export a private per-card GA100 retirement kit behind fail-closed safety gates.
 
     Writes nothing (and does not create export_dir) if any safety gate fails.
     """
-    # Gate 1: Strict PCI BDF validation.
-    if not bdf:
+    # Gate 1: Strict card identity validation (GPU UUID recommended, or PCI BDF).
+    if not bdf and not gpu_uuid:
         raise ValueError(
-            "export requires --bdf <DDDD:BB:DD.F> (e.g. 0000:41:00.0 from `lspci -Dnn | grep -i nvidia`) "
+            "export requires --gpu-uuid GPU-... (recommended, follows the card across slots/hosts) "
+            "or --bdf <DDDD:BB:DD.F> (e.g. 0000:41:00.0 from `lspci -Dnn | grep -i nvidia`) "
             "so the generated snippet matches only the target card"
         )
-    bdf_info = parse_bdf(bdf)
+    bdf_info = parse_bdf(bdf) if bdf else None
+    uuid_info = parse_gpu_uuid(gpu_uuid) if gpu_uuid else None
+    match_mode = "gpu_uuid" if uuid_info is not None else "pci_bdf"
     clean_label = _sanitize_card_label(card_label)
 
     # Gate 2: Physical mapping integrity (refuse unmapped/out-of-range offsets or incomplete breaks).
@@ -1412,7 +2265,11 @@ def export_retirement_kit(
                 "verdict is WIDESPREAD_OR_SCATTERED: static page retirement cannot safely fix scattered "
                 "errors; check HBM cooling (< 75 C), clocks, power limit, HBMVDD rail, or a bad bank column"
             ),
-            "CLEAN": "verdict is CLEAN: no failing memory addresses were found, so there is nothing to retire",
+            "CLEAN": "verdict is CLEAN: completed pass had zero failing memory addresses, so there is nothing to retire",
+            "INSUFFICIENT_EVIDENCE": (
+                "verdict is INSUFFICIENT_EVIDENCE: input had neither error addresses nor a completed pass "
+                "marker, so there is nothing validated to retire"
+            ),
             "NO_ADDRESSES_PARSED": (
                 "verdict is NO_ADDRESSES_PARSED: failure text appeared in the log but no error addresses "
                 "were parsed; inspect the raw log or supply explicit addresses"
@@ -1437,9 +2294,10 @@ def export_retirement_kit(
             )
         )
 
-    # Gate 5: Non-empty 64 KiB physical page list within valid VRAM bounds (fail closed).
-    pages_64k = _extract_64k_pages(rep)
-    if not pages_64k:
+    # Gate 5 & Gate 6: Validate 64k + 2m ranges, VRAM bounds, and caps BEFORE enumerating any over-limit page list.
+    g64, g2m, pages_64k = _validated_export_granularities(rep)
+    page_count_64k = g64["unique_pages"]
+    if page_count_64k <= 0 or not g64["ranges"]:
         raise ValueError("no 64 KiB physical pages found to retire")
     raw_vram = rep.get("vram_gib")
     if (
@@ -1454,21 +2312,47 @@ def export_retirement_kit(
     except ValueError as e:
         raise ValueError("cannot export retirement kit with invalid vram_gib: %s" % e)
     vram_bytes = int(round(vram_gib_val * (1024 ** 3)))
-    oob = [p for p in pages_64k if p < 0 or vram_bytes <= 0 or (p + PAGE_SIZE_64K) > vram_bytes]
-    if oob:
+
+    # Check VRAM bounds directly on validated range endpoints (O(#ranges), zero over-limit allocation).
+    for rng in g64["ranges"]:
+        r_start = parse_u64(rng["start"])
+        r_end = parse_u64(rng["end_exclusive"])
+        if vram_bytes <= 0 or r_end > vram_bytes:
+            first_oob = max(r_start, (vram_bytes // PAGE_SIZE_64K) * PAGE_SIZE_64K)
+            raise ValueError(
+                "refusing to export out-of-VRAM physical page %#x (exceeds %.0f GiB VRAM bounds)"
+                % (first_oob, vram_gib_val)
+            )
+
+    # Gate 6a: Non-overridable GA100 driver hard cap (512 pages = NV2080_CTRL_FB_DYNAMIC_BLACKLIST_MAX_PAGES).
+    if page_count_64k > GA100_DRIVER_MAX_BLACKLIST_PAGES:
         raise ValueError(
-            "refusing to export out-of-VRAM physical page %#x (exceeds %.0f GiB VRAM bounds)"
-            % (oob[0], vram_gib_val)
+            "refusing to export %d retired 64 KiB pages (%.2f MiB): exceeds GA100 driver hard limit of %d pages "
+            "(NV2080_CTRL_FB_DYNAMIC_BLACKLIST_MAX_PAGES in kmemsysGetMaximumBlacklistPages_GA100). "
+            "Returning > %d pages triggers NV_ERR_BUFFER_TOO_SMALL and causes the driver to silently drop "
+            "the entire blacklist. --allow-large-blacklist cannot override this hardware/driver limit."
+            % (
+                page_count_64k,
+                (page_count_64k * PAGE_SIZE_64K) / (1024 * 1024),
+                GA100_DRIVER_MAX_BLACKLIST_PAGES,
+                GA100_DRIVER_MAX_BLACKLIST_PAGES,
+            )
         )
 
-    # Gate 6: Large-blacklist cap (> 1024 pages = > 64 MiB).
-    if len(pages_64k) > MAX_SAFE_RETIRE_PAGES_64K and not allow_large_blacklist:
+    # Gate 6b: Soft safety cap (> 256 pages = > 16 MiB requires --allow-large-blacklist, up to 512 max).
+    if page_count_64k > MAX_SAFE_RETIRE_PAGES_64K and not allow_large_blacklist:
         raise ValueError(
             "refusing to export %d retired 64 KiB pages (%.2f MiB), which exceeds the safe cap of %d pages "
-            "(64.00 MiB): a page list this large usually points to thermal, voltage rail, or bank-column "
-            "failure rather than isolated weak cells. Pass --allow-large-blacklist only if you have "
-            "confirmed a stable, localized defect."
-            % (len(pages_64k), (len(pages_64k) * PAGE_SIZE_64K) / (1024 * 1024), MAX_SAFE_RETIRE_PAGES_64K)
+            "(%.2f MiB): a page list this large usually points to thermal, voltage rail, or bank-column "
+            "failure rather than isolated weak cells. Pass --allow-large-blacklist (up to the %d-page GA100 "
+            "driver limit) only if you have confirmed a stable, localized defect."
+            % (
+                page_count_64k,
+                (page_count_64k * PAGE_SIZE_64K) / (1024 * 1024),
+                MAX_SAFE_RETIRE_PAGES_64K,
+                (MAX_SAFE_RETIRE_PAGES_64K * PAGE_SIZE_64K) / (1024 * 1024),
+                GA100_DRIVER_MAX_BLACKLIST_PAGES,
+            )
         )
 
     # Gate 7: Safe target directory checks (refuse symlinked or existing export_dir).
@@ -1486,37 +2370,56 @@ def export_retirement_kit(
             "existing directories and earlier kits are never modified)" % export_dir
         )
 
-    c_filename = "blacklist-ga100-%s.c" % bdf_info["slug"]
+    slug = uuid_info["slug"] if uuid_info is not None else bdf_info["slug"]
+    c_filename = "blacklist-ga100-%s.c" % slug
     manifest_filename = "retirement-manifest.json"
     checklist_filename = "INSTALL_AND_ROLLBACK.md"
 
-    g64 = rep["granularities"]["64k"]
-    g2m = rep["granularities"]["2m"]
+    rep_norm = dict(rep)
+    rep_norm["granularities"] = dict(rep["granularities"])
+    rep_norm["granularities"]["64k"] = g64
+    rep_norm["granularities"]["2m"] = g2m
     manifest_warnings = [
         "PRIVATE PER-CARD ARTIFACT: do not copy this manifest or C snippet to another card.",
         "80 GB FBP BURN: re-test and re-map every physical page after any 80 GB FBP fuse burn.",
-        "PCI BDF IDENTITY: update domain/bus/device checks if the card moves to another PCIe slot or bus.",
     ]
+    if uuid_info is not None:
+        manifest_warnings.append(
+            "GPU UUID IDENTITY: snippet matches hardware GPU UUID %s and follows this card across PCIe slots/hosts."
+            % uuid_info["canonical"]
+        )
+    else:
+        manifest_warnings.append(
+            "PCI BDF IDENTITY (SLOT-BOUND): update domain/bus/device checks if the card moves to another PCIe slot or host, "
+            "or re-export with --gpu-uuid GPU-... so the mask follows the card."
+        )
     for w in rep.get("warnings", []):
         if w not in manifest_warnings:
             manifest_warnings.append(w)
 
     manifest = {
-        "schema_version": 1,
+        "schema_version": 2 if uuid_info is not None else 1,
         "private_per_card": True,
-        "bdf": {
-            "canonical": bdf_info["canonical"],
-            "domain": "0x%04x" % bdf_info["domain"],
-            "bus": "0x%02x" % bdf_info["bus"],
-            "device": "0x%02x" % bdf_info["device"],
-            "function": bdf_info["function"],
-            "slug": bdf_info["slug"],
-        },
+        "match_mode": match_mode,
+        "gpu_uuid": uuid_info["canonical"] if uuid_info is not None else None,
+        "bdf": (
+            {
+                "canonical": bdf_info["canonical"],
+                "domain": "0x%04x" % bdf_info["domain"],
+                "bus": "0x%02x" % bdf_info["bus"],
+                "device": "0x%02x" % bdf_info["device"],
+                "function": bdf_info["function"],
+                "slug": bdf_info["slug"],
+            }
+            if bdf_info is not None
+            else None
+        ),
         "card_label": clean_label,
         "vram_gib": rep["vram_gib"],
         "verdict": verdict,
         "address_space": addr_space,
         "page_size_bytes": PAGE_SIZE_64K,
+        "ga100_driver_max_pages": GA100_DRIVER_MAX_BLACKLIST_PAGES,
         "retired_page_count_64k": len(pages_64k),
         "retired_pages_64k": ["0x%x" % p for p in pages_64k],
         "retired_ranges_64k": g64["ranges"],
@@ -1545,9 +2448,11 @@ def export_retirement_kit(
         "warnings": manifest_warnings,
     }
 
-    c_text = _render_blacklist_c(rep, bdf_info, pages_64k, clean_label)
+    c_text = _render_blacklist_c(rep_norm, bdf_info, pages_64k, clean_label, uuid_info=uuid_info)
     manifest_text = json.dumps(manifest, indent=2, sort_keys=True) + "\n"
-    checklist_text = _render_install_and_rollback(rep, bdf_info, pages_64k, c_filename, clean_label)
+    checklist_text = _render_install_and_rollback(
+        rep_norm, bdf_info, pages_64k, c_filename, clean_label, uuid_info=uuid_info
+    )
 
     # Atomically create a brand-new directory (mode 0700); never fchmod an existing or swapped directory.
     try:
@@ -1610,7 +2515,9 @@ def export_retirement_kit(
     abs_dir = os.path.abspath(norm_dir)
     return {
         "export_dir": abs_dir,
-        "bdf": bdf_info["canonical"],
+        "match_mode": match_mode,
+        "gpu_uuid": uuid_info["canonical"] if uuid_info is not None else None,
+        "bdf": bdf_info["canonical"] if bdf_info is not None else None,
         "card_label": clean_label,
         "retired_page_count_64k": len(pages_64k),
         "files": {
@@ -1619,6 +2526,421 @@ def export_retirement_kit(
             "checklist": os.path.join(abs_dir, checklist_filename),
         },
     }
+
+
+def _normalize_card_identity(raw: dict | None) -> dict:
+    src = raw if isinstance(raw, dict) else {}
+    die_s = src.get("die_id_sha256")
+    uuid_s = src.get("gpu_uuid")
+    bdf_s = src.get("bdf")
+    lbl_s = src.get("card_label")
+    return {
+        "die_id_sha256": parse_die_id(die_s) if die_s else None,
+        "gpu_uuid": parse_gpu_uuid(uuid_s)["canonical"] if uuid_s else None,
+        "bdf": parse_bdf(bdf_s)["canonical"] if bdf_s else None,
+        "card_label": _sanitize_card_label(lbl_s) if lbl_s else None,
+    }
+
+
+def _normalize_runtime_context(raw: dict | None) -> dict:
+    src = raw if isinstance(raw, dict) else {}
+    hw_in = src.get("hw_remapped_rows") if isinstance(src.get("hw_remapped_rows"), dict) else {}
+    ecc_raw = src.get("ecc_mode")
+    ecc_val = normalize_ecc_mode(ecc_raw) if ecc_raw else None
+    drv_raw = src.get("driver_build")
+    drv_val = str(drv_raw).strip() if drv_raw else None
+    ret_raw = src.get("driver_retired_pages_64k")
+    ret_val = int(ret_raw) if (ret_raw is not None and not isinstance(ret_raw, bool)) else None
+    corr_raw = hw_in.get("correctable")
+    uncorr_raw = hw_in.get("uncorrectable")
+    return {
+        "ecc_mode": ecc_val,
+        "driver_build": drv_val,
+        "driver_retired_pages_64k": ret_val,
+        "hw_remapped_rows": {
+            "correctable": int(corr_raw) if (corr_raw is not None and not isinstance(corr_raw, bool)) else None,
+            "uncorrectable": int(uncorr_raw) if (uncorr_raw is not None and not isinstance(uncorr_raw, bool)) else None,
+            "pending": _parse_bool_flag(hw_in.get("pending")) if hw_in.get("pending") is not None else None,
+            "failure_occurred": _parse_bool_flag(hw_in.get("failure_occurred")) if hw_in.get("failure_occurred") is not None else None,
+        },
+    }
+
+
+def save_receipt(rep: dict, path: str) -> str:
+    """Atomically write a private 0600 JSON memory-triage receipt bound to its card_identity."""
+    out_path = os.path.abspath(os.path.expanduser(str(path or "").strip()))
+    if not out_path:
+        raise ValueError("receipt path cannot be empty")
+    parent = os.path.dirname(out_path) or "."
+    os.makedirs(parent, exist_ok=True)
+    if os.path.islink(out_path):
+        raise ValueError("refusing to overwrite symlink receipt path: %s" % out_path)
+    payload = dict(rep)
+    payload["schema"] = MEM_RECEIPT_SCHEMA
+    payload["card_identity"] = _normalize_card_identity(rep.get("card_identity"))
+    payload["runtime_context"] = _normalize_runtime_context(rep.get("runtime_context"))
+    tmp_path = "%s.tmp.%d.%s" % (out_path, os.getpid(), os.urandom(6).hex())
+    fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    try:
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(json.dumps(payload, indent=1, sort_keys=True) + "\n")
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_path, out_path)
+    except Exception:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+        raise
+    return out_path
+
+
+def _require_nonneg_int(val, field: str, source: str) -> int:
+    if isinstance(val, bool) or not isinstance(val, int) or val < 0:
+        raise ValueError("invalid %s in memory receipt %s (expected non-negative int)" % (field, source))
+    return val
+
+
+def validate_and_normalize_receipt(obj: dict, source: str = "<receipt>") -> dict:
+    """Strictly validate all display/compare/export fields and normalize legacy CLEAN receipts."""
+    if not isinstance(obj, dict):
+        raise ValueError("not a valid CiMP memory report receipt (expected JSON object): %s" % source)
+
+    verdict = obj.get("verdict")
+    if not isinstance(verdict, str) or verdict not in KNOWN_VERDICTS:
+        raise ValueError("invalid or missing verdict %r in memory receipt %s" % (verdict, source))
+
+    aspace = obj.get("address_space")
+    if not isinstance(aspace, str) or aspace not in KNOWN_ADDRESS_SPACES:
+        raise ValueError("invalid or missing address_space %r in memory receipt %s" % (aspace, source))
+
+    if "vram_gib" not in obj:
+        raise ValueError("missing vram_gib in memory receipt %s" % source)
+    vram_gib = validate_vram_gib(obj["vram_gib"])
+
+    event_count = _require_nonneg_int(obj.get("event_count"), "event_count", source)
+    unique_addresses = _require_nonneg_int(obj.get("unique_addresses"), "unique_addresses", source)
+
+    rec = obj.get("recommendation")
+    if not isinstance(rec, str):
+        raise ValueError("missing or invalid recommendation in memory receipt %s" % source)
+
+    bp_raw = obj.get("bit_profile")
+    if not isinstance(bp_raw, dict):
+        raise ValueError("missing or invalid bit_profile in memory receipt %s" % source)
+    sb_ct = _require_nonneg_int(bp_raw.get("single_bit_events"), "bit_profile.single_bit_events", source)
+    mb_ct = _require_nonneg_int(bp_raw.get("multi_bit_events"), "bit_profile.multi_bit_events", source)
+    uk_ct = _require_nonneg_int(bp_raw.get("unknown_bit_events"), "bit_profile.unknown_bit_events", source)
+    bi_raw = bp_raw.get("bit_indices")
+    if not isinstance(bi_raw, list):
+        raise ValueError("missing or invalid bit_profile.bit_indices in memory receipt %s" % source)
+    norm_bi = []
+    for item in bi_raw:
+        if not isinstance(item, dict):
+            raise ValueError("invalid bit_indices entry in memory receipt %s" % source)
+        norm_bi.append({
+            "bit": _require_nonneg_int(item.get("bit"), "bit_indices[].bit", source),
+            "hits": _require_nonneg_int(item.get("hits"), "bit_indices[].hits", source),
+        })
+
+    modes_raw = obj.get("modes", {})
+    if not isinstance(modes_raw, dict):
+        raise ValueError("invalid modes in memory receipt %s" % source)
+    norm_modes = {}
+    for mk, mv in modes_raw.items():
+        norm_modes[str(mk)] = _require_nonneg_int(mv, "modes[%r]" % (mk,), source)
+
+    addr_span = obj.get("address_span")
+    if addr_span is not None:
+        if not isinstance(addr_span, dict) or not all(k in addr_span for k in ("min", "max", "bytes")):
+            raise ValueError("invalid address_span in memory receipt %s" % source)
+        if not isinstance(addr_span["min"], str) or not isinstance(addr_span["max"], str):
+            raise ValueError("invalid address_span bounds in memory receipt %s" % source)
+        lo_sp = parse_u64(addr_span["min"])
+        hi_sp = parse_u64(addr_span["max"])
+        sp_bytes = _require_nonneg_int(addr_span["bytes"], "address_span.bytes", source)
+        if hi_sp < lo_sp or sp_bytes != (hi_sp - lo_sp):
+            raise ValueError(
+                "inconsistent address_span %s..%s (bytes=%d) in memory receipt %s"
+                % (addr_span["min"], addr_span["max"], sp_bytes, source)
+            )
+    elif event_count > 0:
+        raise ValueError("missing address_span for non-empty event_count=%d in memory receipt %s" % (event_count, source))
+
+    grans_raw = obj.get("granularities")
+    if not isinstance(grans_raw, dict) or "64k" not in grans_raw:
+        raise ValueError("missing granularities['64k'] in memory receipt %s" % source)
+    if "2m" not in grans_raw:
+        raise ValueError("missing granularities['2m'] in memory receipt %s" % source)
+    norm_grans = {}
+    for gk, gv in grans_raw.items():
+        norm_gv, _ = _validate_granularity_entry(
+            gk, gv, source=source, event_count=event_count, address_span=addr_span
+        )
+        norm_grans[gk] = norm_gv
+
+    iters_seen = _require_nonneg_int(obj.get("iterations_seen", 0), "iterations_seen", source)
+    max_iter = obj.get("max_iteration")
+    if max_iter is not None:
+        max_iter = _require_nonneg_int(max_iter, "max_iteration", source)
+
+    warnings_raw = obj.get("warnings")
+    if not isinstance(warnings_raw, list) or not all(isinstance(x, str) for x in warnings_raw):
+        raise ValueError("missing or invalid warnings list in memory receipt %s" % source)
+    reminders_raw = obj.get("reminders")
+    if not isinstance(reminders_raw, list) or not all(isinstance(x, str) for x in reminders_raw):
+        raise ValueError("missing or invalid reminders list in memory receipt %s" % source)
+
+    pmap = obj.get("physical_mapping")
+    if pmap is not None:
+        if not isinstance(pmap, dict) or "ok" not in pmap:
+            raise ValueError("invalid physical_mapping in memory receipt %s" % source)
+
+    pass_evidence = obj.get("pass_evidence") is True
+    saw_fail = obj.get("saw_fail") is True
+    norm_warnings = list(warnings_raw)
+
+    # Normalize legacy CLEAN reports that lack affirmative pass_evidence (prevents false green on old empty-log JSONs).
+    if verdict == "CLEAN":
+        if event_count > 0:
+            raise ValueError(
+                "corrupt memory receipt %s: verdict is CLEAN but event_count=%d" % (source, event_count)
+            )
+        if saw_fail:
+            verdict = "NO_ADDRESSES_PARSED"
+            rec = "Normalized from CLEAN receipt with saw_fail=True; inspect raw memtest output."
+            norm_warnings.append("Normalized legacy/inconsistent CLEAN receipt with saw_fail=True to NO_ADDRESSES_PARSED.")
+        elif not pass_evidence:
+            verdict = "INSUFFICIENT_EVIDENCE"
+            rec = (
+                "Normalized from legacy CLEAN receipt lacking affirmative pass_evidence; "
+                "re-capture a completed memtest pass before treating this card as clean."
+            )
+            norm_warnings.append(
+                "Legacy CLEAN receipt had no affirmative pass_evidence flag; normalized to INSUFFICIENT_EVIDENCE."
+            )
+
+    out = dict(obj)
+    out["verdict"] = verdict
+    out["address_space"] = aspace
+    out["vram_gib"] = vram_gib
+    out["event_count"] = event_count
+    out["unique_addresses"] = unique_addresses
+    out["recommendation"] = rec
+    out["modes"] = norm_modes
+    out["address_span"] = addr_span
+    out["iterations_seen"] = iters_seen
+    out["max_iteration"] = max_iter
+    out["pass_evidence"] = pass_evidence
+    out["saw_fail"] = saw_fail
+    out["bit_profile"] = {
+        "single_bit_events": sb_ct,
+        "multi_bit_events": mb_ct,
+        "unknown_bit_events": uk_ct,
+        "bit_indices": norm_bi,
+    }
+    out["granularities"] = norm_grans
+    out["warnings"] = norm_warnings
+    out["reminders"] = list(reminders_raw)
+    out["card_identity"] = _normalize_card_identity(obj.get("card_identity"))
+    out["runtime_context"] = _normalize_runtime_context(obj.get("runtime_context"))
+
+    # Guarantee report can render cleanly before handing it back to CLI or TUI.
+    try:
+        format_report_lines(out)
+    except (KeyError, TypeError, ValueError) as e:
+        raise ValueError("malformed memory receipt %s (incomplete display structure: %s)" % (source, e)) from e
+    return out
+
+
+def load_receipt(path: str) -> dict:
+    """Load, validate, and normalize a saved JSON memory-triage receipt without mutating its card_identity."""
+    in_path = os.path.abspath(os.path.expanduser(str(path or "").strip()))
+    if not in_path or not os.path.isfile(in_path):
+        raise ValueError("memory receipt not found: %s" % (path or "(empty)"))
+    with open(in_path, "r", encoding="utf-8") as fh:
+        obj = json.load(fh)
+    return validate_and_normalize_receipt(obj, source=in_path)
+
+
+def _extract_side_summary(rep: dict) -> dict:
+    ctx = _normalize_runtime_context(rep.get("runtime_context"))
+    grans = rep.get("granularities") or {}
+    p64 = ((grans.get("64k") or {}).get("unique_pages", 0))
+    return {
+        "verdict": rep.get("verdict"),
+        "address_space": rep.get("address_space"),
+        "vram_gib": rep.get("vram_gib"),
+        "ecc_mode": ctx["ecc_mode"],
+        "driver_build": ctx["driver_build"],
+        "errors": int(rep.get("event_count", 0)),
+        "unique_addresses": int(rep.get("unique_addresses", 0)),
+        "last_iteration": rep.get("max_iteration"),
+        "pass_evidence": bool(rep.get("pass_evidence", False)),
+        "planned_pages_64k": int(p64),
+        "driver_retired_pages_64k": ctx["driver_retired_pages_64k"],
+        "hw_remapped_rows": dict(ctx["hw_remapped_rows"]),
+    }
+
+
+def compare_reports(before: dict, after: dict, *, allow_unidentified: bool = False) -> dict:
+    """Compare two memory reports strictly bound to the card identity inside the saved captures."""
+    id_b = _normalize_card_identity(before.get("card_identity"))
+    id_a = _normalize_card_identity(after.get("card_identity"))
+
+    matched_by: list[str] = []
+    for key in ("die_id_sha256", "gpu_uuid"):
+        vb, va = id_b.get(key), id_a.get(key)
+        if vb and va:
+            if vb != va:
+                raise ValueError(
+                    "card identity mismatch (%s: before=%s vs after=%s); refusing to pair different cards"
+                    % (key, vb, va)
+                )
+            matched_by.append(key)
+        elif vb or va:
+            raise ValueError(
+                "incomplete card identity (%s present in only one capture: before=%r after=%r); "
+                "cannot verify both captures belong to the same card"
+                % (key, vb, va)
+            )
+
+    if matched_by:
+        identity_status = "MATCHED"
+    else:
+        if not allow_unidentified:
+            raise ValueError(
+                "cannot pair memory reports without card identity (die_id_sha256 or gpu_uuid); "
+                "bind receipts with --die-id / --gpu-uuid or pass --allow-unidentified explicitly"
+            )
+        for soft_key in ("card_label", "bdf"):
+            vb, va = id_b.get(soft_key), id_a.get(soft_key)
+            if vb and va and vb != va:
+                raise ValueError(
+                    "capture %s conflict (before=%r vs after=%r); refusing to pair"
+                    % (soft_key, vb, va)
+                )
+        identity_status = "UNBOUND"
+
+    sb = _extract_side_summary(before)
+    sa = _extract_side_summary(after)
+
+    warnings: list[str] = []
+    if sb["ecc_mode"] and sa["ecc_mode"] and sb["ecc_mode"] != sa["ecc_mode"]:
+        warnings.append(
+            "ECC mode changed between captures (%s -> %s); hardware ECC masks single-bit errors."
+            % (sb["ecc_mode"], sa["ecc_mode"])
+        )
+    if sb["vram_gib"] is not None and sa["vram_gib"] is not None and float(sb["vram_gib"]) != float(sa["vram_gib"]):
+        warnings.append(
+            "VRAM geometry changed between captures (%.0f GiB -> %.0f GiB); physical HBM addresses shift across FBP layouts."
+            % (float(sb["vram_gib"]), float(sa["vram_gib"]))
+        )
+    if sa["verdict"] == "INSUFFICIENT_EVIDENCE":
+        warnings.append(
+            "After capture has verdict INSUFFICIENT_EVIDENCE (no completed pass banner); cannot confirm retirement success."
+        )
+    if identity_status == "UNBOUND":
+        warnings.append(
+            "Captures lacked hardware identity (die_id_sha256 / gpu_uuid); compared only because --allow-unidentified was set."
+        )
+
+    def _delta(b_val, a_val):
+        if b_val is None or a_val is None:
+            return None
+        return a_val - b_val
+
+    return {
+        "identity_status": identity_status,
+        "matched_by": matched_by,
+        "card_identity": {
+            "die_id_sha256": id_a["die_id_sha256"] or id_b["die_id_sha256"],
+            "gpu_uuid": id_a["gpu_uuid"] or id_b["gpu_uuid"],
+            "bdf": id_a["bdf"] or id_b["bdf"],
+            "card_label": id_a["card_label"] or id_b["card_label"],
+        },
+        "before": sb,
+        "after": sa,
+        "delta": {
+            "errors": _delta(sb["errors"], sa["errors"]),
+            "last_iteration": _delta(sb["last_iteration"], sa["last_iteration"]),
+            "planned_pages_64k": _delta(sb["planned_pages_64k"], sa["planned_pages_64k"]),
+            "driver_retired_pages_64k": _delta(sb["driver_retired_pages_64k"], sa["driver_retired_pages_64k"]),
+            "hw_remapped_correctable": _delta(
+                sb["hw_remapped_rows"]["correctable"], sa["hw_remapped_rows"]["correctable"]
+            ),
+            "hw_remapped_uncorrectable": _delta(
+                sb["hw_remapped_rows"]["uncorrectable"], sa["hw_remapped_rows"]["uncorrectable"]
+            ),
+        },
+        "warnings": warnings,
+    }
+
+
+def _fmt_opt(val, default: str = "unknown") -> str:
+    if val is None:
+        return default
+    if isinstance(val, bool):
+        return "yes" if val else "no"
+    return str(val)
+
+
+def format_comparison_lines(cmp_rep: dict) -> list[str]:
+    cid = cmp_rep.get("card_identity") or {}
+    sb = cmp_rep["before"]
+    sa = cmp_rep["after"]
+    id_bits = []
+    if cid.get("die_id_sha256"):
+        id_bits.append("die=%s" % cid["die_id_sha256"][:16])
+    if cid.get("gpu_uuid"):
+        id_bits.append("uuid=%s" % cid["gpu_uuid"])
+    if cid.get("card_label"):
+        id_bits.append("label=%s" % cid["card_label"])
+    if cid.get("bdf"):
+        id_bits.append("bdf=%s" % cid["bdf"])
+    id_desc = ", ".join(id_bits) if id_bits else "(none)"
+    match_tag = cmp_rep.get("identity_status", "UNKNOWN")
+    if cmp_rep.get("matched_by"):
+        match_tag += " via " + "+".join(cmp_rep["matched_by"])
+
+    def _hw_str(hw: dict) -> str:
+        return "corr=%s uncorr=%s pend=%s fail=%s" % (
+            _fmt_opt(hw.get("correctable"), "-"),
+            _fmt_opt(hw.get("uncorrectable"), "-"),
+            _fmt_opt(hw.get("pending"), "-"),
+            _fmt_opt(hw.get("failure_occurred"), "-"),
+        )
+
+    out = [
+        "=== HBM BEFORE / AFTER COMPARISON (CARD-BOUND) ===",
+        "card identity:   %s [%s]" % (id_desc, match_tag),
+        "%-26s | %-24s | %-24s" % ("Metric", "Before", "After"),
+        "-" * 80,
+        "%-26s | %-24s | %-24s" % ("Verdict", _fmt_opt(sb["verdict"]), _fmt_opt(sa["verdict"])),
+        "%-26s | %-24s | %-24s" % ("ECC mode", _fmt_opt(sb["ecc_mode"]), _fmt_opt(sa["ecc_mode"])),
+        "%-26s | %-24s | %-24s" % ("Driver build", _fmt_opt(sb["driver_build"]), _fmt_opt(sa["driver_build"])),
+        "%-26s | %-24s | %-24s" % ("Errors (events)", str(sb["errors"]), str(sa["errors"])),
+        "%-26s | %-24s | %-24s" % ("Last iteration", _fmt_opt(sb["last_iteration"]), _fmt_opt(sa["last_iteration"])),
+        "%-26s | %-24s | %-24s" % ("Planned 64KiB pages", str(sb["planned_pages_64k"]), str(sa["planned_pages_64k"])),
+        "%-26s | %-24s | %-24s" % (
+            "Driver retired (64KiB)",
+            _fmt_opt(sb["driver_retired_pages_64k"]),
+            _fmt_opt(sa["driver_retired_pages_64k"]),
+        ),
+        "%-26s | %-24s | %-24s" % (
+            "HW remapper rows",
+            _hw_str(sb["hw_remapped_rows"]),
+            _hw_str(sa["hw_remapped_rows"]),
+        ),
+    ]
+    if cmp_rep.get("warnings"):
+        out.append("")
+        out.append("Comparison warnings:")
+        for w in cmp_rep["warnings"]:
+            out.append("  WARN: %s" % w)
+    return out
 
 
 def format_report_lines(rep: dict, gran_filter: str = "all") -> list[str]:
@@ -1643,6 +2965,39 @@ def format_report_lines(rep: dict, gran_filter: str = "all") -> list[str]:
     out.append("bit profile:     %s" % bit_s)
     if rep["max_iteration"] is not None:
         out.append("iterations:      %d logged (max %d)" % (rep["iterations_seen"], rep["max_iteration"]))
+    cid = rep.get("card_identity") or {}
+    id_parts = []
+    if cid.get("die_id_sha256"):
+        id_parts.append("die=%s" % cid["die_id_sha256"][:16])
+    if cid.get("gpu_uuid"):
+        id_parts.append("uuid=%s" % cid["gpu_uuid"])
+    if cid.get("card_label"):
+        id_parts.append("label=%s" % cid["card_label"])
+    if cid.get("bdf"):
+        id_parts.append("bdf=%s" % cid["bdf"])
+    if id_parts:
+        out.append("card identity:   %s" % ", ".join(id_parts))
+    rctx = rep.get("runtime_context") or {}
+    ctx_parts = []
+    if rctx.get("ecc_mode"):
+        ctx_parts.append("ecc=%s" % rctx["ecc_mode"])
+    if rctx.get("driver_build"):
+        ctx_parts.append("driver=%s" % rctx["driver_build"])
+    if rctx.get("driver_retired_pages_64k") is not None:
+        ctx_parts.append("driver_retired_64k=%d" % rctx["driver_retired_pages_64k"])
+    hw = rctx.get("hw_remapped_rows") or {}
+    if any(hw.get(k) is not None for k in ("correctable", "uncorrectable", "pending", "failure_occurred")):
+        ctx_parts.append(
+            "hw_remapper(corr=%s,uncorr=%s,pend=%s,fail=%s)"
+            % (
+                _fmt_opt(hw.get("correctable"), "-"),
+                _fmt_opt(hw.get("uncorrectable"), "-"),
+                _fmt_opt(hw.get("pending"), "-"),
+                _fmt_opt(hw.get("failure_occurred"), "-"),
+            )
+        )
+    if ctx_parts:
+        out.append("runtime context: %s" % "  ".join(ctx_parts))
     out.append("summary:         %s" % rep["recommendation"])
 
     pmap = rep.get("physical_mapping")
@@ -1732,9 +3087,9 @@ def build_parser():
     ap = argparse.ArgumentParser(
         prog="cimp mem",
         description=(
-            "Read-only HBM bad-block triage, HBM_DIAG physical-address mapper, and per-card "
-            "open-kernel-module retirement kit generator. Subcommands: `cimp mem [plan] ...` "
-            "and `cimp mem diag-snippet`."
+            "Read-only HBM bad-block triage, HBM_DIAG physical-address mapper, pinned memtest_vulkan runner, "
+            "GA100 HBM topology decoder, and per-card retirement kit generator. Subcommands: "
+            "`cimp mem [plan] ...`, `cimp mem run`, `cimp mem topo`, `cimp mem compare`, and `cimp mem diag-snippet`."
         ),
     )
     ap.add_argument("files", nargs="*", help="memtest_vulkan / cuda_memtest log file(s), or '-' for stdin")
@@ -1754,12 +3109,32 @@ def build_parser():
                     help="inputs are already mapped physical HBM addresses (not Vulkan buffer offsets)")
     ap.add_argument("--export-dir", default=None, metavar="DIR",
                     help="export private per-card GA100 retirement kit to DIR (fail-closed safety gates apply)")
+    ap.add_argument("--gpu-uuid", default=None, metavar="UUID",
+                    help="target GPU UUID (GPU-xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx from nvidia-smi --query-gpu=uuid); recommended with --export-dir so retirement follows the card across slots/hosts")
     ap.add_argument("--bdf", default=None, metavar="BDF",
-                    help="target GPU PCI BDF (DDDD:BB:DD.F or BB:DD.F), required with --export-dir")
+                    help="target GPU PCI BDF (DDDD:BB:DD.F or BB:DD.F); used as slot-bound match if --gpu-uuid is omitted")
     ap.add_argument("--card-label", default=None, metavar="NAME",
                     help="optional human-readable label recorded in the exported retirement kit")
+    ap.add_argument("--die-id", default=None, metavar="HEX",
+                    help="canonical die_id_sha256 (16-64 hex chars) to bind this memory report to one physical card")
+    ap.add_argument("--ecc-mode", default=None, metavar="MODE",
+                    help="record ECC mode for this capture (ON, OFF, N/A, UNKNOWN)")
+    ap.add_argument("--driver-build", default=None, metavar="VER",
+                    help="record NVIDIA kernel driver version for this capture (e.g. 615.71.09)")
+    ap.add_argument("--driver-retired-pages", type=int, default=None, metavar="N",
+                    help="record active driver HBM_BLACKLIST retired 64 KiB page count (distinct from HW remapper)")
+    ap.add_argument("--hw-remapped-correctable", type=int, default=None, metavar="N",
+                    help="record hardware row-remapper correctable row count (distinct from driver blacklist)")
+    ap.add_argument("--hw-remapped-uncorrectable", type=int, default=None, metavar="N",
+                    help="record hardware row-remapper uncorrectable row count (distinct from driver blacklist)")
+    ap.add_argument("--hw-remapped-pending", default=None, metavar="yes|no",
+                    help="record whether hardware row remapping is pending reboot")
+    ap.add_argument("--hw-remapped-failure", default=None, metavar="yes|no",
+                    help="record whether hardware row remapper reported a failure")
+    ap.add_argument("--save-receipt", default=None, metavar="PATH",
+                    help="atomically save this card-bound triage report as a private 0600 JSON receipt")
     ap.add_argument("--allow-large-blacklist", action="store_true",
-                    help="override the 1024-page (64 MiB) export safety cap for large localized defects")
+                    help="override the 256-page (16 MiB) soft safety cap up to the 512-page GA100 driver hard limit")
     ap.add_argument("--json", action="store_true", help="output structured JSON report")
     return ap
 
@@ -1780,6 +3155,32 @@ def main(argv=None) -> int:
         print(render_diag_snippet())
         return 0
 
+    # Handle `cimp mem compare <before.json> <after.json>` subcommand
+    if argv and argv[0] == "compare" and not os.path.exists("compare"):
+        cap = argparse.ArgumentParser(
+            prog="cimp mem compare",
+            description="Compare two saved card-bound memory receipts side by side (refuses cross-card pairing).",
+        )
+        cap.add_argument("before", help="baseline receipt JSON file")
+        cap.add_argument("after", help="post-change receipt JSON file")
+        cap.add_argument("--allow-unidentified", action="store_true",
+                         help="allow comparing two receipts that both lack die_id_sha256 and gpu_uuid")
+        cap.add_argument("--json", action="store_true", help="output structured JSON comparison")
+        ca = cap.parse_args(argv[1:])
+        try:
+            rb = load_receipt(ca.before)
+            ra = load_receipt(ca.after)
+            cmp_rep = compare_reports(rb, ra, allow_unidentified=ca.allow_unidentified)
+        except (ValueError, OSError, json.JSONDecodeError) as e:
+            print("cimp mem compare: %s" % e, file=sys.stderr)
+            return 2
+        if ca.json:
+            print(json.dumps(cmp_rep, indent=1, sort_keys=True))
+        else:
+            for ln in format_comparison_lines(cmp_rep):
+                print(ln)
+        return 0
+
     # Allow both `cimp mem plan <args>` and `cimp mem <args>`
     if argv and argv[0] == "plan" and not os.path.exists("plan"):
         argv = argv[1:]
@@ -1789,6 +3190,13 @@ def main(argv=None) -> int:
     if a.bdf is not None:
         try:
             parse_bdf(a.bdf)
+        except ValueError as e:
+            print("cimp mem: %s" % e, file=sys.stderr)
+            return 2
+
+    if a.gpu_uuid is not None:
+        try:
+            parse_gpu_uuid(a.gpu_uuid)
         except ValueError as e:
             print("cimp mem: %s" % e, file=sys.stderr)
             return 2
@@ -1815,6 +3223,17 @@ def main(argv=None) -> int:
             is_physical=a.physical,
             md=a.md,
             log_lines=log_lines,
+            die_id_sha256=a.die_id,
+            gpu_uuid=a.gpu_uuid,
+            bdf=a.bdf,
+            card_label=a.card_label,
+            ecc_mode=a.ecc_mode,
+            driver_build=a.driver_build,
+            driver_retired_pages_64k=a.driver_retired_pages,
+            hw_remapped_correctable=a.hw_remapped_correctable,
+            hw_remapped_uncorrectable=a.hw_remapped_uncorrectable,
+            hw_remapped_pending=_parse_bool_flag(a.hw_remapped_pending) if a.hw_remapped_pending is not None else None,
+            hw_remapped_failure=_parse_bool_flag(a.hw_remapped_failure) if a.hw_remapped_failure is not None else None,
         )
     except OSError as e:
         print("cimp mem: cannot read input: %s" % e, file=sys.stderr)
@@ -1827,6 +3246,14 @@ def main(argv=None) -> int:
         rep.get("physical_mapping") is not None and not rep["physical_mapping"].get("ok", False)
     )
 
+    if a.save_receipt is not None:
+        try:
+            saved_p = save_receipt(rep, a.save_receipt)
+            rep["saved_receipt"] = saved_p
+        except (ValueError, OSError) as e:
+            print("cimp mem: cannot save receipt: %s" % e, file=sys.stderr)
+            return 2
+
     export_info = None
     if a.export_dir is not None:
         try:
@@ -1836,6 +3263,7 @@ def main(argv=None) -> int:
                 bdf=a.bdf or "",
                 card_label=a.card_label,
                 allow_large_blacklist=a.allow_large_blacklist,
+                gpu_uuid=a.gpu_uuid,
             )
         except (ValueError, OSError) as e:
             print("cimp mem: export refused: %s" % e, file=sys.stderr)
@@ -1849,7 +3277,10 @@ def main(argv=None) -> int:
         if export_info is not None:
             print("\nExported per-card retirement kit:")
             print("  directory: %s (mode 0700)" % export_info["export_dir"])
-            print("  PCI BDF:   %s (%d x 64 KiB page(s))" % (export_info["bdf"], export_info["retired_page_count_64k"]))
+            if export_info.get("gpu_uuid"):
+                print("  GPU UUID:  %s (%d x 64 KiB page(s), follows card across slots/hosts)" % (export_info["gpu_uuid"], export_info["retired_page_count_64k"]))
+            if export_info.get("bdf"):
+                print("  PCI BDF:   %s (%d x 64 KiB page(s))" % (export_info["bdf"], export_info["retired_page_count_64k"]))
             print("  C snippet: %s" % export_info["files"]["c_snippet"])
             print("  manifest:  %s" % export_info["files"]["manifest"])
             print("  checklist: %s" % export_info["files"]["checklist"])

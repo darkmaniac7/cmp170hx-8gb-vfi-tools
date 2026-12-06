@@ -1331,7 +1331,7 @@ def check_plan(snap: dict, plan: dict, allowed_groups=(), expected_snap_sha256: 
                 errors.append("OPT_SYS_PIPE_DEFECTIVE %#x marks pipes defective that are not disabled in OPT_SYS_PIPE_DISABLE %#x"
                               % (regs["OPT_SYS_PIPE_DEFECTIVE"], sp_fused))
         if ext_regs_ok.get("sys_pipe"):
-            want["sys_pipe_disable"] = (regs["OPT_SYS_PIPE_DEFECTIVE"] | current["gpc_disable"]) & 0xFF
+            want["sys_pipe_disable"] = regs["OPT_SYS_PIPE_DEFECTIVE"] & 0xFF
 
     if "nvdec" in groups:
         for rname in EXTENDED_REGS["nvdec"]:
@@ -1624,9 +1624,9 @@ def check_plan(snap: dict, plan: dict, allowed_groups=(), expected_snap_sha256: 
     for f in FLOORSWEEP:
         if f.key in want and final[f.key] & defective[f.defect_key] != defective[f.defect_key]:
             errors.append("%s: would enable a unit marked defective" % f.name)
-    if "sys_pipe_disable" in want and (final["sys_pipe_disable"] & final["gpc_disable"]) != final["gpc_disable"]:
-        errors.append("OPT_SYS_PIPE_DISABLE: would enable a pipe whose GPC is disabled (sys_pipe %#x, gpc %#x)"
-                      % (final["sys_pipe_disable"], final["gpc_disable"]))
+    if "sys_pipe_disable" in want and (final["sys_pipe_disable"] & 1) and not (regs.get("OPT_SYS_PIPE_DEFECTIVE", 0) & 1):
+        errors.append("OPT_SYS_PIPE_DISABLE: would disable primary SYS_PIPE 0 (bit 0) when not defective (sys_pipe %#x, def %#x)"
+                      % (final["sys_pipe_disable"], regs.get("OPT_SYS_PIPE_DEFECTIVE", 0)))
 
     remaining = FF_ROW_MAX - max(max_used, prev_row)
     if "a100_devid" in groups and remaining < DEVID_MIN_BLANK_ROWS:

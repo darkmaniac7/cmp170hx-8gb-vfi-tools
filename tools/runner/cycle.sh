@@ -35,4 +35,4 @@ OFFWAIT=$((10#$_ow_trim))
 . "$HERE/power.sh"
 : "${BENCH_SSH:?set BENCH_SSH in $CONF}"
 echo "offwait=$OFFWAIT"
-power_cycle
+power_cycle cycle_command

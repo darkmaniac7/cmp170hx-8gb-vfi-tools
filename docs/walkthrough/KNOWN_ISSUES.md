@@ -215,7 +215,7 @@ you expect from Green). Anything else: Esc and ask. (S5 Step 11, S7 Step 8)
 
 ### KI-20 (LOW): number keys in Stage 4
 
-**What happens.** Inside Stage 4 the keys `1` to `5` pick a hunt mode, so a `NEXT:` line that says `Stage 1 [R]` cannot
+**What happens.** Inside Stage 4 the keys `1` to `6` pick a hunt mode, so a `NEXT:` line that says `Stage 1 [R]` cannot
 be followed with `1` there.
 
 **Workaround.** Press Backspace three times to get from Stage 4 to Stage 1. (S5 Step 7)

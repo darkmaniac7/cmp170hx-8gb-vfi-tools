@@ -4903,22 +4903,24 @@ class ExtendedGroupsTest(Base):
                     self.assertIn("OPT_NVLINK_DISABLE", r_js.stdout.decode("utf-8", "replace"))
 
     def test_sys_pipe_dead_gpc_target_and_defective_subset(self):
-        # 1. Dead GPC7 (OPT_GPC_DEFECTIVE=0x80, OPT_SYS_PIPE_DEFECTIVE=0x00): SYS_PIPE target MUST be 0x80.
+        # 1. Dead GPC 0 (OPT_GPC_DEFECTIVE=0x01, OPT_SYS_PIPE_DEFECTIVE=0x80):
+        # SYS_PIPE target MUST be 0x80 (OPT_SYS_PIPE_DEFECTIVE directly), NEVER ORed with GPC_DISABLE (0x81 halts GFW).
         dead_pre = self._make_geom_snap(
-            "dead_gpc7_ext", gpc_dis=0x93, gpc_def=0x80,
-            tpc_dis=[0xFF, 0xFF, 0x01, 0x01, 0xFF, 0x01, 0x01, 0xFF],
-            tpc_def=[0, 0, 0, 0, 0, 0x01, 0, 0xFF],
-            pes_dis=0xE0703F, pes_def=0xE00000, fbp_dis=0x852, fbp_def=0x840, with_ext=True,
+            "dead_gpc0_ext", gpc_dis=0x13, gpc_def=0x01,
+            tpc_dis=[0xFF, 0xFF, 0x01, 0x01, 0xFF, 0x01, 0x01, 0x01],
+            tpc_def=[0xFF, 0, 0, 0, 0, 0x01, 0, 0],
+            pes_dis=0x00703F, pes_def=0x000007, fbp_dis=0x852, fbp_def=0x840, with_ext=True,
         )
+        dead_pre["regs"]["OPT_SYS_PIPE_DEFECTIVE"] = "0x00000080"
         # Case A: Strict Red line 7 refuses combined compute+memory+pcie+sys_pipe on pre-Green dead-GPC snapshot.
         r_comb = self._export_raw(self._snap_bytes(dead_pre),
                                   {"compute": True, "memory": True, "pcie": True, "sys_pipe": True})
         self.assertNotEqual(r_comb.returncode, 0)
         self.assertIn("separate pass after Green", r_comb.stdout.decode("utf-8", "replace"))
 
-        # Case B: Post-Green sys_pipe-only on dead-GPC snapshot (OPT_GPC_DISABLE=0x80).
+        # Case B: Post-Green sys_pipe-only on dead-GPC0 snapshot (OPT_GPC_DISABLE=0x01, OPT_SYS_PIPE_DEFECTIVE=0x80).
         dead_post, _ = self._make_post_green(dead_pre)
-        self.assertEqual(dead_post["regs"]["GPC_DISABLE"], "0x00000080")
+        self.assertEqual(dead_post["regs"]["GPC_DISABLE"], "0x00000001")
         plan_sp = self._export_plan(dead_post, {"compute": False, "memory": False, "pcie": False, "sys_pipe": True})
         self.assertEqual(plan_sp["targets"]["sys_pipe_disable"], "0x80")
         self.assertEqual(int(plan_sp["burn"][0]["new"], 16), 0x080F)
@@ -4926,14 +4928,22 @@ class ExtendedGroupsTest(Base):
         self.assertEqual(fc.check_plan(fc.load_snapshot(dead_post), plan_sp_l, allowed_groups={"sys_pipe"})["errors"], [])
         self.assertTrue(vb.fuseplan_crosscheck(self._snap_bytes(dead_post), plan_sp_l, lambda *_: None))
 
-        # Tampered plan targeting sys_pipe_disable=0x00 on dead-GPC post-Green snapshot MUST be refused.
-        bad_sp0 = copy.deepcopy(plan_sp)
-        bad_sp0["targets"]["sys_pipe_disable"] = "0x0"
-        b23_bad = [r for r in bad_sp0["burn"] if (r["chain"], r["block"]) == (1, 23)][0]
-        b23_bad["new"] = "0x000f"
-        b23_bad["record"] = "%#010x" % fc.encode(1, 23, 0x000F)
-        errs_bad = fc.check_plan(fc.load_snapshot(dead_post), fc.load_plan(bad_sp0), allowed_groups={"sys_pipe"})["errors"]
-        self.assertTrue(any("SYS_PIPE target" in e or "GPC is disabled" in e for e in errs_bad), errs_bad)
+        # Tampered plan targeting sys_pipe_disable=0x81 MUST be refused (target mismatch).
+        bad_sp81 = copy.deepcopy(plan_sp)
+        bad_sp81["targets"]["sys_pipe_disable"] = "0x81"
+        b23_bad = [r for r in bad_sp81["burn"] if (r["chain"], r["block"]) == (1, 23)][0]
+        b23_bad["new"] = "0x081f"
+        b23_bad["record"] = "%#010x" % fc.encode(1, 23, 0x081F)
+        errs_bad = fc.check_plan(fc.load_snapshot(dead_post), fc.load_plan(bad_sp81), allowed_groups={"sys_pipe"})["errors"]
+        self.assertTrue(any("SYS_PIPE target" in e or "primary SYS_PIPE 0" in e for e in errs_bad), errs_bad)
+
+        # Forged record setting sys_pipe_disable=0x81 with target 0x80 MUST hit the primary SYS_PIPE 0 bit-0 guard.
+        forged_sp81 = copy.deepcopy(plan_sp)
+        b23_f = [r for r in forged_sp81["burn"] if (r["chain"], r["block"]) == (1, 23)][0]
+        b23_f["new"] = "0x081f"
+        b23_f["record"] = "%#010x" % fc.encode(1, 23, 0x081F)
+        errs_forged = fc.check_plan(fc.load_snapshot(dead_post), fc.load_plan(forged_sp81), allowed_groups={"sys_pipe"})["errors"]
+        self.assertTrue(any("primary SYS_PIPE 0" in e for e in errs_forged), errs_forged)
 
         dead_sp_snap_p = self._write_json("dead-post-snap.json", dead_post)
         dead_sp_plan_p = self._write_json("dead-post-plan.json", plan_sp)
@@ -4944,8 +4954,8 @@ class ExtendedGroupsTest(Base):
             log=vlog_ok.append), vb.RC_OK, vlog_ok)
         self.assertTrue(any(x.startswith("COMPLETE:") and "SYS_PIPE 0x80 (7 pipes)" in x for x in vlog_ok), vlog_ok)
         dead_after_bad = self._after_ext(dead_post, plan_sp_l,
-                                         reg_overrides={"OPT_SYS_PIPE_DISABLE": "0x00000000",
-                                                        "OPT_SYS_PIPE_STATUS": "0x00000000"})
+                                         reg_overrides={"OPT_SYS_PIPE_DISABLE": "0x00000081",
+                                                        "OPT_SYS_PIPE_STATUS": "0x00000081"})
         self.assertEqual(vb.cmd_verify(
             self._ns(plan=dead_sp_plan_p, snapshot=dead_sp_snap_p, after=dead_after_bad, allow_group=["sys_pipe"]),
             log=lambda *_: None), vb.RC_FAULT)

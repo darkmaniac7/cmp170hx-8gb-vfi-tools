@@ -41,8 +41,8 @@ and H (section "The goldilocks hunter").
 9. **Goldilocks**: the runner holds the state (no park). In this repository `bootrun.sh` then runs the `ON_HOLD`
    command if you set one, and otherwise stops and reports. In the lab the hold went to a separately reviewed burn
    script, and only for a card whose planned rows the owner had already approved; that script checked again before
-   it wrote anything. The burner core (`tools/burn/`, wrapped by `./cimp burn` and `./cimp start`) is arm-checked and
-   partial-burn verified on silicon; only a person at an interactive terminal can run it (`cimp hunt` never burns,
+   it wrote anything. The burner core (`tools/burn/`, wrapped by `./cimp burn` and `./cimp start`) is verified end-to-end on silicon
+   across Green, Yellow, and Red native A100 tiers; only a person at an interactive terminal can run it (`cimp hunt` never burns,
    `NO_ON_HOLD=1`). Only a cold boot and a new read verify a burn.
 
 ## The hunter loop (`tools/planner/`)

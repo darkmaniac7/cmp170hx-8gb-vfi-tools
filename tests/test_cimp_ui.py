@@ -4189,7 +4189,7 @@ class TestUxHbmAndStageGates(_EnvIsolatedTestCase):
 
         # T9 preset text assertions
         self.assertNotIn("Recommended", ui.HUNT_MODES[0]["desc"])
-        self.assertIn("-47..-97", ui.HUNT_MODES[2]["label"])
+        self.assertIn("-47..-97", ui.HUNT_MODES[3]["label"])
 
         # T8 missing --hunt-plan sets hunt_plan_error and refuses launch
         missing_p = os.path.join(self.home, "missing-plan.json")
@@ -4246,9 +4246,10 @@ class TestUxHbmAndStageGates(_EnvIsolatedTestCase):
             self.assertTrue(st.run_preburn_verification())
         self.assertTrue(st.confirm_ai_signoff()[0])
 
-        # T17: Stage 6 launcher renders exact BURN <N> / GO <row> words & [X] cost; no --no-step in cimp_ui.py
+        # T17: Stage 6 launcher renders exact BURN <N> / GO <row> words, [A] BurnAll (Green Core only), & [X] cost; never --yes
         with open(os.path.join(CIMP_DIR, "cimp_ui.py")) as fh:
-            self.assertNotIn("--no-step", fh.read())
+            ui_src = fh.read()
+            self.assertNotIn('"--yes"', ui_src)
         scr6 = _StubScreen(36, 120)
         ui._draw_stage6_launcher(scr6, st, self._col(), 3, 32)
         joined6 = "\n".join(t for _, _, t in scr6.drawn)
@@ -5425,8 +5426,10 @@ class TestVerifyOwedSuspectAndStage7Gates(_EnvIsolatedTestCase):
         scr = _OverlayStubScreen(h=36, w=120)
         ui._draw_hbm_overlay(scr, st, self._col())
         rendered = "\n".join(t for _, _, t in scr.drawn)
+        self.assertIn("VRAM:64->80GiB", rendered)
         self.assertIn("VRAM bound: 64 GiB", rendered)
         self.assertIn("gib_now", rendered)
+        self.assertIn("unlockable to 80 GiB (+16 GiB)", rendered)
 
         # Manual toggle switches to 80 GiB and shows manual override
         self.assertEqual(st.hbm_toggle_vram_gib(), 80.0)
@@ -5440,6 +5443,131 @@ class TestVerifyOwedSuspectAndStage7Gates(_EnvIsolatedTestCase):
         st80 = ui.UIState(cimp_mod, "default", card_label="t1", snap_path=snap80_path, start_stage=2)
         self.assertEqual(st80.info["summary"]["gib_now"], 80)
         self.assertEqual(st80.hbm_vram_gib, 80.0)
+
+    def test_auto_profile_and_auto_card_identification_by_silicon_die_id(self):
+        """Omitting --profile selects the sole configured profile; omitting --card auto-identifies
+        known cards by hardware Die ID (rows 8..15 SHA-256) and auto-mints die_<8hex> for new silicon
+        without clobbering existing cards, while respecting explicit --card."""
+        from pathlib import Path
+        # 1. pick_profile auto-selects sole profile even when default_profile is unset/stale
+        self._save_profile()
+        cfg = cimp_mod.load_file()
+        cfg["profiles"] = {"bench1": dict(cfg["profiles"]["default"])}
+        cfg["default_profile"] = ""
+        cimp_mod.save_file(cfg)
+        with mock.patch.dict(os.environ, {"CIMP_PROFILE": ""}, clear=False):
+            self.assertEqual(cimp_mod.pick_profile(None), "bench1")
+            self.assertEqual(cimp_mod.pick_profile("explicit_p"), "explicit_p")
+
+        # 2. Auto-match existing card by die_dump SHA-256 and auto-mint die_<8hex> for brand-new silicon
+        self._save_profile()
+        plans_dir = ui._profile_plans_dir(cimp_mod, "default")
+        os.makedirs(plans_dir, exist_ok=True)
+        base_snap = json.loads(Path(self.snap_copy).read_text(encoding="utf-8"))
+
+        def _make_snap_with_die(path: Path, seed_word: int) -> str:
+            d = json.loads(json.dumps(base_snap))
+            rows = list(d["rows"])
+            for idx in range(8, 16):
+                rows[idx] = "0x%08x" % (seed_word + idx)
+            d["rows"] = rows
+            path.write_text(json.dumps(d), encoding="utf-8")
+            return ui._snapshot_die_id_sha256(str(path))
+
+        snap_a1 = Path(plans_dir) / "a1-cold.json"
+        snap_a9 = Path(plans_dir) / "a9-cold.json"
+        die_a1 = _make_snap_with_die(snap_a1, 0x11110000)
+        die_a9 = _make_snap_with_die(snap_a9, 0x99990000)
+        self.assertNotEqual(die_a1, die_a9)
+
+        cfg = cimp_mod.load_file()
+        cfg["profiles"]["default"]["card"] = "a1"
+        cfg["profiles"]["default"]["cards"] = {
+            "a1": {"tag": "card a1", "plan_local": plans_dir, "die_dump": snap_a1.name},
+            "a9": {"tag": "card a9", "plan_local": plans_dir, "die_dump": snap_a9.name},
+        }
+        cimp_mod.save_file(cfg)
+
+        # 2a. No --card given -> starts at default a1; seated GPU with a9 die auto-switches to a9
+        st = ui.UIState(cimp_mod, "default", card_label="")
+        self.assertEqual(st.card_label, "a1")
+        self.assertFalse(st._explicit_card_label)
+        lbl_m, why_m = st._resolve_card_label_from_die(die_a9)
+        self.assertEqual((lbl_m, why_m), ("a9", "matched"))
+
+        # 2b. Brand-new GPU die (not a1 or a9) -> auto-mints die_<8hex>, never overwrites a1
+        snap_new = Path(plans_dir) / "a1-cold-20261206T111111.json"
+        die_new = _make_snap_with_die(snap_new, 0xAAAA0000)
+        lbl_n, why_n = st._resolve_card_label_from_die(die_new)
+        self.assertEqual(why_n, "minted")
+        self.assertEqual(lbl_n, "die_" + die_new[:8])
+        renamed = st._switch_active_card_label(lbl_n, rename_snap_path=str(snap_new))
+        self.assertEqual(st.card_label, "die_" + die_new[:8])
+        self.assertTrue(os.path.basename(renamed).startswith("die_" + die_new[:8] + "-"))
+        self.assertTrue(os.path.isfile(renamed))
+        self.assertFalse(st.plan_already_completed)
+        self.assertEqual(st.verify_after_path, "")
+        self.assertIsNone(st.hbm_topo_report)
+
+        # 2b-ii. hbm_load_topo prefers verified postburn 80 GiB snapshot and updates hbm_vram_gib
+        snap80_pb_p = Path(plans_dir) / "a1-postburn-80g.json"
+        d80 = json.loads(json.dumps(base_snap))
+        d80["regs"]["FBP_DISABLE"] = "0x00000024"
+        d80["regs"]["FBP_DEFECTIVE"] = "0x00000024"
+        d80["regs"]["FBP_STATUS"] = "0x00000024"
+        snap80_pb_p.write_text(json.dumps(d80), encoding="utf-8")
+        snap80_pb = str(snap80_pb_p)
+        st_pb = ui.UIState(cimp_mod, "default", card_label="a1", snap_path=str(snap_a1))
+        self.assertEqual(st_pb.hbm_vram_gib, 64.0)
+        st_pb.verify_rc = 0
+        st_pb.verify_after_path = snap80_pb
+        self.assertTrue(st_pb.hbm_load_topo())
+        self.assertEqual(st_pb.hbm_vram_gib, 80.0)
+        self.assertEqual(st_pb.hbm_topo_report["summary"]["active_gib"], 80)
+
+        # 2c. Explicit --card a10 is preserved (never silently overridden)
+        st_exp = ui.UIState(cimp_mod, "default", card_label="a10")
+        self.assertTrue(st_exp._explicit_card_label)
+        lbl_e, why_e = st_exp._resolve_card_label_from_die(die_a9)
+        self.assertEqual(lbl_e, "a10")
+        self.assertEqual(why_e, "explicit_matches:a9")
+
+        # 3. capture_live_snapshot MUST refuse a post-nvidia dirty RECONFIG_OVERRIDE=0xff snapshot
+        dirty_snap = Path(plans_dir) / "a10-cold-dirty.json"
+        dirty_d = json.loads(json.dumps(base_snap))
+        dirty_d.setdefault("per_gpc", {})["reconfig_override"] = ["0xff"] * 8
+        dirty_snap.write_text(json.dumps(dirty_d), encoding="utf-8")
+        self.assertEqual(len(ui._snapshot_dirty_reconfig_override(str(dirty_snap))), 8)
+        self.assertEqual(ui._snapshot_dirty_reconfig_override(str(snap_a1)), [])
+
+        st_d = ui.UIState(cimp_mod, "default", card_label="a1", snap_path=str(snap_a1))
+        with mock.patch.object(st_d, "_check_local_bench_preflight", return_value=(True, "")), \
+             mock.patch.object(st_d, "_controller_lock_busy", return_value=False), \
+             mock.patch.object(st_d, "_check_partial_pending_not_owed", return_value=(True, "")), \
+             mock.patch.object(st_d, "_enforce_bench_gate", return_value=(True, "", {"eff_live": st_d.eff, "live_macs": []})), \
+             mock.patch.object(st_d, "_check_persisted_boot_unconsumed", return_value=(True, "")), \
+             mock.patch.object(cp, "capture_cold_snapshot", return_value=str(dirty_snap)), \
+             mock.patch.object(ui, "read_bench_boot_id", return_value="bid-dirty"), \
+             mock.patch.object(cp, "record_fresh_cold_capture", side_effect=AssertionError("must not record dirty snapshot")):
+            self.assertFalse(st_d.capture_live_snapshot(ext=True))
+            self.assertIn("RECONFIG_OVERRIDE", st_d.status_msg)
+            self.assertEqual(st_d.snap_path, str(snap_a1), "previous clean snapshot must stay intact")
+            self.assertTrue(Path(str(dirty_snap) + ".dirty-post-driver").is_file())
+
+        # 4. AST-audit every _call_prompt() call in cimp_ui.py against its real signature (catches stray col=col etc.)
+        import ast as _ast
+        import inspect as _inspect
+        sig_params = set(_inspect.signature(ui._call_prompt).parameters.keys())
+        ui_src = Path(ui.__file__).read_text(encoding="utf-8")
+        tree = _ast.parse(ui_src)
+        bad_calls = []
+        for node in _ast.walk(tree):
+            if isinstance(node, _ast.Call) and isinstance(node.func, _ast.Name) and node.func.id == "_call_prompt":
+                for kw in node.keywords:
+                    if kw.arg is not None and kw.arg not in sig_params:
+                        bad_calls.append((node.lineno, kw.arg))
+        self.assertEqual(bad_calls, [], f"Invalid kwargs passed to _call_prompt: {bad_calls}")
+
 
     def test_cycle_offwait_hunt_adopt_and_help_overlay(self):
         self._save_profile()

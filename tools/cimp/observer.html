@@ -1,0 +1,1877 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>CiMP Mission Control Observer</title>
+  <style>
+    :root {
+      color-scheme: dark;
+      --bg-chassis: #0d1117;
+      --bg-panel: #131922;
+      --bg-elevated: #192230;
+      --bg-well: #0f151e;
+      --border-rule: #263244;
+      --border-strong: #364761;
+      --ink-primary: #e6edf6;
+      --ink-secondary: #b7c4d6;
+      --ink-muted: #8496ad;
+      --sig-ok: #34d399;
+      --sig-ok-bg: rgba(52, 211, 153, 0.12);
+      --sig-ok-bd: rgba(52, 211, 153, 0.36);
+      --sig-cyan: #38bdf8;
+      --sig-cyan-bg: rgba(56, 189, 248, 0.12);
+      --sig-cyan-bd: rgba(56, 189, 248, 0.36);
+      --sig-warn: #f59e0b;
+      --sig-warn-bg: rgba(245, 158, 11, 0.13);
+      --sig-warn-bd: rgba(245, 158, 11, 0.4);
+      --sig-danger: #f43f5e;
+      --sig-danger-bg: rgba(244, 63, 94, 0.14);
+      --sig-danger-bd: rgba(244, 63, 94, 0.42);
+      --sig-slate: #64748b;
+      --sig-slate-bg: rgba(100, 116, 139, 0.16);
+      --sig-slate-bd: rgba(100, 116, 139, 0.38);
+      --sans: 'Inter', 'Segoe UI', system-ui, -apple-system, sans-serif;
+      --mono: 'JetBrains Mono', 'IBM Plex Mono', ui-monospace, 'SFMono-Regular', Menlo, monospace;
+    }
+
+    * { box-sizing: border-box; }
+
+    body {
+      margin: 0;
+      background: var(--bg-chassis);
+      color: var(--ink-primary);
+      font: 14px/1.45 var(--sans);
+      -webkit-font-smoothing: antialiased;
+    }
+
+    .mono, code, .num {
+      font-family: var(--mono);
+      font-variant-numeric: tabular-nums;
+    }
+
+    /* Top Status Strip */
+    .topbar {
+      position: relative;
+      background: var(--bg-panel);
+      border-bottom: 1px solid var(--border-rule);
+    }
+
+    .topbar-inner {
+      width: min(1720px, 96vw);
+      margin: 0 auto;
+      padding: 10px 0;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 14px;
+      flex-wrap: wrap;
+    }
+
+    .brand-group {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      flex-wrap: wrap;
+    }
+
+    .brand-mark {
+      font: 700 13px/1 var(--mono);
+      letter-spacing: 0.04em;
+      background: var(--sig-cyan);
+      color: #07131c;
+      padding: 6px 9px;
+      border-radius: 4px;
+    }
+
+    .card-ident {
+      display: flex;
+      align-items: baseline;
+      gap: 10px;
+      flex-wrap: wrap;
+    }
+
+    .card-title {
+      font-size: 16px;
+      font-weight: 650;
+      letter-spacing: -0.015em;
+      color: var(--ink-primary);
+    }
+
+    .spec-strip {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+      font-size: 12px;
+      color: var(--ink-secondary);
+    }
+
+    .spec-chip {
+      background: var(--bg-elevated);
+      border: 1px solid var(--border-rule);
+      border-radius: 4px;
+      padding: 2px 7px;
+      white-space: nowrap;
+    }
+
+    .spec-chip b {
+      color: var(--ink-primary);
+      font-weight: 600;
+    }
+
+    .status-right {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      flex-wrap: wrap;
+    }
+
+    .pill-row {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      flex-wrap: wrap;
+    }
+
+    .pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      font: 600 11px/1 var(--mono);
+      padding: 5px 8px;
+      border-radius: 4px;
+      border: 1px solid var(--sig-slate-bd);
+      background: var(--sig-slate-bg);
+      color: var(--ink-secondary);
+      white-space: nowrap;
+    }
+
+    .pill.ok { color: var(--sig-ok); background: var(--sig-ok-bg); border-color: var(--sig-ok-bd); }
+    .pill.info { color: var(--sig-cyan); background: var(--sig-cyan-bg); border-color: var(--sig-cyan-bd); }
+    .pill.warn { color: var(--sig-warn); background: var(--sig-warn-bg); border-color: var(--sig-warn-bd); }
+    .pill.danger { color: var(--sig-danger); background: var(--sig-danger-bg); border-color: var(--sig-danger-bd); }
+    .pill.muted { color: var(--ink-secondary); background: var(--sig-slate-bg); border-color: var(--sig-slate-bd); }
+
+    .conn-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 7px;
+      font: 600 12px/1 var(--mono);
+      color: var(--sig-ok);
+      background: var(--bg-well);
+      border: 1px solid var(--border-rule);
+      border-radius: 4px;
+      padding: 5px 10px;
+    }
+
+    .conn-pill::before {
+      content: '';
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+      background: currentColor;
+      display: inline-block;
+      flex: 0 0 auto;
+    }
+
+    .conn-pill.paused { color: var(--sig-warn); border-color: var(--sig-warn-bd); }
+    .conn-pill.err { color: var(--sig-danger); border-color: var(--sig-danger-bd); }
+
+    /* Main Workspace Container */
+    main {
+      width: min(1720px, 96vw);
+      margin: 14px auto 28px;
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
+    }
+
+    /* 7-Stage Pipeline Stepper */
+    .pipeline-bar {
+      background: var(--bg-panel);
+      border: 1px solid var(--border-rule);
+      border-radius: 6px;
+      padding: 12px 16px;
+    }
+
+    .pipeline-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      margin-bottom: 10px;
+      flex-wrap: wrap;
+    }
+
+    .pipeline-title {
+      font-size: 13px;
+      font-weight: 600;
+      color: var(--ink-primary);
+    }
+
+    .pipeline-summary {
+      font-size: 12px;
+      color: var(--sig-cyan);
+    }
+
+    .stepper {
+      display: grid;
+      grid-template-columns: repeat(7, minmax(0, 1fr));
+      gap: 8px;
+    }
+
+    .step {
+      position: relative;
+      background: var(--bg-well);
+      border: 1px solid var(--border-rule);
+      border-radius: 5px;
+      padding: 9px 10px;
+      min-width: 0;
+    }
+
+    .step.done {
+      border-color: var(--sig-ok-bd);
+      background: linear-gradient(180deg, rgba(52, 211, 153, 0.07), rgba(15, 21, 30, 0.9));
+    }
+
+    .step.active {
+      border-color: var(--sig-cyan);
+      background: linear-gradient(180deg, rgba(56, 189, 248, 0.13), rgba(15, 21, 30, 0.95));
+      box-shadow: inset 0 2px 0 var(--sig-cyan);
+    }
+
+    .step.attention {
+      border-color: var(--sig-warn);
+      background: linear-gradient(180deg, rgba(245, 158, 11, 0.13), rgba(15, 21, 30, 0.95));
+      box-shadow: inset 0 2px 0 var(--sig-warn);
+    }
+
+    .step-top {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+      margin-bottom: 4px;
+    }
+
+    .step-num {
+      font: 700 11px/1 var(--mono);
+      padding: 2px 5px;
+      border-radius: 3px;
+      background: var(--bg-elevated);
+      color: var(--ink-muted);
+    }
+
+    .step.done .step-num { background: var(--sig-ok-bg); color: var(--sig-ok); }
+    .step.active .step-num { background: var(--sig-cyan); color: #06131c; }
+    .step.attention .step-num { background: var(--sig-warn); color: #191103; }
+
+    .step-state {
+      font: 600 10px/1 var(--mono);
+      color: var(--ink-muted);
+    }
+
+    .step.done .step-state { color: var(--sig-ok); }
+    .step.active .step-state { color: var(--sig-cyan); }
+    .step.attention .step-state { color: var(--sig-warn); }
+
+    .step-name {
+      font-size: 12px;
+      font-weight: 600;
+      color: var(--ink-primary);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .step-detail {
+      font-size: 11px;
+      color: var(--ink-muted);
+      margin-top: 2px;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    /* Main Split Bays */
+    .split-grid {
+      display: grid;
+      grid-template-columns: minmax(0, 1.55fr) minmax(380px, 1fr);
+      gap: 14px;
+      align-items: start;
+    }
+
+    .stack {
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
+      min-width: 0;
+    }
+
+    .panel {
+      background: var(--bg-panel);
+      border: 1px solid var(--border-rule);
+      border-radius: 6px;
+      padding: 14px 16px;
+      min-width: 0;
+    }
+
+    .panel-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      flex-wrap: wrap;
+      margin-bottom: 12px;
+      padding-bottom: 8px;
+      border-bottom: 1px solid var(--border-rule);
+    }
+
+    .panel-title {
+      margin: 0;
+      font-size: 15px;
+      font-weight: 650;
+      letter-spacing: -0.01em;
+      color: var(--ink-primary);
+    }
+
+    .panel-meta {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+      font-size: 12px;
+      color: var(--ink-muted);
+    }
+
+    /* Hunt KPI Strip */
+    .kpi-grid {
+      display: grid;
+      grid-template-columns: repeat(7, minmax(0, 1fr));
+      gap: 8px;
+      margin-bottom: 12px;
+    }
+
+    .kpi {
+      background: var(--bg-well);
+      border: 1px solid var(--border-rule);
+      border-radius: 5px;
+      padding: 8px 10px;
+      min-width: 0;
+    }
+
+    .kpi-label {
+      font-size: 11px;
+      color: var(--ink-muted);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .kpi-val {
+      font: 650 20px/1.25 var(--mono);
+      margin-top: 3px;
+      color: var(--ink-primary);
+      white-space: nowrap;
+    }
+
+    .kpi-sub {
+      font-size: 11px;
+      color: var(--ink-muted);
+      margin-top: 2px;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .val-ok { color: var(--sig-ok); }
+    .val-cyan { color: var(--sig-cyan); }
+    .val-warn { color: var(--sig-warn); }
+    .val-danger { color: var(--sig-danger); }
+
+    /* Oscilloscope SVG Chart Bay */
+    .chart-bay {
+      background: var(--bg-well);
+      border: 1px solid var(--border-rule);
+      border-radius: 5px;
+      padding: 10px 12px 8px;
+      margin-bottom: 12px;
+    }
+
+    .chart-bar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      flex-wrap: wrap;
+      margin-bottom: 6px;
+      font-size: 12px;
+      color: var(--ink-secondary);
+    }
+
+    .legend {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      flex-wrap: wrap;
+      font-size: 11px;
+      color: var(--ink-muted);
+    }
+
+    .legend-item {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+    }
+
+    .swatch {
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+      display: inline-block;
+    }
+
+    .swatch-line {
+      width: 14px;
+      height: 2px;
+      border-radius: 1px;
+      display: inline-block;
+    }
+
+    .svg-wrap {
+      width: 100%;
+      min-height: 175px;
+    }
+
+    .svg-wrap svg {
+      width: 100%;
+      height: 185px;
+      display: block;
+    }
+
+    /* Tables */
+    .table-scroll {
+      overflow: auto;
+      max-height: 585px;
+      border: 1px solid var(--border-rule);
+      border-radius: 5px;
+      background: var(--bg-well);
+    }
+
+    .table-scroll.compact {
+      max-height: 195px;
+    }
+
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      text-align: left;
+      font-size: 12px;
+    }
+
+    th, td {
+      padding: 7px 9px;
+      border-bottom: 1px solid rgba(38, 50, 68, 0.7);
+      vertical-align: middle;
+    }
+
+    th {
+      position: sticky;
+      top: 0;
+      z-index: 2;
+      background: var(--bg-elevated);
+      color: var(--ink-muted);
+      font-weight: 600;
+      font-size: 11px;
+      white-space: nowrap;
+    }
+
+    tbody tr:hover {
+      background: rgba(56, 189, 248, 0.04);
+    }
+
+    .tag {
+      display: inline-block;
+      font: 600 10px/1 var(--mono);
+      padding: 3px 6px;
+      border-radius: 3px;
+      border: 1px solid var(--sig-slate-bd);
+      background: var(--sig-slate-bg);
+      color: var(--ink-secondary);
+      white-space: nowrap;
+    }
+
+    .tag.ok { color: var(--sig-ok); background: var(--sig-ok-bg); border-color: var(--sig-ok-bd); }
+    .tag.info { color: var(--sig-cyan); background: var(--sig-cyan-bg); border-color: var(--sig-cyan-bd); }
+    .tag.warn { color: var(--sig-warn); background: var(--sig-warn-bg); border-color: var(--sig-warn-bd); }
+    .tag.danger { color: var(--sig-danger); background: var(--sig-danger-bg); border-color: var(--sig-danger-bd); }
+    .tag.muted { color: var(--ink-secondary); background: var(--sig-slate-bg); border-color: var(--sig-slate-bd); }
+
+    /* Progress bar & Key-Value Grids */
+    .progress-wrap {
+      margin: 8px 0 10px;
+    }
+
+    .progress-row {
+      display: flex;
+      justify-content: space-between;
+      font-size: 12px;
+      color: var(--ink-secondary);
+      margin-bottom: 5px;
+    }
+
+    .progress-track {
+      height: 8px;
+      border-radius: 4px;
+      background: var(--bg-well);
+      border: 1px solid var(--border-rule);
+      overflow: hidden;
+    }
+
+    .progress-fill {
+      height: 100%;
+      width: 0%;
+      background: var(--sig-ok);
+      transition: width 180ms ease-out;
+    }
+
+    .group-chips {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 5px;
+      margin: 8px 0 10px;
+    }
+
+    .kv-grid {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 8px;
+    }
+
+    .kv-grid.two {
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+    }
+
+    .kv {
+      background: var(--bg-well);
+      border: 1px solid var(--border-rule);
+      border-radius: 4px;
+      padding: 7px 9px;
+      min-width: 0;
+    }
+
+    .kv-k {
+      font-size: 11px;
+      color: var(--ink-muted);
+    }
+
+    .kv-v {
+      font: 600 13px/1.3 var(--mono);
+      color: var(--ink-primary);
+      margin-top: 2px;
+      overflow-wrap: anywhere;
+    }
+
+    .engine-row {
+      display: grid;
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+      gap: 7px;
+      margin-bottom: 9px;
+    }
+
+    .engine-box {
+      background: var(--bg-well);
+      border: 1px solid var(--border-rule);
+      border-radius: 4px;
+      padding: 7px 8px;
+    }
+
+    .engine-box.ok { border-color: var(--sig-ok-bd); }
+    .engine-box.fail { border-color: var(--sig-danger-bd); }
+
+    .engine-name {
+      font: 600 11px/1 var(--mono);
+      color: var(--ink-muted);
+    }
+
+    .engine-val {
+      font: 650 13px/1.3 var(--mono);
+      margin-top: 3px;
+    }
+
+    .ifttt-box {
+      margin-top: 10px;
+      padding: 10px 12px;
+      border-radius: 5px;
+      border: 1px solid var(--border-rule);
+      background: var(--bg-well);
+    }
+
+    .ifttt-box.ok { border-left: 3px solid var(--sig-ok); }
+    .ifttt-box.warn { border-left: 3px solid var(--sig-warn); }
+    .ifttt-box.danger { border-left: 3px solid var(--sig-danger); }
+    .ifttt-box.info { border-left: 3px solid var(--sig-cyan); }
+
+    .ifttt-head {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+      margin-bottom: 5px;
+    }
+
+    .ifttt-headline {
+      font-size: 12px;
+      font-weight: 600;
+      color: var(--ink-primary);
+    }
+
+    .ifttt-steps {
+      margin: 4px 0 0;
+      padding-left: 16px;
+      font-size: 12px;
+      color: var(--ink-secondary);
+    }
+
+    .ifttt-steps li { margin: 2px 0; }
+
+    /* Unified Activity Timeline */
+    .filter-bar {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      flex-wrap: wrap;
+    }
+
+    .filter-btn {
+      font: 600 12px/1 var(--sans);
+      padding: 6px 10px;
+      border-radius: 4px;
+      border: 1px solid var(--border-rule);
+      background: var(--bg-well);
+      color: var(--ink-secondary);
+      cursor: pointer;
+    }
+
+    .filter-btn.active {
+      background: var(--sig-cyan-bg);
+      border-color: var(--sig-cyan);
+      color: var(--sig-cyan);
+    }
+
+    .filter-btn:focus-visible, button:focus-visible, select:focus-visible {
+      outline: 2px solid var(--sig-cyan);
+      outline-offset: 2px;
+    }
+
+    .timeline-list {
+      list-style: none;
+      margin: 0;
+      padding: 0;
+      max-height: 290px;
+      overflow: auto;
+      border: 1px solid var(--border-rule);
+      border-radius: 5px;
+      background: var(--bg-well);
+    }
+
+    .tl-item {
+      display: grid;
+      grid-template-columns: 76px 98px minmax(0, 1fr) auto;
+      gap: 10px;
+      align-items: baseline;
+      padding: 7px 11px;
+      border-bottom: 1px solid rgba(38, 50, 68, 0.55);
+      font-size: 12px;
+    }
+
+    .tl-item:last-child { border-bottom: 0; }
+
+    .tl-time {
+      font: 500 11px/1.3 var(--mono);
+      color: var(--ink-muted);
+      white-space: nowrap;
+    }
+
+    .tl-body { min-width: 0; }
+
+    .tl-title {
+      font-weight: 600;
+      color: var(--ink-primary);
+    }
+
+    .tl-detail {
+      color: var(--ink-muted);
+      margin-left: 8px;
+      font-family: var(--mono);
+      font-size: 11px;
+      overflow-wrap: anywhere;
+    }
+
+    .tl-src {
+      font: 500 11px/1.3 var(--mono);
+      color: var(--ink-muted);
+      white-space: nowrap;
+    }
+
+    /* Collapsible Drawers */
+    details.drawer {
+      background: var(--bg-panel);
+      border: 1px solid var(--border-rule);
+      border-radius: 6px;
+      padding: 0;
+    }
+
+    details.drawer > summary {
+      cursor: pointer;
+      list-style: none;
+      padding: 11px 16px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      font-size: 13px;
+      font-weight: 600;
+      color: var(--ink-secondary);
+      user-select: none;
+    }
+
+    details.drawer > summary::-webkit-details-marker { display: none; }
+
+    details.drawer[open] > summary {
+      border-bottom: 1px solid var(--border-rule);
+      color: var(--ink-primary);
+    }
+
+    .drawer-body {
+      padding: 14px 16px;
+    }
+
+    .boot-kpis {
+      display: grid;
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+      gap: 8px;
+      margin-bottom: 12px;
+    }
+
+    .boot-split {
+      display: grid;
+      grid-template-columns: minmax(0, 1.2fr) minmax(0, 1fr);
+      gap: 14px;
+    }
+
+    button.primary {
+      font: 600 12px/1 var(--sans);
+      background: var(--sig-cyan);
+      color: #06131c;
+      border: 0;
+      border-radius: 4px;
+      padding: 7px 12px;
+      cursor: pointer;
+    }
+
+    button.primary:disabled {
+      opacity: 0.45;
+      cursor: not-allowed;
+    }
+
+    select {
+      font: 500 12px/1.2 var(--sans);
+      background: var(--bg-elevated);
+      color: var(--ink-primary);
+      border: 1px solid var(--border-rule);
+      border-radius: 4px;
+      padding: 5px 8px;
+    }
+
+    .file-btn {
+      background: none;
+      border: 0;
+      color: var(--ink-primary);
+      padding: 0;
+      font: 500 12px/1.3 var(--mono);
+      cursor: pointer;
+      text-align: left;
+    }
+
+    .file-btn:hover, .file-btn[aria-pressed='true'] {
+      color: var(--sig-cyan);
+      text-decoration: underline;
+    }
+
+    .report-box {
+      border-left: 2px solid var(--sig-cyan);
+      padding-left: 12px;
+      margin: 10px 0;
+      color: var(--ink-secondary);
+      font-size: 13px;
+    }
+
+    .plain-list {
+      list-style: none;
+      padding: 0;
+      margin: 6px 0 0;
+      font: 12px/1.6 var(--mono);
+      color: var(--ink-secondary);
+      max-height: 200px;
+      overflow: auto;
+    }
+
+    .empty-msg {
+      color: var(--ink-muted);
+      font-size: 12px;
+      padding: 12px;
+    }
+
+    .err-text {
+      color: var(--sig-danger);
+      font-size: 12px;
+    }
+
+    @media (max-width: 1180px) {
+      .split-grid { grid-template-columns: 1fr; }
+      .stepper { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+      .kpi-grid { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+    }
+
+    @media (max-width: 760px) {
+      .stepper { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+      .kpi-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+      .boot-split, .boot-kpis, .engine-row { grid-template-columns: 1fr 1fr; }
+      .tl-item { grid-template-columns: 64px 76px minmax(0, 1fr); }
+      .tl-src { display: none; }
+    }
+  </style>
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <div class="brand-group">
+        <span class="brand-mark">CiMP</span>
+        <div class="card-ident">
+          <span class="card-title" id="card-title">Bench Observer</span>
+          <div class="spec-strip">
+            <span class="spec-chip mono" id="spec-die">die -</span>
+            <span class="spec-chip mono" id="spec-bdf">bdf -</span>
+            <span class="spec-chip" id="spec-product">product -</span>
+            <span class="spec-chip mono" id="spec-geom">- SM / - GiB</span>
+            <span class="spec-chip mono" id="spec-run">run -</span>
+          </div>
+        </div>
+      </div>
+      <div class="status-right">
+        <div class="pill-row" id="safety-pills"></div>
+        <span class="conn-pill" id="connection" aria-live="polite">Connecting</span>
+      </div>
+    </div>
+  </header>
+
+  <main>
+    <section class="pipeline-bar" aria-label="Bench pipeline stages">
+      <div class="pipeline-head">
+        <span class="pipeline-title">Bench workflow pipeline (read-only)</span>
+        <span class="pipeline-summary mono" id="pipeline-summary">Waiting for bench telemetry...</span>
+      </div>
+      <div class="stepper" id="stepper"></div>
+    </section>
+
+    <div class="split-grid">
+      <!-- LEFT BAY: Live Glitch Hunt & Shots -->
+      <div class="stack">
+        <section class="panel" aria-label="Live glitch hunt and shots">
+          <div class="panel-head">
+            <h1 class="panel-title">Glitch hunt &amp; shots</h1>
+            <div class="panel-meta">
+              <span class="mono" id="hunt-run-meta">No active hunt run</span>
+              <span class="tag info" id="hunt-mode-pill">standard</span>
+            </div>
+          </div>
+
+          <div class="kpi-grid">
+            <div class="kpi">
+              <div class="kpi-label">Total shots</div>
+              <div class="kpi-val" id="kpi-total">0</div>
+              <div class="kpi-sub mono" id="kpi-sps">-</div>
+            </div>
+            <div class="kpi">
+              <div class="kpi-label">Holds</div>
+              <div class="kpi-val val-ok" id="kpi-holds">0</div>
+              <div class="kpi-sub mono" id="kpi-win-v">-</div>
+            </div>
+            <div class="kpi">
+              <div class="kpi-label">Poisons</div>
+              <div class="kpi-val val-danger" id="kpi-poisons">0</div>
+              <div class="kpi-sub mono" id="kpi-vrange">-</div>
+            </div>
+            <div class="kpi">
+              <div class="kpi-label">Reboots</div>
+              <div class="kpi-val val-warn" id="kpi-reboots">0</div>
+              <div class="kpi-sub mono" id="kpi-noeff">0 under</div>
+            </div>
+            <div class="kpi">
+              <div class="kpi-label">Best trough</div>
+              <div class="kpi-val val-cyan" id="kpi-trough">-</div>
+              <div class="kpi-sub mono" id="kpi-dcard">-</div>
+            </div>
+            <div class="kpi">
+              <div class="kpi-label">Latest temp</div>
+              <div class="kpi-val" id="kpi-temp">-</div>
+              <div class="kpi-sub mono" id="kpi-phase">-</div>
+            </div>
+            <div class="kpi">
+              <div class="kpi-label">Shot mode</div>
+              <div class="kpi-val" id="kpi-mode" style="font-size:15px;padding-top:4px">standard</div>
+              <div class="kpi-sub mono" id="kpi-warm">-</div>
+            </div>
+          </div>
+
+          <div class="chart-bay">
+            <div class="chart-bar">
+              <span>Rail trough &amp; thermal trace across shots</span>
+              <div class="legend">
+                <span class="legend-item"><span class="swatch-line" style="background:#38bdf8"></span>Trough mV</span>
+                <span class="legend-item"><span class="swatch-line" style="background:#a78bfa"></span>Temp</span>
+                <span class="legend-item"><span class="swatch" style="background:#34d399"></span>HOLD</span>
+                <span class="legend-item"><span class="swatch" style="background:#f43f5e"></span>POISON</span>
+                <span class="legend-item"><span class="swatch" style="background:#f59e0b"></span>REBOOT</span>
+                <span class="legend-item"><span class="swatch" style="background:#64748b"></span>NO_EFFECT</span>
+              </div>
+            </div>
+            <div class="svg-wrap" id="sparkline"></div>
+          </div>
+
+          <div class="table-scroll">
+            <table>
+              <thead>
+                <tr>
+                  <th>#</th>
+                  <th>Time</th>
+                  <th>Phase</th>
+                  <th>V mV</th>
+                  <th>PW</th>
+                  <th>Delay</th>
+                  <th>Trough</th>
+                  <th>Temp</th>
+                  <th>Outcome</th>
+                  <th>Notes</th>
+                </tr>
+              </thead>
+              <tbody id="shots-body"></tbody>
+            </table>
+          </div>
+        </section>
+      </div>
+
+      <!-- RIGHT BAY: Plan/Burn, Snapshot Geometry, Media/ECC, HBM/IFTTT -->
+      <div class="stack">
+        <section class="panel" aria-label="Fuse plan and burn progress">
+          <div class="panel-head">
+            <h2 class="panel-title">Fuse plan &amp; burn progress</h2>
+            <div class="panel-meta">
+              <span class="mono" id="plan-file">No active plan</span>
+              <span class="tag info" id="plan-devid">-</span>
+            </div>
+          </div>
+          <div class="progress-wrap">
+            <div class="progress-row">
+              <span id="plan-ops-label">0 / 0 fuse ops burned</span>
+              <span class="mono" id="plan-pct">0%</span>
+            </div>
+            <div class="progress-track"><div class="progress-fill" id="plan-bar"></div></div>
+          </div>
+          <div class="group-chips" id="plan-groups"></div>
+          <div class="table-scroll compact">
+            <table>
+              <thead>
+                <tr>
+                  <th>Row</th>
+                  <th>Kind</th>
+                  <th>Fields</th>
+                  <th>State</th>
+                </tr>
+              </thead>
+              <tbody id="plan-rows"></tbody>
+            </table>
+          </div>
+        </section>
+
+        <section class="panel" aria-label="Latest silicon snapshot geometry">
+          <div class="panel-head">
+            <h2 class="panel-title">Silicon geometry snapshot</h2>
+            <div class="panel-meta mono" id="snap-meta">No cold snapshot</div>
+          </div>
+          <div class="kv-grid two" id="snap-grid"></div>
+        </section>
+
+        <section class="panel" aria-label="Stage 7 media and ECC receipt">
+          <div class="panel-head">
+            <h2 class="panel-title">Stage 7 Media &amp; ECC receipt</h2>
+            <div class="panel-meta">
+              <span class="mono" id="media-ts">-</span>
+              <span class="tag" id="media-badge">PENDING</span>
+            </div>
+          </div>
+          <div class="engine-row" id="media-engines"></div>
+          <div class="kv-grid" id="media-grid"></div>
+          <div class="err-text" id="media-errors" style="margin-top:6px"></div>
+        </section>
+
+        <section class="panel" aria-label="HBM memory triage and IFTTT">
+          <div class="panel-head">
+            <h2 class="panel-title">HBM memory (cimp mem) &amp; IFTTT</h2>
+            <div class="panel-meta">
+              <span class="mono" id="hbm-ts">-</span>
+              <span class="tag" id="hbm-verdict">NO RECEIPT</span>
+            </div>
+          </div>
+          <div class="kv-grid" id="hbm-grid"></div>
+          <div class="ifttt-box info" id="hbm-ifttt">
+            <div class="ifttt-head">
+              <span class="tag info" id="ifttt-code">WAITING</span>
+              <span class="ifttt-headline" id="ifttt-headline">No HBM receipt recorded yet.</span>
+            </div>
+            <ul class="ifttt-steps" id="ifttt-steps"></ul>
+          </div>
+        </section>
+      </div>
+    </div>
+
+    <!-- Unified Activity Timeline -->
+    <section class="panel" aria-label="Unified bench activity timeline">
+      <div class="panel-head">
+        <h2 class="panel-title">Unified activity timeline</h2>
+        <div class="filter-bar">
+          <button type="button" class="filter-btn active" id="tf-all">All</button>
+          <button type="button" class="filter-btn" id="tf-shots">Shots</button>
+          <button type="button" class="filter-btn" id="tf-burn">Burn</button>
+          <button type="button" class="filter-btn" id="tf-power">Power/Boot</button>
+          <button type="button" class="filter-btn" id="tf-verify">Mem/Media</button>
+          <button type="button" class="filter-btn" id="tf-ai">AI</button>
+        </div>
+      </div>
+      <ul class="timeline-list" id="timeline-list"></ul>
+    </section>
+
+    <!-- Collapsible Boot & Power Cycle Inspector (preserves legacy boot evidence drilldown) -->
+    <details class="drawer" id="boot-drawer">
+      <summary>
+        <span>Boot &amp; power cycle inspector</span>
+        <span class="mono" id="summary" style="font-weight:400;color:var(--ink-muted)">0 attempts</span>
+      </summary>
+      <div class="drawer-body">
+        <div class="boot-kpis">
+          <div class="kv"><div class="kv-k">Shutdown requests</div><div class="kv-v" id="requests">0</div><div class="kpi-sub mono" id="starts"></div></div>
+          <div class="kv"><div class="kv-k">BMC power off</div><div class="kv-v" id="off">0</div><div class="kpi-sub">Confirmed lines</div></div>
+          <div class="kv"><div class="kv-k">Boot ID changes</div><div class="kv-v" id="changed">0</div><div class="kpi-sub">Adjacent attempts</div></div>
+          <div class="kv"><div class="kv-k">Median off-to-on</div><div class="kv-v" id="timing">n/a</div><div class="kpi-sub mono" id="intervals"></div></div>
+        </div>
+        <div class="kv-grid two" style="margin-bottom:12px">
+          <div class="kv"><div class="kv-k">Cycle reasons</div><div class="kv-v" id="causes" style="font-size:12px;font-weight:500"></div></div>
+          <div class="kv"><div class="kv-k">SSH readiness</div><div class="kv-v" id="readiness" style="font-size:12px;font-weight:500"></div></div>
+        </div>
+        <div class="boot-split">
+          <div>
+            <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px">
+              <span style="font-size:12px;font-weight:600">Recorded boot attempts</span>
+              <select id="filter" aria-label="Filter boot attempts">
+                <option value="all">All attempts</option>
+                <option value="cycles">With shutdown requests</option>
+                <option value="issues">Needs attention</option>
+              </select>
+            </div>
+            <div class="table-scroll compact">
+              <table>
+                <thead><tr><th>Source</th><th>Requests</th><th>Boot ID status</th></tr></thead>
+                <tbody id="attempts"></tbody>
+              </table>
+            </div>
+          </div>
+          <div>
+            <div style="font-size:12px;font-weight:600;margin-bottom:6px" id="selected">Select an attempt to inspect boot evidence</div>
+            <ul class="plain-list" id="cycles"></ul>
+            <ul class="plain-list" id="evidence"></ul>
+          </div>
+        </div>
+      </div>
+    </details>
+
+    <!-- Collapsible Local LLM Report Reviewer (collapsed/quiet when no --model is configured) -->
+    <details class="drawer" id="ai-drawer">
+      <summary>
+        <span>Local LLM report reviewer (optional)</span>
+        <span class="mono" style="font-weight:400;color:var(--ink-muted)"><span id="model">disabled</span> / <span id="phase">Disabled</span></span>
+      </summary>
+      <div class="drawer-body">
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap">
+          <span style="font-size:12px;color:var(--ink-muted)" id="saved">Pass --model &lt;id&gt; to enable local report drafting.</span>
+          <button type="button" class="primary" id="review" disabled>Run local review</button>
+        </div>
+        <div class="err-text" id="error" role="alert" style="margin-top:6px"></div>
+        <div class="report-box" id="report"></div>
+        <ul class="plain-list" id="activity"></ul>
+      </div>
+    </details>
+  </main>
+
+  <script>
+    let snap = null;
+    let chosen = null;
+    let busy = false;
+    let timer = null;
+    let tlFilter = 'all';
+    let pendingVisibleRefresh = false;
+
+    const el = (id) => document.getElementById(id);
+    const set = (id, text) => {
+      const node = el(id);
+      if (node) node.textContent = text;
+    };
+
+    function setAttr(node, k, v) {
+      if (node && typeof node.setAttribute === 'function') node.setAttribute(k, v);
+    }
+
+    function esc(s) {
+      return String(s == null ? '' : s)
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;');
+    }
+
+    function fmtElapsed(sec) {
+      if (sec == null || isNaN(sec) || sec < 0) return '-';
+      const s = Math.floor(sec);
+      if (s < 60) return s + 's';
+      const m = Math.floor(s / 60);
+      const r = s % 60;
+      if (m < 60) return m + 'm ' + String(r).padStart(2, '0') + 's';
+      const h = Math.floor(m / 60);
+      return h + 'h ' + String(m % 60).padStart(2, '0') + 'm';
+    }
+
+    function shortTs(ts) {
+      if (!ts) return '-';
+      const s = String(ts);
+      const tIdx = s.indexOf('T');
+      if (tIdx !== -1 && s.length >= tIdx + 9) return s.slice(tIdx + 1, tIdx + 9);
+      return s.length > 16 ? s.slice(0, 16) : s;
+    }
+
+    function makeNode(tag, cls, text) {
+      const n = document.createElement(tag);
+      if (cls) n.className = cls;
+      if (text !== undefined && text !== null) n.textContent = String(text);
+      return n;
+    }
+
+    function lines(id, tag, items) {
+      const box = el(id);
+      if (!box || typeof box.replaceChildren !== 'function') return;
+      box.replaceChildren(
+        ...items.map((text) => {
+          const node = document.createElement(tag);
+          node.textContent = text;
+          return node;
+        }),
+      );
+    }
+
+    function kvItem(label, val, cls) {
+      const box = makeNode('div', 'kv');
+      box.append(makeNode('div', 'kv-k', label));
+      box.append(makeNode('div', 'kv-v' + (cls ? ' ' + cls : ''), val == null || val === '' ? '-' : val));
+      return box;
+    }
+
+    function renderTopBar(d) {
+      const b = d.bench || {};
+      const card = b.card ? 'Card ' + b.card : 'CiMP Bench';
+      const prof = b.profile ? ' (' + b.profile + ')' : '';
+      set('card-title', card + prof);
+      set('spec-die', b.die_id_short ? 'die ' + b.die_id_short.slice(0, 12) : 'die -');
+      set('spec-bdf', b.bdf || 'bdf -');
+      set('spec-product', b.product || (b.pci_did ? 'PCI ' + b.pci_did : 'GPU -'));
+      const smTxt = b.sm_active != null
+        ? b.sm_active + (b.sm_ceiling && b.sm_ceiling !== b.sm_active ? '/' + b.sm_ceiling : '') + ' SM'
+        : '- SM';
+      const vramTxt = b.vram_gib != null ? b.vram_gib + ' GiB' : '- GiB';
+      set('spec-geom', smTxt + ' / ' + vramTxt);
+
+      const ar = b.active_run || null;
+      if (ar && ar.name) {
+        const elTxt = ar.elapsed_s != null ? ' (' + fmtElapsed(ar.elapsed_s) + ')' : '';
+        set('spec-run', ar.name + elTxt);
+      } else {
+        set('spec-run', 'idle');
+      }
+
+      const pillBox = el('safety-pills');
+      if (pillBox && typeof pillBox.replaceChildren === 'function') {
+        const pills = Array.isArray(b.safety_pills) ? b.safety_pills : [];
+        const nodes = pills.map((p) => {
+          const sp = makeNode('span', 'pill ' + (p.tone || 'info'), p.label || p.code || '');
+          if (p.detail) setAttr(sp, 'title', p.detail);
+          return sp;
+        });
+        pillBox.replaceChildren(...nodes);
+      }
+    }
+
+    function renderPipeline(d) {
+      const pipe = d.pipeline || {};
+      set('pipeline-summary', pipe.summary || 'Waiting for bench telemetry...');
+      const box = el('stepper');
+      if (!box || typeof box.replaceChildren !== 'function') return;
+      const stages = Array.isArray(pipe.stages) ? pipe.stages : [];
+      if (!stages.length) {
+        box.replaceChildren();
+        return;
+      }
+      const stateLabel = { done: 'DONE', active: 'ACTIVE', attention: 'CHECK', pending: 'WAIT' };
+      const nodes = stages.map((st) => {
+        const card = makeNode('div', 'step ' + (st.status || 'pending'));
+        const top = makeNode('div', 'step-top');
+        top.append(makeNode('span', 'step-num', '0' + st.stage));
+        top.append(makeNode('span', 'step-state', stateLabel[st.status] || 'WAIT'));
+        card.append(top);
+        card.append(makeNode('div', 'step-name', st.label || ''));
+        const det = makeNode('div', 'step-detail', st.detail || '');
+        setAttr(det, 'title', st.detail || '');
+        card.append(det);
+        return card;
+      });
+      box.replaceChildren(...nodes);
+    }
+
+    function renderSparkline(shots) {
+      const wrap = el('sparkline');
+      if (!wrap) return;
+      const pts = (Array.isArray(shots) ? shots : []).filter((s) => s.trough_mv != null || s.v_mv != null);
+      if (!pts.length) {
+        wrap.innerHTML = '<div class="empty-msg">No rail trough telemetry recorded yet. Start a hunt or load a run directory with adaptive-state.json / shots.jsonl / boot-*.log.</div>';
+        return;
+      }
+      const W = 740, H = 185, padL = 46, padR = 42, padT = 14, padB = 24;
+      const plotW = W - padL - padR;
+      const plotH = H - padT - padB;
+      const yVals = pts.map((s) => (s.trough_mv != null ? s.trough_mv : s.v_mv));
+      let yMin = Math.min(...yVals);
+      let yMax = Math.max(...yVals);
+      if (yMax - yMin < 30) { yMin -= 20; yMax += 20; }
+      else { const pad = Math.round((yMax - yMin) * 0.14); yMin -= pad; yMax += pad; }
+
+      const temps = pts.map((s) => (s.temp_c != null ? s.temp_c : s.temp_raw)).filter((v) => v != null);
+      const hasTemp = temps.length >= 2;
+      let tMin = hasTemp ? Math.min(...temps) : 0;
+      let tMax = hasTemp ? Math.max(...temps) : 1;
+      if (hasTemp && tMax - tMin < 4) { tMin -= 3; tMax += 3; }
+
+      const xFor = (i) => (pts.length === 1 ? padL + plotW / 2 : padL + (i / (pts.length - 1)) * plotW);
+      const yFor = (v) => padT + plotH - ((v - yMin) / Math.max(1, yMax - yMin)) * plotH;
+      const tFor = (v) => padT + plotH - ((v - tMin) / Math.max(1, tMax - tMin)) * plotH;
+
+      const colorMap = { HOLD: '#34d399', POISON: '#f43f5e', REBOOT: '#f59e0b', NO_EFFECT: '#64748b' };
+
+      let grid = '';
+      for (let g = 0; g <= 3; g++) {
+        const frac = g / 3;
+        const gy = (padT + frac * plotH).toFixed(1);
+        const mv = Math.round(yMax - frac * (yMax - yMin));
+        grid += '<line x1="' + padL + '" y1="' + gy + '" x2="' + (W - padR) + '" y2="' + gy + '" stroke="#223044" stroke-width="1" />';
+        grid += '<text x="' + (padL - 6) + '" y="' + (Number(gy) + 3.5) + '" fill="#8496ad" font-size="10" font-family="monospace" text-anchor="end">' + mv + '</text>';
+      }
+
+      const coords = pts.map((s, i) => [xFor(i), yFor(s.trough_mv != null ? s.trough_mv : s.v_mv)]);
+      const polyPts = coords.map((c) => c[0].toFixed(1) + ',' + c[1].toFixed(1)).join(' ');
+      const areaPts =
+        padL + ',' + (padT + plotH) + ' ' + polyPts + ' ' + coords[coords.length - 1][0].toFixed(1) + ',' + (padT + plotH);
+
+      let tempPath = '';
+      if (hasTemp) {
+        const tCoords = [];
+        pts.forEach((s, i) => {
+          const tv = s.temp_c != null ? s.temp_c : s.temp_raw;
+          if (tv != null) tCoords.push(xFor(i).toFixed(1) + ',' + tFor(tv).toFixed(1));
+        });
+        if (tCoords.length >= 2) {
+          tempPath =
+            '<polyline fill="none" stroke="#a78bfa" stroke-width="1.4" stroke-dasharray="4 3" opacity="0.8" points="' +
+            tCoords.join(' ') + '" />' +
+            '<text x="' + (W - padR + 5) + '" y="' + (padT + 8) + '" fill="#a78bfa" font-size="9" font-family="monospace">' + Math.round(tMax) + '</text>' +
+            '<text x="' + (W - padR + 5) + '" y="' + (padT + plotH) + '" fill="#a78bfa" font-size="9" font-family="monospace">' + Math.round(tMin) + '</text>';
+        }
+      }
+
+      let dots = '';
+      pts.forEach((s, i) => {
+        const cx = coords[i][0].toFixed(1);
+        const cy = coords[i][1].toFixed(1);
+        const col = colorMap[s.outcome] || '#64748b';
+        const r = s.outcome === 'HOLD' ? 5.2 : (s.outcome === 'NO_EFFECT' ? 3.2 : 4.2);
+        const tip = '#' + s.n + ' ' + s.outcome + ' (' + s.raw_outcome + ') v=' + (s.v_mv ?? '-') + 'mV trough=' + (s.trough_mv ?? '-') + 'mV';
+        if (s.outcome === 'HOLD') {
+          dots += '<circle cx="' + cx + '" cy="' + cy + '" r="9" fill="rgba(52,211,153,0.22)" stroke="#34d399" stroke-width="1" />';
+          const lblY = Math.max(padT + 10, Number(cy) - 13).toFixed(1);
+          const lblX = Math.min(W - padR - 14, Math.max(padL + 16, Number(cx))).toFixed(1);
+          dots += '<text x="' + lblX + '" y="' + lblY + '" fill="#34d399" font-size="9" font-weight="700" font-family="monospace" text-anchor="middle">HOLD</text>';
+        }
+        dots += '<circle cx="' + cx + '" cy="' + cy + '" r="' + r + '" fill="' + col + '" stroke="#0d1117" stroke-width="1.2"><title>' + esc(tip) + '</title></circle>';
+      });
+
+      const firstN = pts[0].n;
+      const lastN = pts[pts.length - 1].n;
+      const xLabels =
+        '<text x="' + padL + '" y="' + (H - 5) + '" fill="#8496ad" font-size="10" font-family="monospace">Shot #' + esc(firstN) + '</text>' +
+        '<text x="' + (W - padR) + '" y="' + (H - 5) + '" fill="#8496ad" font-size="10" font-family="monospace" text-anchor="end">Shot #' + esc(lastN) + ' (' + pts.length + ' pts)</text>';
+
+      wrap.innerHTML =
+        '<svg viewBox="0 0 ' + W + ' ' + H + '" role="img" aria-label="Trough millivolt sparkline across shots">' +
+        '<defs><linearGradient id="trFill" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="#38bdf8" stop-opacity="0.22"/><stop offset="100%" stop-color="#38bdf8" stop-opacity="0.01"/></linearGradient></defs>' +
+        grid +
+        '<polygon points="' + areaPts + '" fill="url(#trFill)" />' +
+        '<polyline fill="none" stroke="#38bdf8" stroke-width="2" points="' + polyPts + '" />' +
+        tempPath + dots + xLabels +
+        '</svg>';
+    }
+
+    function renderHunt(d) {
+      const h = d.hunt || {};
+      const k = h.kpis || {};
+      const shots = Array.isArray(h.shots) ? h.shots : [];
+      set('hunt-run-meta', h.active_run ? h.active_run + (h.mode ? ' (' + h.mode + ')' : '') : 'No active hunt run');
+      const modePill = el('hunt-mode-pill');
+      if (modePill) {
+        modePill.textContent = h.mode_badge || 'standard';
+        modePill.className = 'tag ' + (h.fast_shot ? 'ok' : 'info');
+      }
+
+      set('kpi-total', String(k.total_shots || 0));
+      set('kpi-sps', k.shots_per_sec != null ? k.shots_per_sec + ' sh/s' : (h.run_count ? h.run_count + ' runs' : '-'));
+      set('kpi-holds', String(k.holds || 0));
+      set('kpi-win-v', h.win && h.win.v_mv != null ? 'win @ ' + h.win.v_mv + ' mV' : 'no hold yet');
+      set('kpi-poisons', String(k.poisons || 0));
+      const vr = Array.isArray(h.v_range_mv) && h.v_range_mv.length === 2 ? h.v_range_mv[0] + '-' + h.v_range_mv[1] + ' mV' : '-';
+      set('kpi-vrange', vr);
+      set('kpi-reboots', String(k.reboots || 0));
+      set('kpi-noeff', (k.no_effect || 0) + ' no-effect');
+      set('kpi-trough', k.best_trough_mv != null ? k.best_trough_mv + ' mV' : '-');
+      set('kpi-dcard', h.d_card_mv != null ? 'd_card ' + h.d_card_mv : (h.win && h.win.base_mv ? 'base ' + h.win.base_mv : '-'));
+      if (k.latest_temp_c != null) set('kpi-temp', k.latest_temp_c.toFixed(1) + ' C');
+      else if (k.latest_temp_raw != null) set('kpi-temp', k.latest_temp_raw + ' raw');
+      else set('kpi-temp', '-');
+      set('kpi-phase', h.planner_phase || '-');
+      set('kpi-mode', h.mode_badge || 'standard');
+      set('kpi-warm', h.warm_start && h.warm_start.v_mv != null ? 'warm ' + h.warm_start.v_mv + ' mV' : 'cold search');
+
+      renderSparkline(shots);
+
+      const tbody = el('shots-body');
+      if (!tbody || typeof tbody.replaceChildren !== 'function') return;
+      if (!shots.length) {
+        const tr = document.createElement('tr');
+        const td = makeNode('td', 'empty-msg', 'No glitch shots logged yet.');
+        setAttr(td, 'colspan', '10');
+        tr.append(td);
+        tbody.replaceChildren(tr);
+        return;
+      }
+      const toneMap = { HOLD: 'ok', POISON: 'danger', REBOOT: 'warn', NO_EFFECT: '' };
+      const rev = [...shots].reverse().slice(0, 120);
+      tbody.replaceChildren(
+        ...rev.map((s) => {
+          const tr = document.createElement('tr');
+          const tempStr = s.temp_c != null ? s.temp_c.toFixed(1) + 'C' : (s.temp_raw != null ? String(s.temp_raw) : '-');
+          const cells = [
+            makeNode('td', 'mono', '#' + s.n),
+            makeNode('td', 'mono', s.time || '-'),
+            makeNode('td', 'mono', s.phase || s.regime || '-'),
+            makeNode('td', 'mono', s.v_mv != null ? s.v_mv : '-'),
+            makeNode('td', 'mono', s.pw_us != null ? s.pw_us : '-'),
+            makeNode('td', 'mono', s.delay_us != null ? s.delay_us : '-'),
+            makeNode('td', 'mono val-cyan', s.trough_mv != null ? s.trough_mv : '-'),
+            makeNode('td', 'mono', tempStr),
+          ];
+          const outTd = document.createElement('td');
+          const badge = makeNode('span', 'tag ' + (toneMap[s.outcome] || ''), s.outcome);
+          if (s.raw_outcome && s.raw_outcome.toLowerCase() !== s.outcome.toLowerCase()) {
+            setAttr(badge, 'title', 'raw: ' + s.raw_outcome);
+          }
+          outTd.append(badge);
+          cells.push(outTd);
+          cells.push(makeNode('td', '', s.notes || (s.regs && s.regs.DSOV ? 'DSOV=' + s.regs.DSOV : '-')));
+          tr.append(...cells);
+          return tr;
+        }),
+      );
+    }
+
+    function renderBurnAndSnap(d) {
+      const burn = d.burn || {};
+      const plan = burn.plan || null;
+      const snapObj = burn.snapshot || null;
+      const bState = (d.bench || {}).burnstate || {};
+
+      if (plan) {
+        set('plan-file', plan.file + (plan.sku ? ' (' + plan.sku + ')' : ''));
+        set('plan-devid', plan.devid_target || 'target');
+        const total = plan.total_ops || 0;
+        const done = plan.burned_ops || (bState.present && bState.last_verify_rc === 0 && !bState.verify_owed && (d.pipeline || {}).cold_verified ? total : 0);
+        const pct = total ? Math.round((done / total) * 100) : 0;
+        set('plan-ops-label', done + ' / ' + total + ' fuse ops (' + (plan.burn_rows_total || 0) + ' IFF + ' + (plan.column_writes_total || 0) + ' col)');
+        set('plan-pct', pct + '%');
+        const bar = el('plan-bar');
+        if (bar && bar.style) bar.style.width = pct + '%';
+
+        const grpBox = el('plan-groups');
+        if (grpBox && typeof grpBox.replaceChildren === 'function') {
+          const extSet = new Set(plan.extended_groups || []);
+          const redSet = new Set(plan.red_groups || []);
+          grpBox.replaceChildren(
+            ...(plan.groups || []).map((g) => {
+              const tone = redSet.has(g) ? 'danger' : (extSet.has(g) ? 'warn' : 'ok');
+              return makeNode('span', 'tag ' + tone, g);
+            }),
+          );
+        }
+
+        const rbody = el('plan-rows');
+        if (rbody && typeof rbody.replaceChildren === 'function') {
+          const rows = Array.isArray(plan.rows) ? plan.rows : [];
+          rbody.replaceChildren(
+            ...rows.map((r) => {
+              const tr = document.createElement('tr');
+              const isBurned = r.status === 'burned' || (done === total && total > 0);
+              tr.append(
+                makeNode('td', 'mono', r.kind === 'column' ? 'R' + r.row + ' b' + r.bit : 'R' + r.row),
+                makeNode('td', 'mono', r.kind),
+                makeNode('td', 'mono', (r.fields || []).join(', ')),
+              );
+              const stTd = document.createElement('td');
+              stTd.append(makeNode('span', 'tag ' + (isBurned ? 'ok' : ''), isBurned ? 'BURNED' : 'PLANNED'));
+              tr.append(stTd);
+              return tr;
+            }),
+          );
+        }
+      } else {
+        set('plan-file', 'No active plan');
+        set('plan-devid', '-');
+        set('plan-ops-label', '0 / 0 fuse ops');
+        set('plan-pct', '0%');
+        const bar = el('plan-bar');
+        if (bar && bar.style) bar.style.width = '0%';
+        const grpBox = el('plan-groups');
+        if (grpBox && typeof grpBox.replaceChildren === 'function') grpBox.replaceChildren();
+        const rbody = el('plan-rows');
+        if (rbody && typeof rbody.replaceChildren === 'function') {
+          const tr = document.createElement('tr');
+          const td = makeNode('td', 'empty-msg', 'No plan JSON in profile/plans.');
+          setAttr(td, 'colspan', '4');
+          tr.append(td);
+          rbody.replaceChildren(tr);
+        }
+      }
+
+      const sGrid = el('snap-grid');
+      if (snapObj) {
+        set('snap-meta', snapObj.label + ' ' + shortTs(snapObj.utc) + ' (' + snapObj.file + ')');
+        if (sGrid && typeof sGrid.replaceChildren === 'function') {
+          const b = d.bench || {};
+          sGrid.replaceChildren(
+            kvItem('Active SMs', b.sm_active != null ? b.sm_active + (b.sm_ceiling ? ' / ' + b.sm_ceiling : '') : '-', 'val-ok'),
+            kvItem('VRAM / FBPs', (b.vram_gib != null ? b.vram_gib + ' GiB' : '-') + (snapObj.fbp_active != null ? ' (' + snapObj.fbp_active + '/12)' : ''), 'val-cyan'),
+            kvItem('GPCs active', snapObj.gpc_active != null ? snapObj.gpc_active + ' / ' + snapObj.gpc_total : '-'),
+            kvItem('DSOV / EN_SW', 'DSOV=' + (snapObj.dsov ?? '-') + ' SW=' + (snapObj.en_sw ?? '-'), snapObj.dsov === 1 ? 'val-ok' : 'val-warn'),
+            kvItem('GFW / FB_LMR', (snapObj.gfw || '-') + ' / ' + (snapObj.fb_lmr || '-')),
+            kvItem('DEVID / SYS_PIPE', (snapObj.pci_did || '-') + ' / ' + (snapObj.sys_pipe_disable || '-')),
+          );
+        }
+      } else {
+        set('snap-meta', 'No cold snapshot');
+        if (sGrid && typeof sGrid.replaceChildren === 'function') {
+          sGrid.replaceChildren(kvItem('Status', 'No snapshot JSON found'));
+        }
+      }
+    }
+
+    function renderVerification(d) {
+      const v = d.verification || {};
+      const m = v.media || {};
+      const h = v.hbm || {};
+
+      // Stage 7 Media & ECC
+      const mBadge = el('media-badge');
+      const mEng = el('media-engines');
+      const mGrid = el('media-grid');
+      if (m.present) {
+        set('media-ts', shortTs(m.ts) + (m.card ? ' (' + m.card + ')' : ''));
+        if (mBadge) {
+          mBadge.textContent = m.pass ? 'PASS' : 'FAIL';
+          mBadge.className = 'tag ' + (m.pass ? 'ok' : 'danger');
+        }
+        const nvdec = m.nvdec || {};
+        const nvjpg = m.nvjpg || {};
+        const ofa = m.ofa || {};
+        const ecc = m.ecc || {};
+        if (mEng && typeof mEng.replaceChildren === 'function') {
+          const mkEng = (name, ok, detail) => {
+            const box = makeNode('div', 'engine-box ' + (ok === true ? 'ok' : (ok === false ? 'fail' : '')));
+            box.append(makeNode('div', 'engine-name', name));
+            box.append(makeNode('div', 'engine-val ' + (ok === true ? 'val-ok' : (ok === false ? 'val-danger' : '')), detail));
+            return box;
+          };
+          mEng.replaceChildren(
+            mkEng('NVDEC', nvdec.ok, nvdec.ok ? (nvdec.active_engines || 5) + ' eng PASS' : (nvdec.ok === false ? 'FAIL' : '-')),
+            mkEng('NVJPG', nvjpg.ok, nvjpg.ok ? nvjpg.cases_passed + '/' + nvjpg.cases_total + ' PASS' : (nvjpg.ok === false ? 'FAIL' : '-')),
+            mkEng('OFA', ofa.ok, ofa.ok ? ofa.cases_passed + '/' + ofa.cases_total + ' PASS' : (ofa.ok === false ? 'FAIL' : '-')),
+            mkEng('ECC BW', ecc.ok, ecc.bandwidth_gibs != null ? ecc.bandwidth_gibs.toFixed(1) + ' GiB/s' : (ecc.ok ? 'PASS' : '-')),
+          );
+        }
+        if (mGrid && typeof mGrid.replaceChildren === 'function') {
+          const rstTxt = m.driver_restored ? (m.nvidia_still_loaded ? 'Restored (nv loaded)' : 'pci-stub restored') : 'Not restored';
+          const xidTxt = String(m.new_xid_count || 0) + (m.new_xids && m.new_xids.length ? ' (' + m.new_xids.join(',') + ')' : '');
+          mGrid.replaceChildren(
+            kvItem('ECC corr / uncorr', (ecc.corr_dram ?? 0) + ' / ' + (ecc.uncorr_dram ?? 0), (ecc.uncorr_dram || 0) > 0 ? 'val-danger' : 'val-ok'),
+            kvItem('New Xids', xidTxt, (m.new_xid_count || 0) > 0 ? 'val-danger' : 'val-ok'),
+            kvItem('Driver restore', rstTxt, m.driver_restored && !m.nvidia_still_loaded ? 'val-ok' : 'val-warn'),
+          );
+        }
+        set('media-errors', (m.errors && m.errors.length) ? m.errors[0] : '');
+      } else {
+        set('media-ts', '-');
+        if (mBadge) { mBadge.textContent = 'PENDING'; mBadge.className = 'tag'; }
+        if (mEng && typeof mEng.replaceChildren === 'function') mEng.replaceChildren();
+        if (mGrid && typeof mGrid.replaceChildren === 'function') {
+          const activeCard = m.active_card || (d.bench || {}).card || '';
+          const otherN = m.other_card_receipts || 0;
+          const emptyMsg = activeCard
+            ? 'No receipt for active card ' + activeCard + (otherN ? ' (' + otherN + ' other-card receipt(s) in timeline)' : '')
+            : 'No media-test-*.json receipt found';
+          mGrid.replaceChildren(kvItem('Status', emptyMsg));
+        }
+        set('media-errors', '');
+      }
+
+      // HBM Memory Receipt & IFTTT
+      const hBadge = el('hbm-verdict');
+      const hGrid = el('hbm-grid');
+      const ifBox = el('hbm-ifttt');
+      const ifCode = el('ifttt-code');
+      if (h.present) {
+        let iterSuffix = '';
+        if (h.iterations_seen) {
+          iterSuffix = ' (' + h.iterations_seen + (h.iterations_seen === 1 ? ' iter' : ' iters') +
+            (h.max_iteration != null && h.max_iteration !== h.iterations_seen ? ', max #' + h.max_iteration : '') + ')';
+        }
+        const devSuffix = h.bdf ? ' [' + h.bdf + ']' : (h.bus_dev ? ' [bus ' + h.bus_dev + ']' : '');
+        set('hbm-ts', shortTs(h.ts) + iterSuffix + devSuffix);
+        const rawSev = (h.ifttt && h.ifttt.severity) || (h.verdict === 'INSUFFICIENT_EVIDENCE' ? 'cyan' : 'info');
+        const sev = h.verdict === 'INSUFFICIENT_EVIDENCE' && rawSev === 'green' ? 'cyan' : rawSev;
+        const tone = sev === 'green' ? 'ok' : (sev === 'red' ? 'danger' : (sev === 'yellow' || sev === 'amber' ? 'warn' : 'info'));
+        if (hBadge) { hBadge.textContent = h.verdict || 'UNKNOWN'; hBadge.className = 'tag ' + tone; }
+        const rr = h.hw_remapped_rows || {};
+        const pendTxt = rr.pending === true ? 'Yes' : (rr.pending === false ? 'No' : '-');
+        const rrTxt = 'C:' + (rr.correctable ?? '-') + ' U:' + (rr.uncorrectable ?? '-') + ' Pend:' + pendTxt;
+        const rrHasObs = rr.correctable != null || rr.uncorrectable != null || rr.pending != null || rr.failure_occurred != null;
+        const rrCls = rr.failure_occurred ? 'val-danger' : (rr.pending ? 'val-warn' : (rrHasObs ? 'val-ok' : ''));
+        const candTxt = h.candidate_pages_64k != null ? String(h.candidate_pages_64k) : '--';
+        const retTxt = h.retired_pages_64k != null ? String(h.retired_pages_64k) : '--';
+        if (hGrid && typeof hGrid.replaceChildren === 'function') {
+          hGrid.replaceChildren(
+            kvItem('VRAM / ECC', (h.vram_gib != null ? h.vram_gib + ' GiB' : '-') + ' / ' + (h.ecc_mode || '-')),
+            kvItem('HW Row Remapper', rrTxt, rrCls),
+            kvItem('64K cand / retired', 'cand: ' + candTxt + ' | retired: ' + retTxt + ' (' + (h.event_count ?? 0) + ' ev)'),
+          );
+        }
+        if (ifBox) ifBox.className = 'ifttt-box ' + tone;
+        if (ifCode) {
+          ifCode.textContent = (h.ifttt && h.ifttt.code) || h.verdict || 'INFO';
+          ifCode.className = 'tag ' + tone;
+        }
+        set('ifttt-headline', (h.ifttt && h.ifttt.headline) || 'HBM receipt loaded.');
+        lines('ifttt-steps', 'li', (h.ifttt && Array.isArray(h.ifttt.steps)) ? h.ifttt.steps : []);
+      } else {
+        set('hbm-ts', '-');
+        if (hBadge) { hBadge.textContent = 'NO RECEIPT'; hBadge.className = 'tag'; }
+        const activeCard = h.active_card || (d.bench || {}).card || '';
+        const otherN = h.other_card_receipts || 0;
+        if (hGrid && typeof hGrid.replaceChildren === 'function') {
+          const emptyMsg = activeCard && otherN
+            ? 'No receipt for active card ' + activeCard + ' (' + otherN + ' other-card receipt(s) in timeline)'
+            : 'Run cimp mem run --save-receipt';
+          hGrid.replaceChildren(kvItem('Status', emptyMsg));
+        }
+        if (ifBox) ifBox.className = 'ifttt-box info';
+        if (ifCode) { ifCode.textContent = 'WAITING'; ifCode.className = 'tag info'; }
+        set('ifttt-headline', activeCard && otherN
+          ? 'No HBM triage receipt for active card ' + activeCard + '.'
+          : 'No HBM triage receipt recorded yet.');
+        lines('ifttt-steps', 'li', []);
+      }
+    }
+
+    function renderTimeline(d) {
+      const all = Array.isArray(d.timeline) ? d.timeline : [];
+      const counts = { all: all.length, shots: 0, burn: 0, power: 0, verify: 0, ai: 0 };
+      all.forEach((e) => { if (e.category in counts) counts[e.category] += 1; });
+      const labels = {
+        all: 'All (' + counts.all + ')',
+        shots: 'Shots (' + counts.shots + ')',
+        burn: 'Burn (' + counts.burn + ')',
+        power: 'Power/Boot (' + counts.power + ')',
+        verify: 'Mem/Media (' + counts.verify + ')',
+        ai: 'AI (' + counts.ai + ')',
+      };
+      for (const k of Object.keys(labels)) {
+        const btn = el('tf-' + k);
+        if (btn) {
+          btn.textContent = labels[k];
+          btn.className = 'filter-btn' + (tlFilter === k ? ' active' : '');
+        }
+      }
+      const list = el('timeline-list');
+      if (!list || typeof list.replaceChildren !== 'function') return;
+      const shown = tlFilter === 'all' ? all : all.filter((e) => e.category === tlFilter);
+      if (!shown.length) {
+        list.replaceChildren(makeNode('li', 'empty-msg', 'No timeline events match this filter.'));
+        return;
+      }
+      list.replaceChildren(
+        ...shown.slice(0, 120).map((e) => {
+          const li = makeNode('li', 'tl-item');
+          li.append(makeNode('span', 'tl-time', shortTs(e.ts)));
+          const bWrap = document.createElement('span');
+          bWrap.append(makeNode('span', 'tag ' + (e.tone || ''), e.badge || e.category || 'EVENT'));
+          li.append(bWrap);
+          const body = makeNode('div', 'tl-body');
+          body.append(makeNode('span', 'tl-title', e.title || ''));
+          if (e.detail) body.append(makeNode('span', 'tl-detail', e.detail));
+          li.append(body);
+          li.append(makeNode('span', 'tl-src', e.source || ''));
+          return li;
+        }),
+      );
+    }
+
+    function drawAttempts() {
+      const fNode = el('filter');
+      const mode = fNode ? fNode.value : 'all';
+      const allAtt = Array.isArray(snap?.attempts) ? snap.attempts : [];
+      const rows = allAtt.filter((a) =>
+        mode === 'cycles'
+          ? a.requests > 0
+          : mode === 'issues'
+            ? a.identity === 'Same boot ID' ||
+              a.identity === 'Boot ID unavailable' ||
+              (a.events || []).some((e) => e.kind === 'drop' || e.kind === 'stop')
+            : true,
+      );
+      if (!rows.some((a) => a.source === chosen)) chosen = rows[0]?.source || null;
+      const body = el('attempts');
+      if (body && typeof body.replaceChildren === 'function') {
+        body.replaceChildren(
+          ...rows.map((a) => {
+            const tr = document.createElement('tr');
+            const td1 = document.createElement('td');
+            const btn = makeNode('button', 'file-btn', a.source);
+            setAttr(btn, 'type', 'button');
+            setAttr(btn, 'aria-pressed', String(a.source === chosen));
+            btn.onclick = () => { chosen = a.source; drawAttempts(); };
+            td1.append(btn);
+            const td2 = makeNode('td', 'mono', String(a.requests || 0));
+            const td3 = makeNode('td', a.identity === 'Same boot ID' ? 'val-warn' : '', a.identity || '');
+            tr.append(td1, td2, td3);
+            return tr;
+          }),
+        );
+      }
+      const a = rows.find((r) => r.source === chosen);
+      set('selected', a ? a.source + ' (' + a.identity + ')' : 'No matching boot attempts.');
+      const cLabels = snap?.cause_labels || {};
+      lines(
+        'cycles',
+        'li',
+        (a?.cycles || []).map((c) => {
+          const reason = (cLabels[c.cause] || c.cause) + (c.cause_line !== null ? ' (L' + c.cause_line + ')' : '');
+          const power = c.request_to_on_s !== null ? 'Off-to-on ' + c.request_to_on_s + ' s' : 'No power-on interval';
+          let ready = ' - SSH not observed';
+          if (c.ready_line !== null) {
+            ready = ' - SSH L' + c.ready_line;
+            if (c.request_to_ssh_s !== null) ready += ' (' + c.request_to_ssh_s + ' s)';
+          }
+          return 'Req L' + c.request_line + ' [' + reason + ']: ' + power + ready;
+        }),
+      );
+      const evs = (a?.events || []).map((e) => 'L' + e.line + '  ' + e.label + (e.time ? ' @ ' + e.time : ''));
+      lines('evidence', 'li', evs.length ? evs : ['No matching power or identity records.']);
+    }
+
+    function paint(d) {
+      snap = d || {};
+      renderTopBar(snap);
+      renderPipeline(snap);
+      renderHunt(snap);
+      renderBurnAndSnap(snap);
+      renderVerification(snap);
+      renderTimeline(snap);
+
+      // Boot & power inspector
+      const n = snap.counts || {};
+      const delays = [...(snap.power_seconds || [])].sort((a, b) => a - b);
+      const causeMap = snap.cycle_causes || {};
+      const causeLabels = snap.cause_labels || {};
+      const causes = Object.entries(causeMap).sort((a, b) => b[1] - a[1]);
+      set('causes', causes.map(([k, count]) => (causeLabels[k] || k) + ' (' + count + ')').join(', ') || 'No shutdown requests recorded.');
+      const timed = snap.ssh_ready_seconds || [];
+      set(
+        'readiness',
+        'SSH answered after ' + (n.ssh_observed || 0) + ' of ' + (n.requests || 0) + ' requests. ' +
+          (timed.length ? timed.length + ' timed (' + timed.reduce((a, b) => a + b, 0) + ' s total).' : 'No request-to-SSH times recorded.'),
+      );
+      set(
+        'summary',
+        (n.attempts || 0) + ' attempts, ' + (n.reuse || 0) + ' reuses, ' + (n.drops || 0) + ' link losses, ' + (n.missing_id || 0) + ' missing boot IDs',
+      );
+      for (const k of ['requests', 'off', 'changed']) set(k, String(n[k] || 0));
+      const startup = snap.startup_seconds || [];
+      set('starts', (n.starts || 0) + ' first-attempt, ' + startup.reduce((a, b) => a + b, 0) + ' s');
+      const mid = Math.floor(delays.length / 2);
+      const median = delays.length % 2 ? delays[mid] : (delays[mid - 1] + delays[mid]) / 2;
+      set('timing', delays.length ? median + ' s' : 'n/a');
+      set('intervals', 'Median of ' + delays.length + ' intervals');
+      drawAttempts();
+
+      // Connection status
+      const conn = el('connection');
+      if (conn) {
+        conn.className = 'conn-pill';
+        conn.textContent = 'Live (' + (snap.state === 'Reviewing' ? '0.25s' : '2.5s') + ')';
+      }
+
+      // Optional Local LLM Reviewer
+      const modelEnabled = Boolean(snap.model);
+      const revBtn = el('review');
+      if (revBtn) revBtn.disabled = !modelEnabled || !(n.attempts > 0) || snap.state === 'Reviewing';
+      set('model', snap.model || 'disabled');
+      set('phase', snap.state || (modelEnabled ? 'Idle' : 'Disabled'));
+      const drafting = snap.state === 'Reviewing';
+      const paragraphs = drafting ? (snap.draft || []) : (snap.report?.paragraphs || []);
+      lines(
+        'report',
+        'p',
+        paragraphs.length
+          ? paragraphs
+          : [
+              !modelEnabled
+                ? 'Local LLM commentary is off (pass --model <id> when launching cimp observe to enable).'
+                : drafting
+                  ? 'Waiting for the first report edit...'
+                  : 'Run a local review to draft a reboot summary from these measurements.',
+            ],
+      );
+      set(
+        'saved',
+        snap.report
+          ? 'Saved ' + snap.report.time + ' (' + (snap.report.counts?.attempts || 0) + ' attempts)'
+          : (modelEnabled ? 'Ready to draft report on demand.' : 'Pass --model <id> to enable local report drafting.'),
+      );
+      const act = Array.isArray(snap.activity) ? snap.activity : [];
+      lines('activity', 'li', act.length ? act : ['No local model review activity yet.']);
+    }
+
+    function scheduleNext() {
+      clearTimeout(timer);
+      timer = null;
+      if (document.hidden) return;
+      timer = setTimeout(refresh, snap?.state === 'Reviewing' ? 250 : 2500);
+    }
+
+    async function refresh(force = false) {
+      clearTimeout(timer);
+      timer = null;
+      if (document.hidden && !force) return;
+      if (busy) {
+        if (force) pendingVisibleRefresh = true;
+        return;
+      }
+      busy = true;
+      try {
+        const r = await fetch('/api/state');
+        if (!r.ok) throw Error('Observer unavailable');
+        paint(await r.json());
+      } catch (e) {
+        const conn = el('connection');
+        if (conn) {
+          conn.className = 'conn-pill err';
+          conn.textContent = 'Connection interrupted (retrying)';
+        }
+        const revBtn = el('review');
+        if (revBtn) revBtn.disabled = true;
+      } finally {
+        busy = false;
+        if (pendingVisibleRefresh && !document.hidden) {
+          pendingVisibleRefresh = false;
+          refresh(true);
+        } else {
+          scheduleNext();
+        }
+      }
+    }
+
+    document.addEventListener('visibilitychange', () => {
+      if (document.hidden) {
+        clearTimeout(timer);
+        timer = null;
+        const conn = el('connection');
+        if (conn) {
+          conn.className = 'conn-pill paused';
+          conn.textContent = 'Paused (tab hidden)';
+        }
+      } else {
+        refresh(true);
+      }
+    });
+
+    for (const key of ['all', 'shots', 'burn', 'power', 'verify', 'ai']) {
+      const btn = el('tf-' + key);
+      if (btn) {
+        btn.onclick = () => {
+          tlFilter = key;
+          if (snap) renderTimeline(snap);
+        };
+      }
+    }
+
+    const filterSel = el('filter');
+    if (filterSel) {
+      filterSel.onchange = () => {
+        if (snap) drawAttempts();
+      };
+    }
+
+    const reviewBtn = el('review');
+    if (reviewBtn) {
+      reviewBtn.onclick = async () => {
+        reviewBtn.disabled = true;
+        set('error', '');
+        try {
+          const r = await fetch('/api/review', {
+            method: 'POST',
+            headers: { 'X-Observer-Action': 'review' },
+          });
+          if (!r.ok) throw Error((await r.json()).error);
+        } catch (e) {
+          set('error', e.message);
+        }
+        await refresh(true);
+      };
+    }
+
+    if (!document.hidden) {
+      refresh(true);
+    }
+  </script>
+</body>
+</html>

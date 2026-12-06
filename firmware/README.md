@@ -1,6 +1,6 @@
 # Firmware and host patches for pico-ga100vfi
 
-Twelve changes to [dalzyu/pico-ga100vfi](https://github.com/dalzyu/pico-ga100vfi), made against commit `e1ebd97`.
+Thirteen changes to [dalzyu/pico-ga100vfi](https://github.com/dalzyu/pico-ga100vfi), made against commit `e1ebd97`.
 Apply them with `git am`:
 
 ```sh
@@ -9,8 +9,14 @@ git am /path/to/cmp170hx-8gb-vfi-tools/firmware/*.patch
 ```
 
 `series` lists them in order. Some are made with one line of context, so apply the whole series on exactly that base.
-Built with pico-sdk 2.3.1 and the Arm GNU toolchain 14.2 for `pico2_w` (RP2350A and RP2350B) and `pico2`, normal and
-debug builds, with no warnings.
+Built with pico-sdk 2.3.1 and the Arm GNU toolchain 14.2 for official Pico 2 / Pico 2 W (RP2350A, ADC on GP26-GP29)
+and Waveshare RP2350B-Plus-W (RP2350B, ADC on GP40-GP47 / GP42=ADC2), normal and debug builds, with no warnings.
+
+> **Board family & DEBUG build note:** Official Raspberry Pi Pico 2 and Pico 2 W use **RP2350A** (build with
+> `-DBOARD_RP2350A=ON`); **RP2350B** (`-DBOARD_RP2350B=ON`) is for QFN-80 RP2350B boards such as the Waveshare
+> RP2350B-Plus-W. Normal bench runs use the stock 150 MHz build (`-DDEBUG=OFF`). The optional `-DDEBUG=ON` build
+> raises DVDD to 1.50 V (above the 1.21 V RP2350 datasheet absolute maximum) for 400 MHz NVVDD ADC tracing and is
+> intended only for short trough-calibration sessions.
 
 | After patch | Firmware marker | What the lab ran |
 |---|---|---|
@@ -19,6 +25,7 @@ debug builds, with no warnings.
 | 0008 | `fw=lab-psr1-push1` | push1, on one card on 2026-11-20 |
 | 0009 | `fw=lab-psr1-push2` | push2, on one card on 2026-11-20 (about 500 shots) |
 | 0011 | `fw=lab-psr1-push3` | push3, from 2026-11-21: card E's goldilocks; the current firmware |
+| 0013 | `fw=lab-psr1-push3 board=<board> build=p3-r1` | adds board + build ID to `v` line for `cimp pico` mismatch/update detection |
 
 `-debug` is appended in the debug build. The lab's push1 and push2 builds arrange the unlock readback of patch 0007
 inside the stock unlock function; here it is a separate function after it, so the patched upstream file never
@@ -186,6 +193,10 @@ aligned store, nothing in between. `rd32` already does a single load. In this re
 `DSOV_SET` write in classify (off by default since `0005`) and by `../tools/diag/enswtest.py`, so the lab's shots
 never went through it; any tool that writes a live register with it (a PCIe PHY register, for example) did. Host
 only, the firmware is unchanged.
+
+## 0013: report board and build ID in `v` status line
+
+The `fw=lab-psr1-push3` marker identifies the firmware variant, not the target board or revision. Patch 0013 appends `board=<FW_BOARD_ID> build=<FW_BUILD_ID>` (for example `board=pico2_w-rp2350a build=p3-r1`) to the `v` status output of `pwmvid`, leaving the existing `fw=lab-psr1-push3` token intact for backward compatibility. Host tooling (`cimp pico`) uses these fields to detect a mismatched board flash (RP2350A vs RP2350B pinouts) and distinguish newer `push3` builds from outdated ones.
 
 ## Not a firmware change: park and rescue
 

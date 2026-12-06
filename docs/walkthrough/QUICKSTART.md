@@ -59,9 +59,9 @@ Full detail: [Section 2](WALKTHROUGH.md#s2). Use a terminal of at least 120 x 40
 |---|---|---|---|
 | 1 Welcome | `T` | | `Bench checks: ALL PASS` |
 | | `R`, then `Enter` | | `LOADED: card1-cold-...json`, `SM 70 -> 126`, `64 GB -> 80 GB` |
-| 2 Fuses | check, then `Enter` | | Three core groups `[x]`, all opt-in groups `[ ]`, `PLAN READY`, a red read-only `ECC cols` line (information only) |
+| 2 Fuses | check, then `Enter` | | Three core groups `[x]`, all opt-in groups `[ ]`, `PLAN READY`, and Red opt-in fuses locked until `[R]` is pressed after Green completes |
 | 3 Brief | read, `S`, then `Enter` | | Every invariant `PASS`, then `Bench plan synced & SHA verified` |
-| 4 Auto-Hunt | `2`, `G` | `HUNT` | `RUNNER: RUNNING`, `STARTING (waiting for the first runner log)`; wait for `GOLDILOCKS HELD` (it moves to Stage 5 by itself) |
+| 4 Auto-Hunt | `1` (or `3`), `G` | `HUNT` | `RUNNER: RUNNING`, `STARTING (waiting for the first runner log)`; wait for `GOLDILOCKS HELD` (it moves to Stage 5 by itself) |
 | 5 Hold Gate | read the brief, `C`, then `B` | | Four `[PASS]` lines, then `CONFIRMED` and `READY` |
 | 6 Burn | `B` | `BURN <n>`, then `GO <row>` for each row | `programmed ..., read back OK` per row, then `BURN COMPLETE (rc=0)`; `Enter` opens Stage 7 |
 | 7 Verify | `C` | `CYCLE` | `COLD CYCLE VERIFIED: boot_id changed` |
@@ -72,12 +72,16 @@ Rules for the stages:
 
 - **Stage 2:** if CiMP asks you to type `UPDATE` on a first card, press Esc and check which card is in the bench.
 - **Stage 2:** on a first card whose `gpc` / `smc` were left empty, the lock fills them without asking.
-- **Stage 4:** trust the `RUNNER:` line. For a few seconds the screen says `STARTING` and `(hunt running; waiting
-  for the first shot)`; do **not** press `G` again. To stop a hunt, press `P`. Hunting never burns.
+- **Stage 4:** keys `1`..`6` pick a hunt mode (`1` Adaptive Turbo with `[A]` SubMode, `2` Slow Single-Dip, `3`
+  Community Train, `4` Init-Phase Scan, `5` Push3 Overlap, `6` Watch Active Run). Trust the `RUNNER:` line. For a
+  few seconds the screen says `STARTING` and `(hunt running; waiting for the first shot)`; do **not** press `G` again.
+  To stop a hunt, press `P`. Hunting never burns.
 - **Stage 5:** do **not** press `A` (ArmCheck). It uses up the held window.
-- **Stage 6:** use the row number printed in each prompt, not 1, 2, 3. A typo just asks again. To stop, type `STOP`
-  (or Ctrl-C) at a `GO` prompt, then go straight to Stage 7. The burner's last line names `vfi_snap.py` and
-  `vfi_burn.py verify`: Stage 7 runs those for you.
+- **Stage 6:** `[B]` burns row by row (`BURN <n>`, then `GO <row>` using the row number printed on screen, not 1, 2,
+  3; a typo just asks again; type `STOP` or Ctrl-C between rows to stop cleanly, then go straight to Stage 7). For
+  Green Core plans only, `[A]` BurnAll runs all rows continuously after typed `BURN ALL` and one `BURN <n>` (never
+  available for Yellow/Red/column writes). The burner's last line names `vfi_snap.py` and `vfi_burn.py verify`: Stage
+  7 runs those for you.
 - **Stage 7:** never press Ctrl-C while the bench is power cycling. Always `[C]` before `[V]`. After `COMPLETE`,
   ignore the `[U]UsePartial->2` key.
 - **Stars** on the stage tabs only mean "visited and finished once"; `5:Hold Gate` never gets one. Follow the `NEXT:`
@@ -103,14 +107,20 @@ Rules for the stages:
   window open ([Section 4, Step 10](WALKTHROUGH.md#s4));
 - a refusal names another profile (`one profile per physical bench`): do not make or pin a second profile; run the
   `--unset` command it prints only if the owner agrees ([Section 6, Step 4](WALKTHROUGH.md#s6));
-- the screen asks you for `ABANDON`, `SUSPECT`, `REBIND`, `REANCHOR`, `REPLACE NICS`, `ENABLE`, `MEDIA OK` or any
-  word you did not expect.
+- the screen asks you for `ABANDON`, `SUSPECT`, `REBIND`, `REANCHOR`, `REPLACE NICS`, `MEDIA OK` or any word you
+  did not expect.
 
 `[V]` said `PARTIAL N of M`? That is normal after a stop: follow [Section 3](WALKTHROUGH.md#s3) (`[U]`, Stage 3 `[S]`,
 a new hunt, then burn the rest). `[V]` said `NOTHING PROGRAMMED (verified on cold boot)`? Nothing landed: press `4`,
 then `G` for a fresh hold with the same plan.
 
-Next steps: the Yellow (extended) tier is a separate, owner-supervised pass after Green is complete
-([Section 7](WALKTHROUGH.md#s7)); a combined Green and Yellow pass is planned for a later release. To run
-the same flow from the command line, see [Section 8](WALKTHROUGH.md#s8); to let an agent do the hunting, see
+Next steps: after Green Core is cold-verified, Yellow opt-in (`sys_pipe`, `nvdec`, `nvjpg_ofa`) and Red native A100
+conversion groups run as a separate post-Green pass ([Section 7](WALKTHROUGH.md#s7), [`docs/CIMP.md`](../CIMP.md)).
+To run the same flow from the command line, see [Section 8](WALKTHROUGH.md#s8); to let an agent do the hunting, see
 [Section 9](WALKTHROUGH.md#s9).
+
+Other useful CiMP commands (`./cimp --help` and [`docs/CIMP.md`](../CIMP.md)):
+- `./cimp pico status` / `./cimp pico flash`: verify and flash fresh RP2350 Pico 2 firmware (also Stage 1/4 `[U]`).
+- `./cimp mem run` / `./cimp mem topo`: SHA-256-pinned `memtest_vulkan` v0.5.0 runner + IFTTT loop and 6-stack HBM2e topology decoder (also Stage 2/7 `[M]`).
+- `./cimp media test`: in-app NVDEC, NVJPG, OFA, and HBM2e ECC hardware verification (also Stage 7 `[T]`).
+- `./cimp a100`, `./cimp observe`, `./cimp support-bundle`: A100 conversion tools, reboot observer, and redacted support bundle.

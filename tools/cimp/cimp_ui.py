@@ -32,6 +32,7 @@ import hashlib
 import inspect
 import io
 import json
+import math
 import os
 import re
 import shutil
@@ -47,16 +48,26 @@ TOOLS = os.path.dirname(HERE)
 REPO = os.path.dirname(TOOLS)
 BURN_DIR = os.path.join(TOOLS, "burn")
 MEM_DIR = os.path.join(TOOLS, "mem")
+HUNTER_DIR = os.path.join(TOOLS, "hunter")
 
-for _d in (HERE, TOOLS, BURN_DIR, MEM_DIR):
+for _d in (HERE, TOOLS, BURN_DIR, MEM_DIR, HUNTER_DIR):
     if _d not in sys.path:
         sys.path.insert(0, _d)
 
 import badblk_plan as bp  # noqa: E402
+import hbm_topo as ht  # noqa: E402
+import mem_runner as mr  # noqa: E402
 import cimp_a100 as ca  # noqa: E402
 import cimp_burn as cb  # noqa: E402
+import cimp_media as cm  # noqa: E402
+import cimp_pico as cpico  # noqa: E402
+import cimp_update as cupd  # noqa: E402
+import threading
 import cimp_plan as cp  # noqa: E402
 import ffcheck as fc  # noqa: E402
+import ffmacro as fm  # noqa: E402
+import adaptive_sampler as AS  # noqa: E402
+import goldilocks_hunt as gh  # noqa: E402
 import vfi_burn as vb  # noqa: E402
 
 STAGES = (
@@ -69,10 +80,19 @@ STAGES = (
     (7, "Verify"),
 )
 
+ADAPTIVE_SUBMODES = ("turbo", "trough", "fast3d", "slow", "overlap")
+
 HUNT_MODES = (
     {
+        "key": "adaptive",
+        "label": "Adaptive Turbo (Thompson 3D + Slow + Push3)",
+        "desc": "Closed-loop Thompson search across regimes + Shot-2 warm-start.",
+        "shot_cap": 350,
+        "args": ["adaptive", "--mode", "turbo", "--min-v", "338", "--max-v", "406", "--budget", "350"],
+    },
+    {
         "key": "slow",
-        "label": "Slow Single-Dip Edge Scan (v=375 mV, s1=-47..-63, fast=0)",
+        "label": "Slow Single-Dip (375 mV, s1=-47..-63, fast=0)",
         "desc": "Single-dip slow-slew scan (fast=0); gentle on card and VRM.",
         "shot_cap": 120,
         "args": ["slow", "--v", "375", "--s1-from", "-47", "--s1-to", "-63", "--s1-step", "4", "--reps", "3",
@@ -80,29 +100,29 @@ HUNT_MODES = (
     },
     {
         "key": "train",
-        "label": "Community Train Ladder (400..350 mV, 3x198 us, fast=1)",
-        "desc": "Phase 2 shallow-to-deep 3-pulse train scan (good first scan on stock card).",
+        "label": "Community Train (400..350 mV, 3x198 us)",
+        "desc": "Manual 3-pulse shallow-to-deep ladder.",
         "shot_cap": 120,
         "args": ["train", "--from", "400", "--to", "350", "--reps", "4", "--pw", "198", "--vr", "750"],
     },
     {
         "key": "init",
-        "label": "Init-Phase Release-Edge Scan (s1 -47..-97, fast=1)",
-        "desc": "Phase 4 init-disturbance scan (s1 -47..-97) looking for sentinel 0 with CRC 0x55.",
+        "label": "Init-Phase Scan (s1 -47..-97, fast=1)",
+        "desc": "Manual init-phase release-edge scan (s1 -47..-97).",
         "shot_cap": 120,
         "args": ["init", "--reps", "3"],
     },
     {
         "key": "overlap",
-        "label": "Push3 Release-Edge Overlap Scan (v=381 mV, s1=-177)",
-        "desc": "Phase 6 push3 overlap scan with restore write crossing the release.",
+        "label": "Push3 Overlap (381 mV, s1=-177, rise 0..17)",
+        "desc": "Manual push3 release-edge overlap scan.",
         "shot_cap": 120,
         "args": ["overlap", "--v", "381", "--s1", "-177", "--rises=0,3,7,11,17", "--reps", "3"],
     },
     {
         "key": "watch",
-        "label": "Attach / Watch Active Run (Read-Only Dashboard)",
-        "desc": "Monitor existing runner logs without launching a new hunt.",
+        "label": "Watch Active Run (Read-Only Dashboard)",
+        "desc": "Monitor existing runner logs without launching.",
         "shot_cap": 0,
         "args": [],
     },
@@ -299,6 +319,30 @@ def _canonical_snapshot_sha256(snap_path: str) -> str:
         return hashlib.sha256(canon).hexdigest().lower()
     except (OSError, ValueError, TypeError):
         return ""
+
+
+def _snapshot_dirty_reconfig_override(snap_path: str) -> list[str]:
+    """Return non-zero per_gpc.reconfig_override entries (e.g. 0xff left by nvidia.ko --temp-driver)."""
+    if not snap_path or not os.path.isfile(snap_path):
+        return []
+    try:
+        with open(snap_path, encoding="utf-8") as fh:
+            obj = json.load(fh)
+        pg = obj.get("per_gpc") if isinstance(obj, dict) else None
+        ro = pg.get("reconfig_override") if isinstance(pg, dict) else None
+        if not isinstance(ro, list):
+            return []
+        dirty = []
+        for v in ro:
+            try:
+                iv = int(str(v), 0)
+            except (ValueError, TypeError):
+                continue
+            if iv != 0:
+                dirty.append(str(v))
+        return dirty
+    except (OSError, ValueError, TypeError):
+        return []
 
 
 def _snapshot_die_id_sha256(snap_path: str, info: dict | None = None) -> str:
@@ -941,6 +985,7 @@ class UIState:
         self._cleared_runs: set[str] = set()
         self._last_known_boot_id: str = ""
         self.eff, self.src, self.cards = cimp_mod.resolve(profile)
+        self._explicit_card_label: bool = bool(card_label and str(card_label).strip())
         self.card_label = (card_label or self.eff.get("card") or "a1").strip()
         self.card_cfg = dict(self.cards.get(self.card_label, {}))
 
@@ -962,6 +1007,11 @@ class UIState:
         self.red_unlocked: bool = False
         self.preburn_fail_detail: str = ""
         self.a100_recovery_state: dict | None = None
+        self.media_test_result: dict | None = None
+        self.media_test_receipt_path: str = ""
+        self.media_test_receipt_sha256: str = ""
+        self.media_test_groups: list[str] = []
+        self.media_test_offer_pending: bool = False
         self.devid_target: int | None = None
         self.include_devidb: bool = True
         self.media_keep_off: dict[str, int] = {}
@@ -974,15 +1024,36 @@ class UIState:
         self.plan_sha: str = self.card_cfg.get("plan_sha256", "")
         self.snap_sha: str = self.card_cfg.get("snapshot_sha256", "")
         self.plan_synced: bool = False
+        self.plan_relock_required: bool = False
         self.prehunt_brief: dict | None = None
         self.prehunt_paths: tuple[str, str] | None = None
         self.brief_scroll: int = 0
 
         # Stage 4: hunt launcher & live dashboard
         self.hunt_mode_idx: int = 0
+        self.adaptive_submode: str = "turbo"
+        self.adaptive_allow_overlap: bool = True
+        self.adaptive_min_v: int = 338
+        self.adaptive_max_v: int = 406
+        self.adaptive_poison_streak: int = 4
+        self.adaptive_fast_shot: bool = False
+        self.adaptive_on_poison_continue: bool = True
+        self.adv_cursor: int = 0
+        self.pico_board: str = "pico2_w"
+        self.pico_auto_bootsel: bool = False
+        self.pico_local: bool = False
+        self.pico_custom_uf2: str = ""
+        self.pico_status: dict | None = None
+        self.pico_error: str = ""
+        self.build_info: dict = cupd.local_build_info()
+        self.update_info: dict | None = None
+        self.update_check_done: bool = False
+        self.update_check_running: bool = False
+        self.update_prompt_shown: bool = False
+        self.update_applied: bool = False
         self.hunt_plan_custom: str = hunt_plan or ""
         self.hunt_plan_error: str = ""
-        self.hunt_plan_shot_cap: int = 120
+        self.hunt_plan_shot_cap: int = 350
         # Probe lead off by default during hunts: it shifts crash thresholds 30-70 mV
         self.trace_probe_on: bool = False
         self.live_temp_enabled: bool = False  # opt-in like `cimp watch --live-temp`
@@ -1074,9 +1145,19 @@ class UIState:
         self.hbm_is_physical: bool = False
         self.hbm_report: dict | None = None
         self.hbm_report_lines: list[str] = []
+        self.hbm_report_from_receipt: bool = False
+        self.hbm_baseline_report: dict | None = None
+        self.hbm_baseline_path: str = ""
+        self.hbm_comparison: dict | None = None
+        self.hbm_comparison_error: str = ""
         self.hbm_error: str = ""
         self.hbm_export_info: dict | None = None
         self.hbm_show_snippet: bool = False
+        self.hbm_show_topo: bool = False
+        self.hbm_topo_report: dict | None = None
+        self.hbm_topo_lines: list[str] = []
+        self.hbm_ifttt: dict | None = None
+        self.hbm_last_receipt_path: str = ""
         self.hbm_scroll: int = 0
 
         # Restore persisted burnstate gate across restarts (fail closed on conflict/corrupt/armed/verify_required markers)
@@ -1326,19 +1407,415 @@ class UIState:
         except (OSError, ValueError) as e:
             self.hunt_plan_error = "custom --hunt-plan invalid JSON (%s): %s" % (os.path.basename(exp), e)
             return False, self.hunt_plan_error
-        if not isinstance(pl, dict) or not any(k in pl for k in ("columns", "steps", "boots")):
-            self.hunt_plan_error = "custom --hunt-plan missing columns/steps (%s)" % os.path.basename(exp)
+        if not isinstance(pl, dict) or not any(k in pl for k in ("columns", "steps", "boots", "adaptive")):
+            self.hunt_plan_error = "custom --hunt-plan missing columns/steps/adaptive (%s)" % os.path.basename(exp)
             return False, self.hunt_plan_error
         pl_card = str(pl.get("card") or "").strip()
         if pl_card and self.card_label and pl_card != self.card_label:
             self.hunt_plan_error = "custom --hunt-plan card=%r does not match active card=%r" % (pl_card, self.card_label)
             return False, self.hunt_plan_error
-        try:
-            self.hunt_plan_shot_cap = int(pl.get("max_shots_per_boot") or 120)
-        except (TypeError, ValueError):
-            self.hunt_plan_shot_cap = 120
+        if pl.get("phase") == "adaptive" and isinstance(pl.get("adaptive"), dict):
+            try:
+                bad_ad = gh.check_plan(pl)
+            except (AttributeError, TypeError, ValueError) as e:
+                self.hunt_plan_error = "custom --hunt-plan invalid (%s): %s" % (os.path.basename(exp), e)
+                return False, self.hunt_plan_error
+            if bad_ad:
+                reasons = "; ".join("; ".join(x[2]) for x in bad_ad if len(x) >= 3)
+                self.hunt_plan_error = "custom --hunt-plan invalid (%s): %s" % (os.path.basename(exp), reasons)
+                return False, self.hunt_plan_error
+            self.hunt_plan_shot_cap = int(pl["adaptive"]["budget"])
+        else:
+            try:
+                self.hunt_plan_shot_cap = int(pl.get("max_shots_per_boot") or 120)
+            except (TypeError, ValueError):
+                self.hunt_plan_shot_cap = 120
         self.hunt_plan_custom = exp
         return True, ""
+
+    def _warm_start_die_id_sha256(self) -> str:
+        """Die digest of the loaded snapshot file from cimp_plan.verified_die_id_sha256: the same reader bootrun
+        applies to the checksummed die dump the bench preflight authenticates; '' if unreadable or conflicting."""
+        if not self.snap_path:
+            return ""
+        return str(cp.verified_die_id_sha256(self.snap_path) or "").strip().lower()
+
+    def warm_start_path(self) -> str:
+        """Private per-die warm-start receipt path (hashed canonical rows 8..15; empty when no die identity)."""
+        die_sha = self._warm_start_die_id_sha256()
+        if not die_sha:
+            return ""
+        pdir = self.cimp.profile_dir(self.profile)
+        return os.path.join(pdir, "warm-start-die-%s.json" % die_sha[:16])
+
+    def warm_start_summary(self) -> str:
+        """Concise 1-line summary of any saved Shot-1 winning receipt verified against this die's identity."""
+        die_sha = self._warm_start_die_id_sha256()
+        p = self.warm_start_path()
+        if not die_sha or not p or not os.path.isfile(p):
+            return ""
+        try:
+            with open(p, encoding="utf-8") as fh:
+                d = json.load(fh)
+            if not isinstance(d, dict):
+                return ""
+            saved_die = str(d.get("die_id_sha256") or "").strip().lower()
+            if saved_die != die_sha:
+                return ""
+            sh = d.get("shot") if isinstance(d.get("shot"), dict) else d
+            reg = sh.get("regime")
+            mv = sh.get("v_dip_mv")
+            vc = d.get("v_closed_mv")
+            dc = d.get("d_card_mv")
+            parts = []
+            if reg and isinstance(mv, (int, float)) and not isinstance(mv, bool) and math.isfinite(mv):
+                parts.append("%s @ %dmV" % (reg, int(mv)))
+            if isinstance(dc, (int, float)) and not isinstance(dc, bool) and math.isfinite(dc):
+                parts.append("d=%.1fmV" % float(dc))
+            if isinstance(vc, (int, float)) and not isinstance(vc, bool) and math.isfinite(vc):
+                parts.append("rc4>%dmV" % int(vc))
+            if parts:
+                return " ".join(parts)
+        except Exception:
+            return ""
+        return ""
+
+    @staticmethod
+    def _finite_mv(val, lo: int = 250, hi: int = 825) -> int | None:
+        if isinstance(val, bool) or not isinstance(val, (int, float)):
+            return None
+        if not math.isfinite(val):
+            return None
+        iv = int(round(val))
+        return iv if lo <= iv <= hi else None
+
+    @staticmethod
+    def _parse_burn_status_record(rec: dict) -> dict[str, int] | None:
+        """Parse all frozen ffmacro.STATUS_REGS entries from a vfi_burn status journal event."""
+        st: dict[str, int] = {}
+        for name, off in fm.STATUS_REGS.items():
+            if name not in rec:
+                return None
+            raw = rec[name]
+            if type(raw) is int:
+                v = raw
+            elif isinstance(raw, str):
+                try:
+                    v = int(raw.strip(), 0)
+                except ValueError:
+                    return None
+            else:
+                return None
+            if not (0 <= v <= 0xFFFFFFFF) or fm.is_bad(v, off):
+                return None
+            st[name] = v
+        return st
+
+    @classmethod
+    def _journal_confirms_plm_window_closed(
+        cls,
+        journal_path: str,
+        *,
+        expected_plan_sha: str = "",
+        expected_snap_sha: str = "",
+    ) -> bool:
+        """Verify one ordered, internally consistent vfi_burn.py post-sense PLM rc=4 refusal journal."""
+        if not journal_path or not os.path.isfile(journal_path):
+            return False
+        plan_want = str(expected_plan_sha or "").strip().lower()
+        snap_want = str(expected_snap_sha or "").strip().lower()
+        # Exact 6-state DFA bound to frozen tools/burn/{vfi_burn,ffmacro}.py post-sense PLM refusal:
+        # 0: start (mode=="burn", matching plan/snap SHAs)
+        # 1: optional pre-session metadata (<=1 each) -> status-before passing fm.entry_problems()==[]
+        # 2: status-after-sense (DSOV==0, PLM!=0xffffffff) -> compute exact expected_why = fm.window_problems()
+        # 3: refused (why == expected_why verbatim)
+        # 4: single terminal end (rc==RC_WINDOW and writes==2: EN_SW_OVERRIDE + CMD_SENSE)
+        # 5: terminal (any trailing event is rejected)
+        state = 0
+        seen_meta: set[str] = set()
+        expected_why: list[str] | None = None
+        try:
+            with open(journal_path, encoding="utf-8") as fh:
+                for line in fh:
+                    ln = line.strip()
+                    if not ln:
+                        continue
+                    try:
+                        rec = json.loads(ln, parse_constant=cls._reject_json_constant)
+                    except ValueError:
+                        return False
+                    if not isinstance(rec, dict) or cls._has_nonfinite_json(rec):
+                        return False
+                    ev = str(rec.get("event") or "").lower()
+                    if state == 0:
+                        if ev != "start":
+                            return False
+                        mode_s = str(rec.get("mode") or "").strip().lower()
+                        if mode_s != "burn":
+                            return False
+                        if plan_want and str(rec.get("plan_sha256") or "").strip().lower() != plan_want:
+                            return False
+                        if snap_want and str(rec.get("snapshot_sha256") or "").strip().lower() != snap_want:
+                            return False
+                        state = 1
+                    elif state == 1:
+                        if ev in ("media_sweep", "extended_confirm", "red_groups"):
+                            if ev in seen_meta:
+                                return False
+                            seen_meta.add(ev)
+                        elif ev == "status-before":
+                            st_before = cls._parse_burn_status_record(rec)
+                            if st_before is None or fm.entry_problems(st_before):
+                                return False
+                            state = 2
+                        else:
+                            return False
+                    elif state == 2:
+                        if ev != "status-after-sense":
+                            return False
+                        st_after = cls._parse_burn_status_record(rec)
+                        if st_after is None:
+                            return False
+                        if st_after["DSOV_STATUS"] != 0 or st_after["PLM_FC"] == 0xFFFFFFFF:
+                            return False
+                        expected_why = fm.window_problems(st_after)
+                        plm_msg = "PLM 0x8200fc=%#010x (want 0xffffffff)" % st_after["PLM_FC"]
+                        if not expected_why or plm_msg not in expected_why:
+                            return False
+                        state = 3
+                    elif state == 3:
+                        if ev != "refused":
+                            return False
+                        if rec.get("why") != expected_why:
+                            return False
+                        state = 4
+                    elif state == 4:
+                        if ev != "end":
+                            return False
+                        end_rc = rec.get("rc")
+                        end_writes = rec.get("writes")
+                        if type(end_rc) is not int or end_rc != vb.RC_WINDOW:
+                            return False
+                        # Pinned vfi_burn.py post-sense refusal performs exactly 2 control writes (EN_SW_OVERRIDE + CMD_SENSE)
+                        if type(end_writes) is not int or end_writes != 2:
+                            return False
+                        state = 5
+                    else:
+                        return False
+        except OSError:
+            return False
+        return state == 5
+
+    @classmethod
+    def _has_nonfinite_json(cls, obj) -> bool:
+        if isinstance(obj, float):
+            return not math.isfinite(obj)
+        if isinstance(obj, dict):
+            return any(cls._has_nonfinite_json(v) for v in obj.values())
+        if isinstance(obj, (list, tuple)):
+            return any(cls._has_nonfinite_json(v) for v in obj)
+        return False
+
+    @staticmethod
+    def _reject_json_constant(tok: str):
+        raise ValueError("non-finite JSON constant %r" % (tok,))
+
+    def warm_start_v_closed_mv(self) -> int | None:
+        """Return verified same-die rc=4 closed-window floor (mV), or None."""
+        p = self.warm_start_path()
+        die_sha = self._warm_start_die_id_sha256()
+        if not p or not die_sha or not os.path.isfile(p):
+            return None
+        try:
+            with open(p, encoding="utf-8") as fh:
+                raw = json.loads(fh.read(), parse_constant=self._reject_json_constant)
+            if (
+                not isinstance(raw, dict)
+                or self._has_nonfinite_json(raw)
+                or raw.get("die_verified") is not True
+                or str(raw.get("die_id_sha256") or "").strip().lower() != die_sha
+            ):
+                return None
+            return self._finite_mv(raw.get("v_closed_mv"))
+        except (OSError, ValueError):
+            return None
+
+    def clear_rc4_closed_window(self) -> tuple[bool, str]:
+        """Clear a recorded per-die rc=4 closed-window floor while preserving valid d_card_mv / shot."""
+        p = self.warm_start_path()
+        die_sha = self._warm_start_die_id_sha256()
+        if not p or not die_sha:
+            msg = "Cannot clear rc=4 floor: verified die identity unavailable."
+            self.log(msg)
+            return False, msg
+        if not os.path.isfile(p):
+            msg = "No rc=4 closed-window floor recorded for this die."
+            self.log(msg)
+            return False, msg
+        try:
+            with open(p, encoding="utf-8") as fh:
+                raw = json.loads(fh.read(), parse_constant=self._reject_json_constant)
+            if (
+                not isinstance(raw, dict)
+                or self._has_nonfinite_json(raw)
+                or raw.get("die_verified") is not True
+                or str(raw.get("die_id_sha256") or "").strip().lower() != die_sha
+            ):
+                msg = "Refused rc=4 floor clear: warm-start file die identity did not match active die."
+                self.log(msg)
+                return False, msg
+            prev_vc = self._finite_mv(raw.get("v_closed_mv"))
+            if prev_vc is None:
+                msg = "No rc=4 closed-window floor recorded for this die."
+                self.log(msg)
+                return False, msg
+            data: dict = {}
+            sh = raw.get("shot")
+            if isinstance(sh, dict) and not self._has_nonfinite_json(sh):
+                clean_sh, _sh_errs = AS.validate_warm_shot_dict(sh)
+                if clean_sh is not None:
+                    data["shot"] = clean_sh
+            dc = raw.get("d_card_mv")
+            if isinstance(dc, (int, float)) and not isinstance(dc, bool) and math.isfinite(dc) and -250.0 <= float(dc) <= 250.0:
+                data["d_card_mv"] = float(dc)
+            if data:
+                data["die_id_sha256"] = die_sha
+                data["die_verified"] = True
+                encoded = json.dumps(data, sort_keys=True, allow_nan=False) + "\n"
+                tmp = "%s.tmp.%d.%d" % (p, os.getpid(), int(time.time() * 1e6))
+                fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                try:
+                    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                        fh.write(encoded)
+                    os.replace(tmp, p)
+                except Exception:
+                    try:
+                        os.unlink(tmp)
+                    except OSError:
+                        pass
+                    raise
+            else:
+                os.unlink(p)
+            msg = "Advanced: Cleared rc=4 closed-window floor (was rc4>%dmV) for this die." % prev_vc
+            self.log(msg)
+            return True, msg
+        except (OSError, ValueError) as e:
+            msg = "Failed to clear rc=4 floor: %s" % e
+            self.log(msg)
+            return False, msg
+
+    def record_rc4_closed_window(
+        self,
+        *,
+        burn_boot_id: str = "",
+        journal_path: str = "",
+        plan_sha: str = "",
+        snap_sha: str = "",
+    ) -> tuple[bool, str]:
+        """Record a verified per-die rc=4 closed-window floor only when burn journal, boot_id, and current-run receipt match."""
+        try:
+            die_sha = self._warm_start_die_id_sha256()
+            p = self.warm_start_path()
+            bid = str(burn_boot_id or "").strip()
+            if not die_sha or not p or not bid or _is_bad_sentinel_bid(bid):
+                return False, "Skipped rc=4 floor update (missing verified die or live boot_id)."
+            if not journal_path or not self._journal_confirms_plm_window_closed(
+                journal_path,
+                expected_plan_sha=plan_sha,
+                expected_snap_sha=snap_sha,
+            ):
+                return False, "Skipped rc=4 floor update (burn journal did not confirm post-sense PLM closed window)."
+
+            # Locate and strictly validate the CURRENT run's adaptive-win.json (never read stale cached shots!)
+            vc = None
+            cand_dirs = []
+            for attr in ("hunt_log_dir", "detached_hunt_run_dir", "_adopted_hunt_run_dir"):
+                d_val = str(getattr(self, attr, "") or "").strip()
+                if d_val and d_val not in cand_dirs:
+                    cand_dirs.append(d_val)
+            for hdir in cand_dirs:
+                wf = os.path.join(hdir, "adaptive-win.json")
+                if not os.path.isfile(wf):
+                    continue
+                try:
+                    with open(wf, encoding="utf-8") as fh:
+                        wobj = json.loads(fh.read(), parse_constant=self._reject_json_constant)
+                except (OSError, ValueError):
+                    continue
+                if not isinstance(wobj, dict) or self._has_nonfinite_json(wobj):
+                    continue
+                if wobj.get("die_verified") is not True:
+                    continue
+                w_die = str(wobj.get("die_id_sha256") or "").strip().lower()
+                w_bid = str(wobj.get("boot_id") or "").strip()
+                if w_die != die_sha or not w_bid or w_bid != bid:
+                    continue
+                wsh = wobj.get("shot") if isinstance(wobj.get("shot"), dict) else wobj
+                cand_vc = self._finite_mv(wsh.get("v_dip_mv"))
+                if cand_vc is not None:
+                    vc = cand_vc
+                    break
+            if vc is None:
+                return False, "Skipped rc=4 floor update (no verified current-boot hold receipt for this die)."
+
+            # Retain only explicitly validated finite fields from any existing same-die profile
+            data: dict = {}
+            prev_vc = None
+            if os.path.isfile(p):
+                try:
+                    with open(p, encoding="utf-8") as fh:
+                        raw = json.loads(fh.read(), parse_constant=self._reject_json_constant)
+                    if (
+                        isinstance(raw, dict)
+                        and raw.get("die_verified") is True
+                        and str(raw.get("die_id_sha256") or "").strip().lower() == die_sha
+                    ):
+                        prev_vc = self._finite_mv(raw.get("v_closed_mv"))
+                        sh = raw.get("shot")
+                        if isinstance(sh, dict) and not self._has_nonfinite_json(sh):
+                            clean_sh, _sh_errs = AS.validate_warm_shot_dict(sh)
+                            if clean_sh is not None:
+                                data["shot"] = clean_sh
+                        dc = raw.get("d_card_mv")
+                        if isinstance(dc, (int, float)) and not isinstance(dc, bool) and math.isfinite(dc) and -250.0 <= float(dc) <= 250.0:
+                            data["d_card_mv"] = float(dc)
+                except (OSError, ValueError):
+                    data = {}
+
+            if prev_vc is not None:
+                vc = max(vc, prev_vc)
+            data["die_id_sha256"] = die_sha
+            data["die_verified"] = True
+            data["v_closed_mv"] = int(vc)
+            data["v_closed_boot_id"] = bid
+            data["v_closed_ts"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+
+            if self._has_nonfinite_json(data):
+                return False, "Skipped rc=4 floor update (non-finite value in receipt)."
+            try:
+                encoded = json.dumps(data, sort_keys=True, allow_nan=False) + "\n"
+                json.loads(encoded, parse_constant=self._reject_json_constant)
+            except (TypeError, ValueError):
+                return False, "Skipped rc=4 floor update (strict JSON serialization failed)."
+
+            os.makedirs(os.path.dirname(p), mode=0o700, exist_ok=True)
+            tmp = "%s.tmp.%d.%d" % (p, os.getpid(), int(time.time() * 1e6))
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                    fh.write(encoded)
+                os.replace(tmp, p)
+            except Exception:
+                try:
+                    os.unlink(tmp)
+                except OSError:
+                    pass
+                return False, "Skipped rc=4 floor update (failed writing private receipt)."
+            msg = "Recorded verified rc=4 closed-window floor v_closed=%d mV -> next hunt will step shallower." % int(vc)
+            self.log(msg)
+            return True, msg
+        except Exception as e:
+            return False, "Skipped rc=4 floor update (%s)." % e
 
     def _default_snap_path(self) -> str:
         pl = self.card_cfg.get("plan_local", "")
@@ -1635,6 +2112,11 @@ class UIState:
         self.verify_clear_refused_reason = ""
         self.verify_clear_recovery_loc = ""
         self.media_acked_card = ""
+        self.media_test_result = None
+        self.media_test_receipt_path = ""
+        self.media_test_receipt_sha256 = ""
+        self.media_test_groups = []
+        self.media_test_offer_pending = False
         self.done_stages.discard(7)
 
     def _record_bench_conflict(self, obj, *, kind: str = "conflict", live: bool = False) -> None:
@@ -1733,6 +2215,8 @@ class UIState:
         )
 
     def _check_local_bench_preflight(self, *, check_extended: bool = True, for_cycle: bool = False) -> tuple[bool, str]:
+        if getattr(self, "update_applied", False):
+            return False, "REFUSED: CiMP was updated on disk; restart `./cimp start` before running bench actions."
         if self._refresh_bench_conflict(for_cycle=for_cycle):
             if check_extended or self.bench_conflict_kind != "extended_state":
                 return False, self._bench_conflict_refusal()
@@ -3091,6 +3575,8 @@ class UIState:
         if self.ext_fuses:
             self.fuse_cursor = min(self.fuse_cursor, len(self.ext_fuses) - 1)
         prev_gib = self.hbm_vram_gib
+        prev_hbm_die = str(((self.hbm_report or {}).get("card_identity") or {}).get("die_id_sha256") or "").strip().lower()
+        new_snap_die = _snapshot_die_id_sha256(path, info)
         gib_updated = False
         if not self._hbm_vram_manual:
             gib_now = info["summary"].get("gib_now")
@@ -3098,13 +3584,22 @@ class UIState:
                 self.hbm_vram_gib = float(gib_now)
                 self._hbm_vram_source = "from loaded snapshot current gib_now"
                 gib_updated = (self.hbm_vram_gib != prev_gib)
-        if gib_updated or self.hbm_report is not None or self.hbm_export_info is not None or self.hbm_error:
+        if self.hbm_report_from_receipt and self.hbm_report is not None:
+            # Saved capture stays strictly bound to its own card_identity; never adopt the newly selected card.
+            self.hbm_export_info = None
+            self._hbm_refresh_comparison()
+        elif prev_hbm_die and new_snap_die and prev_hbm_die != new_snap_die:
+            # Switching to a different physical die clears prior card live HBM inputs and baseline.
+            self.hbm_clear()
+        elif gib_updated or self.hbm_report is not None or self.hbm_export_info is not None or self.hbm_error:
             self.hbm_export_info = None
             if self.hbm_has_inputs():
                 self.hbm_run_triage()
             else:
                 self.hbm_report = None
                 self.hbm_report_lines = []
+                self.hbm_comparison = None
+                self.hbm_comparison_error = ""
                 self.hbm_error = ""
                 self.hbm_scroll = 0
         self.done_stages.add(1)
@@ -3159,6 +3654,99 @@ class UIState:
             os.path.basename(path), info["summary"]["sm_now"], info["summary"]["sm_ceiling"],
             info["summary"]["gib_now"], info["summary"]["gib_ceiling"], info["summary"]["ff_rows_free"]))
         return True
+
+    def _build_card_die_index(self) -> tuple[dict[str, str], dict[str, str]]:
+        """Build (die_sha -> card_label, card_label -> die_sha) across registered cards in this profile."""
+        die_to_label: dict[str, str] = {}
+        label_to_die: dict[str, str] = {}
+        plans_dir = _profile_plans_dir(self.cimp, self.profile)
+        for lbl in sorted((self.cards or {}).keys()):
+            cfg_c = self.cards.get(lbl) or {}
+            if not isinstance(cfg_c, dict):
+                continue
+            dsha = str(cfg_c.get("die_id_sha256") or "").strip().lower()
+            if not dsha:
+                dd = str(cfg_c.get("die_dump") or "").strip()
+                if dd:
+                    for base in (str(cfg_c.get("plan_local") or "").strip(), plans_dir):
+                        if not base:
+                            continue
+                        cand = os.path.join(base, dd) if not os.path.isabs(dd) else dd
+                        if os.path.isfile(cand):
+                            dsha = _snapshot_die_id_sha256(cand)
+                            if dsha:
+                                break
+            if dsha:
+                label_to_die[lbl] = dsha
+                die_to_label.setdefault(dsha, lbl)
+        return die_to_label, label_to_die
+
+    def _resolve_card_label_from_die(self, die_sha: str) -> tuple[str, str]:
+        """Resolve target card label from live silicon Die ID when --card was not explicitly forced."""
+        dsha = str(die_sha or "").strip().lower()
+        if not dsha:
+            return self.card_label, ""
+        die_to_label, label_to_die = self._build_card_die_index()
+        if self._explicit_card_label:
+            matched = die_to_label.get(dsha, "")
+            if matched and matched != self.card_label:
+                return self.card_label, "explicit_matches:" + matched
+            return self.card_label, ""
+        matched = die_to_label.get(dsha, "")
+        if matched:
+            return matched, "matched"
+        cur_die = label_to_die.get(self.card_label, "")
+        if cur_die and cur_die != dsha:
+            for n in (8, 12, 16, 24):
+                cand = "die_" + dsha[:n]
+                if cand not in self.cards or label_to_die.get(cand) == dsha:
+                    return cand, "minted"
+            return "die_" + dsha[:16], "minted"
+        return self.card_label, ""
+
+    def _switch_active_card_label(self, new_label: str, *, rename_snap_path: str = "") -> str:
+        """Switch active UIState card_label cleanly and optionally rename a freshly captured snapshot."""
+        old_label = self.card_label
+        final_snap = rename_snap_path
+        if rename_snap_path and os.path.isfile(rename_snap_path):
+            dname = os.path.dirname(rename_snap_path)
+            bname = os.path.basename(rename_snap_path)
+            old_prefix = old_label + "-"
+            if bname.startswith(old_prefix):
+                new_bname = new_label + "-" + bname[len(old_prefix):]
+                cand_p = os.path.join(dname, new_bname)
+                if not os.path.exists(cand_p):
+                    try:
+                        os.replace(rename_snap_path, cand_p)
+                        final_snap = cand_p
+                    except OSError:
+                        final_snap = rename_snap_path
+        self.card_label = new_label
+        self.card_cfg = dict((self.cards or {}).get(new_label, {}))
+        self.plan_path = self._default_plan_path()
+        self.plan_sha = self.card_cfg.get("plan_sha256", "")
+        self.snap_sha = self.card_cfg.get("snapshot_sha256", "")
+        self.plan_synced = False
+        self.plan_relock_required = False
+        self.plan_already_completed = False
+        self.retired_snapshot_reason = ""
+        self.verify_rc = None
+        self.verify_after_path = ""
+        self.prehunt_brief = None
+        self.prehunt_paths = None
+        self.hbm_report = None
+        self.hbm_report_from_receipt = False
+        self.hbm_report_lines = []
+        self.hbm_ifttt = None
+        self.hbm_topo_report = None
+        self.hbm_topo_lines = []
+        self.hbm_error = ""
+        self._hbm_vram_manual = False
+        try:
+            self.burnstate = _load_burnstate_safe(self.cimp, self.profile, self.card_label, cfg=self.eff)
+        except Exception:
+            pass
+        return final_snap
 
     def capture_live_snapshot(self, ext: bool = False) -> bool:
         ok_pf, why_pf = self._check_local_bench_preflight(check_extended=True)
@@ -3234,6 +3822,29 @@ class UIState:
         self._note_boot_id(cap_bid)
         cap_ts = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
         if saved and os.path.isfile(saved):
+            dirty_ro = _snapshot_dirty_reconfig_override(str(saved))
+            if dirty_ro:
+                try:
+                    os.replace(str(saved), str(saved) + ".dirty-post-driver")
+                except OSError:
+                    pass
+                self.log(
+                    "REFUSED: press [7] then [C] to cold-cycle first (post-nvidia RECONFIG_OVERRIDE=%s shifts SM count)."
+                    % dirty_ro[0]
+                )
+                return False
+            cap_die = _snapshot_die_id_sha256(str(saved))
+            if cap_die:
+                resolved_lbl, resolve_why = self._resolve_card_label_from_die(cap_die)
+                if resolved_lbl and resolved_lbl != self.card_label:
+                    saved = self._switch_active_card_label(resolved_lbl, rename_snap_path=str(saved))
+                    if resolve_why == "matched":
+                        self.log("Auto-identified seated GPU by silicon Die ID -> card %s (die=%s)" % (resolved_lbl, cap_die[:12]))
+                    elif resolve_why == "minted":
+                        self.log("New silicon detected (die=%s) -> auto-assigned card %s (no --card needed)" % (cap_die[:12], resolved_lbl))
+                elif resolve_why.startswith("explicit_matches:"):
+                    other_lbl = resolve_why.split(":", 1)[1]
+                    self.log("NOTE: seated silicon die=%s matches existing card %s (keeping explicit --card %s)" % (cap_die[:12], other_lbl, self.card_label))
             try:
                 with _bench_locked(self.cimp, self.profile, cfg=eff_live, live_macs=live_macs):
                     _call_with_supported_kwargs(
@@ -3386,7 +3997,7 @@ class UIState:
         return None
 
     def toggle_fuse_at_cursor(self, confirm_token: str = "", media_keep_off_val=None,
-                              media_sweep_path: str = "") -> tuple[bool, str]:
+                              media_sweep_path: str = "", override_done: bool = False) -> tuple[bool, str]:
         if not self.ext_fuses:
             return False, "Load or capture a cold snapshot first."
         item = self.ext_fuses[self.fuse_cursor]
@@ -3396,6 +4007,24 @@ class UIState:
             self.log(msg)
             return False, msg
         turning_on = not self.groups.get(key, False)
+        if turning_on and item.get("tier") == "red" and item.get("live_regs_ok") is False:
+            why_inel = item.get("live_regs_note") or item.get("current") or "ineligible on this card"
+            msg = "%s is INELIGIBLE on this card (%s)" % (item["label"], why_inel)
+            self.log(msg)
+            return False, msg
+        if turning_on and item.get("has_change") is False:
+            if item.get("live_regs_ok") is False:
+                why_inel = item.get("live_regs_note") or item.get("current") or "ineligible on this card"
+                msg = "%s is INELIGIBLE on this card (%s)" % (item["label"], why_inel)
+                self.log(msg)
+                return False, msg
+            if not (override_done or (confirm_token or "").strip().upper() == "OVERRIDE"):
+                msg = (
+                    "%s is already at target on silicon (0 records needed); "
+                    "type OVERRIDE to select anyway."
+                ) % item["label"]
+                self.log(msg)
+                return False, msg
         if item.get("tier") == "red":
             if not self.red_unlocked:
                 msg = "%s is LOCKED: unlock Red tier first via [R]" % item["label"]
@@ -3632,12 +4261,12 @@ class UIState:
         if self.ext_fuses:
             self.fuse_cursor = min(self.fuse_cursor, len(self.ext_fuses) - 1)
         self.recompute_preview()
-        msg = "RED tier unlocked (all Red FF + column items start OFF; Space toggles, [R] applies A100 preset)."
+        msg = "RED tier unlocked (all Red items start OFF; Space toggles pending fuses, [R] prompts for A100 preset)."
         self.log(msg)
         return True, msg
 
     def enable_red_a100_preset(self, include_nvlink: bool = False, include_opengl: bool = False) -> tuple[bool, str]:
-        """Select the full Red A100 conversion preset (speed_select, reconfig, col_fp64, col_ecc, col_row_remap, a100_devid)."""
+        """Select pending items from the Red A100 conversion preset (skipping fuses already at target or ineligible)."""
         if not self.red_unlocked:
             msg = "Red A100 preset requires unlocking Red tier first (press [R])."
             self.log(msg)
@@ -3646,25 +4275,496 @@ class UIState:
         if not ok:
             self.log(why)
             return False, why
+        preset = {"speed_select", "reconfig", "col_fp64", "col_ecc", "col_row_remap", "a100_devid"}
+        if include_nvlink:
+            preset.add("nvlink")
+        if include_opengl:
+            preset.add("col_opengl")
+        by_key = {it["key"]: it for it in self.ext_fuses}
+        selected: list[str] = []
+        skipped: list[str] = []
+        for g in sorted(preset):
+            it = by_key.get(g)
+            if it is not None and (it.get("has_change") is False or it.get("live_regs_ok") is False):
+                skipped.append(g)
+            else:
+                selected.append(g)
+        if not selected:
+            msg = "RED A100 preset: all preset fuses are already at target or ineligible on silicon (nothing selected)."
+            self.log(msg)
+            return False, msg
         for g in cp.PROVEN_GROUPS:
             self.groups[g] = False
         for g in cp.EXTENDED_GROUPS:
             self.groups[g] = False
         self.media_keep_off.clear()
         self.media_sweep_path = ""
-        preset = {"speed_select", "reconfig", "col_fp64", "col_ecc", "col_row_remap", "a100_devid"}
-        if include_nvlink:
-            preset.add("nvlink")
-        if include_opengl:
-            preset.add("col_opengl")
+        sel_set = set(selected)
         for g in cp.RED_GROUPS:
-            self.groups[g] = (g in preset)
+            self.groups[g] = (g in sel_set)
         self.plan_synced = False
         self._invalidate_preburn()
         self.recompute_preview()
-        msg = "RED A100 preset selected (%s); press [Enter] to lock plan -> Stage 3." % ", ".join(sorted(preset))
+        skip_note = (" (skipped already-set/ineligible: %s)" % ", ".join(skipped)) if skipped else ""
+        msg = "RED A100 preset selected (%s)%s; press [Enter] to lock plan -> Stage 3." % (
+            ", ".join(selected), skip_note
+        )
         self.log(msg)
         return True, msg
+
+    # -- Advanced CLI flag drawer helpers (Stage 2 / Stage 4 [X])
+
+    def _invalidate_plan_lock(self) -> None:
+        """Invalidate locked plan + Stage 3/5 state whenever plan-shaping flags change."""
+        had_locked = bool(self.plan_sha or (self.plan_path and os.path.isfile(self.plan_path)))
+        self.plan_synced = False
+        self.plan_sha = ""
+        if had_locked:
+            self.plan_relock_required = True
+        self.prehunt_brief = None
+        self.prehunt_paths = None
+        self.done_stages.discard(3)
+        self._invalidate_preburn()
+
+    def _preview_plan_sha256(self) -> str:
+        """Return lowercase SHA-256 of the current Stage 2/Advanced preview plan bytes, or '' if unavailable."""
+        prev = self.recompute_preview() if self.info else self.preview
+        if isinstance(prev, dict) and prev.get("state") == "ok" and prev.get("plan_bytes"):
+            return hashlib.sha256(prev["plan_bytes"]).hexdigest().lower()
+        return ""
+
+    def _check_plan_lock_current(self) -> tuple[bool, str]:
+        """Locked plan is current: not invalidated, SHA set and matching the file, and an exact match for a
+        successful current preview. Used before Stage 5 verify, arm-check and Stage 6 burn."""
+        if self.plan_relock_required:
+            return False, "REFUSED: plan options changed since the Stage 3 lock (DEVIDB / target); re-lock in Stage 3"
+        if not self.plan_sha or not self.plan_path or not os.path.isfile(self.plan_path):
+            return False, "REFUSED: no current locked plan; lock the plan in Stage 3"
+        try:
+            file_sha = fc.sha256_file(self.plan_path).lower()
+        except OSError as e:
+            return False, "REFUSED: locked plan unreadable (%s); re-lock in Stage 3" % e
+        if file_sha != self.plan_sha.strip().lower():
+            return False, "REFUSED: locked plan file SHA %s != lock %s; re-lock in Stage 3" % (file_sha[:12], self.plan_sha[:12])
+        if not self.info:
+            return False, "REFUSED: no cold snapshot loaded, so the locked plan cannot be compared with a current preview"
+        prev = self.recompute_preview()
+        if not isinstance(prev, dict) or prev.get("state") != "ok" or not prev.get("plan_bytes"):
+            detail = (prev or {}).get("detail") if isinstance(prev, dict) else "no preview"
+            return False, "REFUSED: current preview failed (%s), so the locked plan cannot be compared" % (
+                str(detail or (prev or {}).get("state") or "no preview").splitlines()[0][:100],)
+        prev_sha = hashlib.sha256(prev["plan_bytes"]).hexdigest().lower()
+        if prev_sha != file_sha:
+            return False, "REFUSED: current Stage 2/Advanced preview SHA (%s) differs from locked plan SHA (%s); re-lock in Stage 3" % (
+                prev_sha[:12], file_sha[:12])
+        return True, ""
+
+    def toggle_include_devidb(self) -> tuple[bool, str]:
+        """Toggle DEVIDB (0x20F5) alongside DEVIDA (0x20B5) for a100_devid plans (CLI --no-devidb)."""
+        self.include_devidb = not self.include_devidb
+        self._invalidate_plan_lock()
+        self.recompute_preview()
+        relock = " (re-lock in Stage 3 required)" if self.plan_relock_required else ""
+        msg = (
+            "Advanced: DEVIDB ON (DEVIDA+DEVIDB, 2 rows: c2/b37+b38)%s" % relock
+            if self.include_devidb
+            else "Advanced: DEVIDB OFF (--no-devidb; DEVIDA only, 1 row: c2/b37)%s" % relock
+        )
+        self.log(msg)
+        return True, msg
+
+    def cycle_devid_target(self) -> tuple[bool, str]:
+        """Cycle a100_devid target: Auto -> 0x20B5 -> 0x20C2 -> Auto (CLI --devid-target)."""
+        order = (None, 0x20B5, 0x20C2)
+        cur = self.devid_target if self.devid_target in order else None
+        self.devid_target = order[(order.index(cur) + 1) % len(order)]
+        self._invalidate_plan_lock()
+        self.recompute_preview()
+        lbl = "Auto (0x20B5 / rollback 0x20C2)" if self.devid_target is None else ("%#06x" % self.devid_target)
+        relock = " (re-lock in Stage 3 required)" if self.plan_relock_required else ""
+        msg = "Advanced: DevID target = %s%s" % (lbl, relock)
+        self.log(msg)
+        return True, msg
+
+    def toggle_adaptive_overlap(self) -> tuple[bool, str]:
+        """Toggle push3 release-edge overlap escalation in adaptive hunts (CLI --no-overlap)."""
+        self.adaptive_allow_overlap = not self.adaptive_allow_overlap
+        msg = (
+            "Advanced: Push3 overlap AUTO on lab-psr1-push3"
+            if self.adaptive_allow_overlap
+            else "Advanced: Push3 overlap OFF (--no-overlap)"
+        )
+        self.log(msg)
+        return True, msg
+
+    ADAPTIVE_VBANDS = ((338, 406), (350, 406), (325, 406), (338, 450), (388, 450))
+    ADAPTIVE_SAFE_FLOOR_DEFAULT = 338
+
+    def next_adaptive_vband(self) -> tuple[int, int]:
+        """Return the next (min_v, max_v) band in the Stage 4 [X] cycle."""
+        cur = (self.adaptive_min_v, self.adaptive_max_v)
+        idx = self.ADAPTIVE_VBANDS.index(cur) if cur in self.ADAPTIVE_VBANDS else 0
+        return self.ADAPTIVE_VBANDS[(idx + 1) % len(self.ADAPTIVE_VBANDS)]
+
+    def cycle_adaptive_vband(self, *, confirm_low_floor: bool = False) -> tuple[bool, str]:
+        """Cycle adaptive voltage search band (CLI --min-v / --floor / --max-v).
+
+        Any band lowering the hard floor below 338 mV (e.g. 325..406) requires
+        confirm_low_floor=True; otherwise it is safely skipped to the next >=338 mV band.
+        """
+        bands = self.ADAPTIVE_VBANDS
+        cur = (self.adaptive_min_v, self.adaptive_max_v)
+        idx = bands.index(cur) if cur in bands else 0
+        nxt_idx = (idx + 1) % len(bands)
+        nxt = bands[nxt_idx]
+        skipped_low = False
+        if nxt[0] < self.ADAPTIVE_SAFE_FLOOR_DEFAULT and not confirm_low_floor:
+            skipped_low = True
+            for step in range(1, len(bands)):
+                cand = bands[(nxt_idx + step) % len(bands)]
+                if cand[0] >= self.ADAPTIVE_SAFE_FLOOR_DEFAULT:
+                    nxt = cand
+                    break
+        self.adaptive_min_v, self.adaptive_max_v = nxt
+        if self.adaptive_min_v < self.ADAPTIVE_SAFE_FLOOR_DEFAULT:
+            msg = "Advanced: Adaptive V-band = %d..%d mV (LOW FLOOR <%dmV confirmed)" % (
+                self.adaptive_min_v, self.adaptive_max_v, self.ADAPTIVE_SAFE_FLOOR_DEFAULT
+            )
+        elif skipped_low:
+            msg = "Advanced: Skipped low-floor 325..406 -> Adaptive V-band = %d..%d mV" % (
+                self.adaptive_min_v, self.adaptive_max_v
+            )
+        else:
+            msg = "Advanced: Adaptive V-band = %d..%d mV" % (self.adaptive_min_v, self.adaptive_max_v)
+        self.log(msg)
+        return True, msg
+
+    def cycle_adaptive_poison_streak(self) -> tuple[bool, str]:
+        """Cycle consecutive recovered poison streak before reboot (CLI --poison-streak)."""
+        vals = (4, 2, 6)
+        idx = vals.index(self.adaptive_poison_streak) if self.adaptive_poison_streak in vals else 0
+        self.adaptive_poison_streak = vals[(idx + 1) % len(vals)]
+        msg = "Advanced: Adaptive poison streak = %d" % self.adaptive_poison_streak
+        self.log(msg)
+        return True, msg
+
+    def toggle_adaptive_fast_shot(self) -> tuple[bool, str]:
+        """Toggle opt-in --fast-shot mode for adaptive hunts (default OFF)."""
+        self.adaptive_fast_shot = not getattr(self, "adaptive_fast_shot", False)
+        msg = (
+            "Advanced: Fast Shot ON (--fast-shot; newline PMBus + tight BAR0 poll + early DSOV=1)"
+            if self.adaptive_fast_shot
+            else "Advanced: Fast Shot OFF (default safe timing)"
+        )
+        self.log(msg)
+        return True, msg
+
+    def toggle_adaptive_on_poison(self) -> tuple[bool, str]:
+        """Toggle multi-boot poison retry policy for adaptive hunts (default CONTINUE)."""
+        self.adaptive_on_poison_continue = not getattr(self, "adaptive_on_poison_continue", True)
+        msg = (
+            "Advanced: Adaptive On-Poison = CONTINUE (--on-poison continue; auto cold-cycle on tip)"
+            if self.adaptive_on_poison_continue
+            else "Advanced: Adaptive On-Poison = STOP (--on-poison stop; halt on poison tip)"
+        )
+        self.log(msg)
+        return True, msg
+
+    def pico_cycle_board(self) -> tuple[bool, str]:
+        """Cycle target RP2350 board in the Pico Firmware overlay."""
+        order = ("pico2_w", "pico2", "rp2350b")
+        idx = order.index(self.pico_board) if self.pico_board in order else 0
+        self.pico_board = order[(idx + 1) % len(order)]
+        msg = "Pico FW: board = %s (%s)" % (self.pico_board, cpico.BOARD_SPECS[self.pico_board]["label"])
+        self.log(msg)
+        return True, msg
+
+    def pico_toggle_auto_bootsel(self) -> tuple[bool, str]:
+        """Toggle software BOOTSEL entry (`picotool reboot -f -u` -> 1200-baud touch) vs manual button."""
+        self.pico_auto_bootsel = not self.pico_auto_bootsel
+        msg = (
+            "Pico FW: BOOTSEL entry = AUTO (picotool reboot -f -u -> 1200-baud -> button fallback)"
+            if self.pico_auto_bootsel
+            else "Pico FW: BOOTSEL entry = MANUAL (hold BOOTSEL button + replug USB, safest)"
+        )
+        self.log(msg)
+        return True, msg
+
+    def pico_toggle_local(self) -> tuple[bool, str]:
+        """Toggle target host for Pico firmware check/flash: SSH bench vs local USB."""
+        self.pico_local = not self.pico_local
+        msg = "Pico FW: target = %s" % ("LOCAL USB (--local)" if self.pico_local else "CONFIGURED BENCH (SSH)")
+        self.log(msg)
+        return True, msg
+
+    def pico_set_custom_uf2(self, raw_path: str) -> tuple[bool, str]:
+        """Select a user-supplied custom RP2350 .uf2 file, or clear back to built-in normal prebuilt."""
+        cleaned = (raw_path or "").strip()
+        if not cleaned:
+            self.pico_custom_uf2 = ""
+            msg = "Pico FW: using built-in normal 150 MHz prebuilt UF2 (%s)" % self.pico_board
+            self.log(msg)
+            return True, msg
+        p_uf2 = os.path.abspath(os.path.expanduser(cleaned))
+        if not os.path.isfile(p_uf2):
+            msg = "REFUSED: custom UF2 file not found: %s" % p_uf2
+            self.log(msg)
+            return False, msg
+        info = cpico.inspect_uf2(p_uf2)
+        if not info.get("ok"):
+            msg = "REFUSED: invalid RP2350 UF2 (%s)" % "; ".join(info.get("errors") or ["check failed"])
+            self.log(msg)
+            return False, msg
+        want_bid = cpico.BOARD_SPECS.get(self.pico_board, {}).get("board_id", "")
+        if info.get("board_id") and want_bid and info["board_id"] != want_bid:
+            msg = "REFUSED: UF2 is built for board=%s, not selected board %s (%s); switch [B]Board first." % (
+                info["board_id"], self.pico_board, want_bid
+            )
+            self.log(msg)
+            return False, msg
+        self.pico_custom_uf2 = p_uf2
+        tags = []
+        if info.get("is_debug"):
+            tags.append("DEBUG 1.50V")
+        if not info.get("is_push3"):
+            tags.append("CUSTOM/UNVERIFIED")
+        tag_s = (" [%s]" % ", ".join(tags)) if tags else ""
+        msg = "Pico FW: custom UF2 selected: %s%s (sha256=%s...)" % (
+            os.path.basename(p_uf2), tag_s, (info.get("sha256") or "")[:12],
+        )
+        self.log(msg)
+        return True, msg
+
+    def pico_selected_uf2_info(self) -> tuple[dict | None, str]:
+        """Resolve and verify either the built-in normal 150 MHz push3 UF2 or the user's selected custom UF2."""
+        try:
+            custom_p = getattr(self, "pico_custom_uf2", "") or ""
+            if custom_p:
+                info = cpico.resolve_uf2(
+                    self.pico_board,
+                    uf2_path=custom_p,
+                    allow_unverified=True,
+                    allow_debug=True,
+                )
+                want_bid = cpico.BOARD_SPECS.get(self.pico_board, {}).get("board_id", "")
+                if info.get("board_id") and want_bid and info["board_id"] != want_bid:
+                    return None, "custom UF2 built for board=%s, not %s (%s)" % (info["board_id"], self.pico_board, want_bid)
+                info["is_custom"] = True
+                return info, ""
+            info = cpico.resolve_uf2(self.pico_board)
+            info["is_custom"] = False
+            return info, ""
+        except Exception as e:
+            return None, str(e)
+
+    def _pico_bench_busy_reason(self) -> str:
+        """Return refusal reason if touching/probing/flashing Pico is unsafe right now (even in local mode)."""
+        if getattr(self, "update_applied", False):
+            return "REFUSED: CiMP was updated on disk; restart `./cimp start` before probing or flashing Pico."
+        try:
+            if self.hunt_alive():
+                return "REFUSED: active hunt running; stop hunt before probing or flashing Pico."
+            if self._controller_lock_busy():
+                return "REFUSED: controller bench lock busy (another hunt/burn/tool is active)."
+            if self.has_active_hold():
+                return "REFUSED: an unburned hold is active; do not probe or reset Pico while held."
+            if self._armed_or_cold_cycle_required():
+                return "REFUSED: bench is armed/burned; run cold power cycle before probing or flashing Pico."
+            if self._verify_owed():
+                return "REFUSED: post-burn cold verification is still owed; verify before flashing Pico."
+        except Exception as e:
+            return "REFUSED: cannot confirm idle bench state before touching Pico (%s)." % e
+        return ""
+
+    def pico_refresh_status(self) -> tuple[bool, str]:
+        """Read-only probe of live Pico USB state, `v` banner (canonical lock), picotool, and ga100vfi."""
+        why_busy = self._pico_bench_busy_reason()
+        if why_busy:
+            self.pico_status = None
+            self.pico_error = why_busy
+            self.log(why_busy)
+            return False, why_busy
+        try:
+            ctx = cpico.TargetExec(local=self.pico_local, profile=self.profile, cimp_mod=self.cimp)
+            st_p = cpico.probe_target(ctx, expected_board=self.pico_board)
+            self.pico_status = st_p
+            self.pico_error = ""
+            fw_m = (st_p.get("fw") or {}).get("fw_marker") or st_p["device_state"]
+            msg = "Pico FW status (%s): %s | campaign_ready=%s" % (
+                st_p["host"], fw_m, "YES" if st_p["campaign_ready"] else "NO"
+            )
+            self.log(msg)
+            return True, msg
+        except Exception as e:
+            self.pico_status = None
+            self.pico_error = str(e)
+            msg = "Pico FW probe error: %s" % str(e).splitlines()[0][:90]
+            self.log(msg)
+            return False, msg
+
+    def refresh_build_info(self) -> dict:
+        """Refresh cached local version/build/git SHA info."""
+        self.build_info = cupd.local_build_info()
+        return self.build_info
+
+    def start_background_update_check(self) -> None:
+        """Launch one non-blocking background repo update check on TUI startup."""
+        if self.update_check_running or self.update_check_done or cupd.update_checks_disabled() or os.environ.get("PYTEST_CURRENT_TEST") or not sys.stdin.isatty():
+            return
+        self.update_check_running = True
+
+        def _worker():
+            try:
+                res = cupd.check_for_update(timeout=4.0)
+                self.update_info = res
+                if res.get("status") == "UPDATE_AVAILABLE":
+                    self.log("Update available: %s -> %s (press Stage 1 [W] to update)." % (
+                        self.build_info.get("display", ""), res.get("remote_sha", ""),
+                    ))
+            except Exception:
+                pass
+            finally:
+                self.update_check_done = True
+                self.update_check_running = False
+
+        t = threading.Thread(target=_worker, name="cimp-update-check", daemon=True)
+        t.start()
+
+    def check_update_sync(self) -> tuple[bool, str]:
+        """Run an on-demand repo update check (Stage 1 [W]Update)."""
+        self.refresh_build_info()
+        res = cupd.check_for_update(timeout=5.0, force=True)
+        self.update_info = res
+        self.update_check_done = True
+        msg = res.get("message") or ("Update status: %s" % res.get("status", "UNKNOWN"))
+        self.log(msg)
+        return res.get("status") != "OFFLINE", msg
+
+    def can_prompt_update_now(self) -> bool:
+        """True when a startup update prompt can safely be shown without interrupting bench work."""
+        if getattr(self, "update_prompt_shown", True) or getattr(self, "update_applied", False):
+            return False
+        u = getattr(self, "update_info", None)
+        if not isinstance(u, dict) or u.get("status") != "UPDATE_AVAILABLE":
+            return False
+        if not u.get("can_pull", False):
+            return False
+        if getattr(self, "stage", 1) != 1:
+            return False
+        try:
+            if self.hunt_alive() or self._controller_lock_busy():
+                return False
+            if self.has_active_hold() or self._armed_or_cold_cycle_required() or self._verify_owed():
+                return False
+        except Exception:
+            return False
+        return True
+
+    def reset_advanced_options(self) -> tuple[bool, str]:
+        """Reset all advanced CLI flag overrides back to defaults."""
+        plan_changed = (not self.include_devidb) or (self.devid_target is not None)
+        self.include_devidb = True
+        self.devid_target = None
+        self.adaptive_allow_overlap = True
+        self.adaptive_min_v = 338
+        self.adaptive_max_v = 406
+        self.adaptive_poison_streak = 4
+        self.adaptive_fast_shot = False
+        self.adaptive_on_poison_continue = True
+        if plan_changed:
+            self._invalidate_plan_lock()
+            self.recompute_preview()
+        msg = "Advanced options reset to defaults."
+        self.log(msg)
+        return True, msg
+
+    def review_custom_hunt_plan(self) -> dict | None:
+        """Read the custom hunt plan once and resolve its effective limits with the launcher's own resolver
+        (goldilocks_hunt.effective_limits). The returned bytes and sha256 are what start_hunt launches."""
+        if not self.hunt_plan_custom:
+            return None
+        name = os.path.basename(self.hunt_plan_custom)
+        rev = {"path": self.hunt_plan_custom, "name": name, "phase": "unknown", "kind": None, "error": "",
+               "min_v": None, "max_v": None, "allow_overlap": None, "poison_streak": None,
+               "unverified": [], "bytes": b"", "sha256": ""}
+        try:
+            with open(self.hunt_plan_custom, "rb") as fh:
+                raw = fh.read()
+            pl = json.loads(raw.decode("utf-8"))
+        except (OSError, ValueError, UnicodeDecodeError) as e:
+            rev.update(error="plan unreadable (%s)" % e, summary="%s: unreadable" % name)
+            return rev
+        rev["bytes"] = raw
+        rev["sha256"] = hashlib.sha256(raw).hexdigest()
+        rev["phase"] = str(pl.get("phase") or "custom") if isinstance(pl, dict) else "unknown"
+        rev.update(gh.effective_limits(pl))
+        if rev["error"]:
+            rev["summary"] = "%s: REFUSED (%s)" % (name, rev["error"])
+            return rev
+        v_s = ("%d..%d mV" % (rev["min_v"], rev["max_v"])) if (rev["min_v"] is not None and rev["max_v"] is not None) else "V unverified"
+        ov_s = "overlap=?" if rev["allow_overlap"] is None else ("overlap=ON" if rev["allow_overlap"] else "overlap=OFF")
+        ps_s = ("poison_streak=%d" % rev["poison_streak"]) if rev["poison_streak"] is not None else "poison_streak=?"
+        rev["summary"] = "%s (%s, %s): %s, %s, %s" % (name, rev["kind"], rev["sha256"][:12], v_s, ov_s, ps_s)
+        return rev
+
+    def custom_hunt_plan_limits(self) -> dict | None:
+        """Effective limits of the custom hunt plan (see review_custom_hunt_plan)."""
+        return self.review_custom_hunt_plan()
+
+    def check_custom_hunt_plan_conflicts(self, review: dict | None = None) -> tuple[bool, str]:
+        """Refuse a custom hunt plan that the launcher would not run as reviewed (ambiguous or unknown format), or
+        whose effective limits conflict with, or cannot be checked against, an operator-selected [X] restriction."""
+        if not self.hunt_plan_custom:
+            return True, ""
+        lim = review if review is not None else (self.review_custom_hunt_plan() or {})
+        if lim.get("error"):
+            return False, "REFUSED: custom hunt plan %s: %s." % (lim.get("name") or "", lim["error"])
+        want_ov = not self.adaptive_allow_overlap
+        want_vb = (self.adaptive_min_v, self.adaptive_max_v) != (338, 406)
+        want_ps = self.adaptive_poison_streak != 4
+        if not (want_ov or want_vb or want_ps):
+            return True, ""
+        problems: list[str] = []
+        if want_ov:
+            if lim.get("allow_overlap") is None:
+                problems.append("overlap setting cannot be verified")
+            elif lim["allow_overlap"]:
+                problems.append("custom plan allows overlap but [X] sets --no-overlap")
+        if want_vb:
+            if lim.get("min_v") is None or lim.get("max_v") is None:
+                problems.append("voltage range cannot be verified")
+            else:
+                if lim["min_v"] < self.adaptive_min_v:
+                    problems.append("custom min %d mV is deeper than [X] limit %d mV" % (lim["min_v"], self.adaptive_min_v))
+                if lim["max_v"] > self.adaptive_max_v:
+                    problems.append("custom max %d mV exceeds [X] limit %d mV" % (lim["max_v"], self.adaptive_max_v))
+        if want_ps:
+            if lim.get("poison_streak") is None:
+                problems.append("poison streak cannot be verified")
+            elif lim["poison_streak"] > self.adaptive_poison_streak:
+                problems.append("custom poison_streak=%d exceeds [X] limit %d" % (lim["poison_streak"], self.adaptive_poison_streak))
+        if problems:
+            return False, "REFUSED: custom hunt plan vs Advanced [X] restrictions (%s); reset [X] or switch plan." % "; ".join(problems)
+        return True, ""
+
+    def advanced_options_summary(self) -> str:
+        """Compact summary of any non-default CLI flag overrides, or '' when all defaults."""
+        parts: list[str] = []
+        if not self.include_devidb:
+            parts.append("--no-devidb")
+        if self.devid_target is not None:
+            parts.append("--devid-target=%#06x" % self.devid_target)
+        if not self.adaptive_allow_overlap:
+            parts.append("--no-overlap")
+        if (self.adaptive_min_v, self.adaptive_max_v) != (338, 406):
+            parts.append("--min-v=%d..%d" % (self.adaptive_min_v, self.adaptive_max_v))
+        if self.adaptive_poison_streak != 4:
+            parts.append("--poison-streak=%d" % self.adaptive_poison_streak)
+        if getattr(self, "adaptive_fast_shot", False):
+            parts.append("--fast-shot")
+        if not getattr(self, "adaptive_on_poison_continue", True):
+            parts.append("--on-poison=stop")
+        return " ".join(parts)
 
     def recompute_preview(self) -> dict | None:
         if not self.info:
@@ -3795,6 +4895,7 @@ class UIState:
         self.plan_path = out_path
         self.plan_sha = fc.sha256_file(out_path)
         self.snap_sha = self.info["snap_sha"]
+        self.plan_relock_required = False
         rdir = self.card_cfg.get("plan_remote") or os.path.join(self.eff["bench_dir"], "plans", self.card_label)
         try:
             reg = cp.register_card_plan(
@@ -3965,7 +5066,13 @@ class UIState:
 
         stamp = time.strftime("%Y%m%dT%H%M%S")
         base_log = self.cimp.abs_log_dir(self.eff)
+        review = None
         if self.hunt_plan_custom:
+            review = self.review_custom_hunt_plan() or {}
+            ok_cc, why_cc = self.check_custom_hunt_plan_conflicts(review=review)
+            if not ok_cc:
+                self.log(why_cc)
+                return False
             stem = os.path.splitext(os.path.basename(self.hunt_plan_custom))[0]
             safe_stem = re.sub(r"[^A-Za-z0-9._-]+", "_", stem).strip("_")[:24] or "plan"
             run_name = "aio-custom-%s-%s" % (safe_stem, stamp)
@@ -3975,11 +5082,40 @@ class UIState:
             mode_tag = mode["key"]
         run_dir = os.path.join(base_log, run_name)
         os.makedirs(run_dir, mode=0o700, exist_ok=True)
-        plan_file = self.hunt_plan_custom
+        plan_file = ""
+        if review is not None:
+            # Launch the exact bytes that were reviewed, never a re-read of the operator's file.
+            plan_file = os.path.join(run_dir, "reviewed-plan.json")
+            cp._write_private_bytes(plan_file, review["bytes"], mode=0o600)
+            if fc.sha256_file(plan_file) != review["sha256"]:
+                self.log("REFUSED: reviewed custom plan copy does not match the reviewed SHA-256.")
+                return False
+            self.log("Custom plan reviewed: %s" % review.get("summary", ""))
         cimp_bin = os.path.join(REPO, "cimp")
         if not plan_file:
             plan_file = os.path.join(run_dir, "hunt-plan-%s.json" % mode["key"])
-            gen_args = [sys.executable, os.path.join(TOOLS, "hunter", "goldilocks_hunt.py")] + list(mode["args"])
+            if mode["key"] == "adaptive":
+                die_sha = self._warm_start_die_id_sha256()
+                ws_path = self.warm_start_path()
+                gen_args = [
+                    sys.executable, os.path.join(TOOLS, "hunter", "goldilocks_hunt.py"),
+                    "adaptive", "--mode", self.adaptive_submode,
+                    "--min-v", str(self.adaptive_min_v), "--floor", str(self.adaptive_min_v),
+                    "--max-v", str(self.adaptive_max_v),
+                    "--poison-streak", str(self.adaptive_poison_streak),
+                    "--budget", str(mode.get("shot_cap") or 350),
+                ]
+                if not self.adaptive_allow_overlap:
+                    gen_args += ["--no-overlap"]
+                if getattr(self, "adaptive_fast_shot", False):
+                    gen_args += ["--fast-shot"]
+                if die_sha and ws_path:
+                    gen_args += ["--die-id-sha256", die_sha, "--save-win", ws_path]
+                    if self.warm_start_summary():
+                        gen_args += ["--warm-start", ws_path]
+                mode_tag = "adaptive/%s" % self.adaptive_submode
+            else:
+                gen_args = [sys.executable, os.path.join(TOOLS, "hunter", "goldilocks_hunt.py")] + list(mode["args"])
             if self.trace_probe_on:
                 gen_args.append("--trace")
             gen_args += ["--out", plan_file]
@@ -4006,6 +5142,20 @@ class UIState:
             cimp_bin, "--profile", self.profile, "hunt", "run", plan_file,
             "--card", self.card_label, "--execute", "--log-dir", run_dir,
         ]
+        want_on_poison_cont = False
+        if getattr(self, "adaptive_on_poison_continue", True):
+            if not self.hunt_plan_custom and mode["key"] == "adaptive":
+                want_on_poison_cont = True
+            else:
+                try:
+                    with open(plan_file, encoding="utf-8") as _pfh:
+                        _pobj = json.load(_pfh)
+                    if isinstance(_pobj, dict) and _pobj.get("phase") == "adaptive" and _pobj.get("on_poison") == "continue":
+                        want_on_poison_cont = True
+                except (OSError, ValueError):
+                    pass
+        if want_on_poison_cont:
+            cmd += ["--on-poison", "continue"]
         # Use .out (never .log) so queue globs cannot confuse launcher output with runner logs (B3)
         log_out = os.path.join(run_dir, "cimp-ui-launcher.out")
         fh = open(log_out, "a", encoding="utf-8")
@@ -4157,7 +5307,8 @@ class UIState:
 
             local_ok = False
             plan_obj, check_res = None, None
-            if self.plan_path and self.snap_path and os.path.isfile(self.plan_path) and os.path.isfile(self.snap_path):
+            ok_lk, preview_mismatch_msg = self._check_plan_lock_current()
+            if ok_lk and self.snap_path and os.path.isfile(self.snap_path):
                 allow_ext = self.allowed_optin_groups(require_preburn_brief=False)
                 mko_ext = self.selected_media_keep_off(require_preburn_brief=False)
                 ms_ext = self.selected_media_sweep_path(require_preburn_brief=False)
@@ -4167,10 +5318,15 @@ class UIState:
                     media_sweep_path=ms_ext or None,
                 )
                 if chk is not None:
-                    plan_obj, check_res, self.plan_sha, self.snap_sha = chk
-                    local_ok = True
+                    plan_obj_c, check_res_c, plan_sha_c, snap_sha_c = chk
+                    if plan_sha_c.lower() != self.plan_sha.lower():
+                        preview_mismatch_msg = "Cross-check returned plan SHA %s != locked %s; re-lock in Stage 3." % (
+                            plan_sha_c[:12], self.plan_sha[:12])
+                    else:
+                        plan_obj, check_res, self.plan_sha, self.snap_sha = plan_obj_c, check_res_c, plan_sha_c, snap_sha_c
+                        local_ok = True
             self.preburn_local_ok = local_ok
-            self.preburn_fail_detail = ""
+            self.preburn_fail_detail = "" if local_ok else preview_mismatch_msg
             if not local_ok and self.plan_path and os.path.isfile(self.plan_path):
                 p_grps = set(self._plan_file_groups())
                 allow_set = set(self.allowed_optin_groups(require_preburn_brief=False))
@@ -4335,6 +5491,9 @@ class UIState:
         cur_plan_sha = fc.sha256_file(self.plan_path)
         if self.preburn_brief.get("plan_sha256") != self.plan_sha or cur_plan_sha != self.plan_sha:
             return False, "Plan file changed since verification (re-run [R] in Stage 5)."
+        ok_lk, why_lk = self._check_plan_lock_current()
+        if not ok_lk:
+            return False, why_lk + " (re-verify in Stage 5 after re-lock)."
         if not self.preburn_paths or len(self.preburn_paths) < 2 or not os.path.isfile(self.preburn_paths[1]):
             self.ai_confirmed = False
             self.ai_confirmed_sha = ""
@@ -5043,6 +6202,10 @@ class UIState:
                 )
             else:
                 msg = "COLD VERIFY COMPLETE: all targets matched + fuseplan no-op OK!"
+            plan_grps_ok = cm.plan_test_groups(use_plan_path, include_ecc=True)
+            if "ecc" in plan_grps_ok:
+                self.media_test_groups = plan_grps_ok
+                self.media_test_offer_pending = True
             self.log(msg)
             return True
         if rc == rc_media_unv:
@@ -5056,6 +6219,11 @@ class UIState:
                     "REGISTERS AT TARGET; ENGINES NOT VERIFIED (rc=7) -> run functional NVDEC / NVJPG / OFA "
                     "media decode test, then press [K] AckMedia (MEDIA OK %s; [U] disabled)." % self.card_label
                 )
+            self.media_test_groups = cm.infer_test_groups(
+                plan_path=use_plan_path, after_snap_path=after_path,
+                mf_record=self._get_media_functional_owed(), include_ecc=True,
+            )
+            self.media_test_offer_pending = True
             self._save_last_burn(note=msg, verify_rc=rc)
             self.log(msg)
             return False
@@ -5099,6 +6267,11 @@ class UIState:
                         "[PARTIAL AFTER FAULT (rc=%s); MEDIA ENGINES NOT VERIFIED] "
                         "card suspect; [U] disabled; no retries without owner review ([S] AckSuspect & [K] AckMedia)."
                     ) % rc_lbl
+            self.media_test_groups = cm.infer_test_groups(
+                plan_path=use_plan_path, after_snap_path=after_path,
+                mf_record=self._get_media_functional_owed(), include_ecc=True,
+            )
+            self.media_test_offer_pending = True
             self._save_last_burn(note=msg, verify_rc=rc)
             self.log(msg)
             return False
@@ -5330,6 +6503,257 @@ class UIState:
         self.log(msg or ("SUSPECT acknowledged and cleared." if ok else "REFUSED: exact SUSPECT required."))
         return ok, msg
 
+    _MEDIA_RESULT_UNSET = object()
+
+    def _load_owed_plan_verified(self, mf: dict | None) -> tuple[str, str, dict | None]:
+        """Read candidate plan bytes ONCE and return (path, sha256, doc) ONLY when non-empty mf plan_sha256 matches."""
+        want = str((mf or {}).get("plan_sha256") or "").strip().lower()
+        if not want:
+            return "", "", None
+        mf_plan = str((mf or {}).get("plan_path") or "").strip()
+        return cm.load_verified_plan_bytes([mf_plan, self.plan_path or ""], want)
+
+    def _plan_path_matching_sha(self, mf: dict | None, want_sha: str) -> str:
+        """Return a plan path ONLY if its bytes SHA-256 matches non-empty want_sha."""
+        want = (want_sha or "").strip().lower()
+        if not want:
+            return ""
+        mf_plan = str((mf or {}).get("plan_path") or "").strip()
+        matched_path, _sha, doc = cm.load_verified_plan_bytes([mf_plan, self.plan_path or ""], want)
+        return matched_path if doc is not None else ""
+
+    def media_test_covers_owed(self, res=_MEDIA_RESULT_UNSET) -> bool:
+        """Return True only when res passed with live die and verified owed-plan bytes covering all owed media groups."""
+        cur = self.media_test_result if res is self._MEDIA_RESULT_UNSET else res
+        if not isinstance(cur, dict):
+            return False
+        if cur.get("pass") is not True or cur.get("driver_not_loaded"):
+            return False
+        if cur.get("live_die_verified") is not True:
+            return False
+        if cur.get("plan_bytes_verified") is False:
+            return False
+        mf = self._get_media_functional_owed()
+        if not isinstance(mf, dict) or _is_conflict_sentinel(mf) or mf.get("corrupt"):
+            return False
+        mf_die = str(mf.get("die_id_sha256") or "").strip().lower()
+        res_die = str(cur.get("die_id_sha256") or "").strip().lower()
+        if not mf_die or not res_die or mf_die != res_die:
+            return False
+        mf_plan_sha = str(mf.get("plan_sha256") or "").strip().lower()
+        if not mf_plan_sha:
+            return False
+        _matched_path, verified_sha, plan_doc = self._load_owed_plan_verified(mf)
+        if not verified_sha or plan_doc is None or verified_sha != mf_plan_sha:
+            return False
+        res_plan_sha = str(cur.get("plan_sha256") or "").strip().lower()
+        if not res_plan_sha or res_plan_sha != verified_sha:
+            return False
+        owed_media = cm.plan_test_groups_from_doc(plan_doc, include_ecc=False)
+        if not owed_media:
+            return False
+        tested = set(cur.get("groups") or [])
+        if not all(g in tested for g in owed_media):
+            return False
+        if "nvdec" in owed_media:
+            req_nv = cm.expected_nvdec_engines_from_doc(plan_doc)
+            if isinstance(cur.get("expect_min_nvdec"), int) and cur["expect_min_nvdec"] < req_nv:
+                return False
+            rep = cur.get("report")
+            if isinstance(rep, dict) and isinstance(rep.get("nvdec"), dict):
+                n_nv = rep["nvdec"].get("num_nvdecs")
+                if isinstance(n_nv, int) and not isinstance(n_nv, bool) and n_nv < req_nv:
+                    return False
+        return True
+
+    def run_media_functional_test(
+        self,
+        *,
+        groups: list[str] | tuple[str, ...] | str | None = None,
+        target: str = "bench",
+        bdf: str = "",
+        temp_driver: bool = False,
+        driver_dir: str = "",
+        skip_ofa: bool = False,
+        allow_ecc_disabled: bool = False,
+        mock_json: str = "",
+    ) -> dict:
+        """Run in-app NVDEC / NVJPG / OFA / HBM2e ECC functional test and save 0600 receipt."""
+        self.media_test_offer_pending = False
+        self.media_test_result = None
+        self.media_test_receipt_path = ""
+        self.media_test_receipt_sha256 = ""
+        if self._refresh_bench_conflict():
+            msg = self._bench_conflict_refusal()
+            self.log(msg)
+            return {"pass": False, "driver_not_loaded": False, "groups": [], "errors": [msg], "report": {}}
+        if self.hunt_alive():
+            msg = "REFUSED: hunt is running; stop hunt before running media/ECC functional tests."
+            self.log(msg)
+            return {"pass": False, "driver_not_loaded": False, "groups": [], "errors": [msg], "report": {}}
+        if self._controller_lock_busy():
+            msg = "REFUSED: controller bench lock busy (another cimp hunt or burn is active)."
+            self.log(msg)
+            return {"pass": False, "driver_not_loaded": False, "groups": [], "errors": [msg], "report": {}}
+        if temp_driver and (self._verify_owed() or self.has_active_hold()):
+            msg = "REFUSED: cannot temporarily load GPU driver while a hold is up or cold verify is owed."
+            self.log(msg)
+            return {"pass": False, "driver_not_loaded": True, "groups": [], "errors": [msg], "report": {}}
+
+        mf = self._get_media_functional_owed()
+        mf_dict = mf if isinstance(mf, dict) and not _is_conflict_sentinel(mf) and not mf.get("corrupt") else None
+        mf_die = str((mf_dict or {}).get("die_id_sha256") or "").strip().lower()
+
+        snap_candidates = []
+        if mf_dict and mf_dict.get("snapshot_path"):
+            snap_candidates.append(str(mf_dict.get("snapshot_path")))
+        for sp in (self.after_snap_path, self.snap_path):
+            if sp and sp not in snap_candidates:
+                snap_candidates.append(sp)
+        snap_for_test = ""
+        for sp in snap_candidates:
+            if not sp or not os.path.isfile(sp):
+                continue
+            try:
+                sp_die = cp.verified_die_id_sha256(sp)
+            except (OSError, ValueError):
+                sp_die = ""
+            if mf_die:
+                if sp_die and sp_die.strip().lower() == mf_die:
+                    snap_for_test = sp
+                    break
+            elif sp_die:
+                snap_for_test = sp
+                break
+        if not snap_for_test and not mf_die:
+            for sp in snap_candidates:
+                if sp and os.path.isfile(sp):
+                    snap_for_test = sp
+                    break
+
+        plan_bytes_verified = False
+        plan_sha = ""
+        verified_plan_doc = None
+        if mf_dict is not None:
+            _matched_plan, verified_sha, verified_plan_doc = self._load_owed_plan_verified(mf_dict)
+            if verified_sha and verified_plan_doc is not None:
+                plan_bytes_verified = True
+                plan_sha = verified_sha
+            else:
+                plan_bytes_verified = False
+                plan_sha = ""
+                self.log(
+                    "MEDIA/ECC TEST: owed plan file missing or SHA-256 mismatch; running diagnostic-only "
+                    "(plan_sha256 omitted; will not clear media_functional_owed)."
+                )
+        else:
+            want_self_sha = (self.plan_sha or "").strip().lower()
+            if self.plan_path and os.path.isfile(self.plan_path):
+                if want_self_sha:
+                    _mp, vsha, vdoc = cm.load_verified_plan_bytes([self.plan_path], want_self_sha)
+                    if vsha and vdoc is not None:
+                        plan_bytes_verified = True
+                        plan_sha = vsha
+                        verified_plan_doc = vdoc
+                else:
+                    try:
+                        with open(self.plan_path, "rb") as _pfh:
+                            raw_p = _pfh.read()
+                        vdoc = json.loads(raw_p.decode("utf-8"))
+                        if isinstance(vdoc, dict):
+                            plan_bytes_verified = True
+                            plan_sha = hashlib.sha256(raw_p).hexdigest().lower()
+                            verified_plan_doc = vdoc
+                    except (OSError, UnicodeDecodeError, ValueError):
+                        pass
+
+        if groups is None or (isinstance(groups, str) and not groups.strip()):
+            if plan_bytes_verified and verified_plan_doc is not None:
+                plan_grps = cm.plan_test_groups_from_doc(verified_plan_doc, include_ecc=True)
+                use_groups = list(self.media_test_groups) or plan_grps or list(cm.DEFAULT_MEDIA_GROUPS)
+            else:
+                use_groups = list(self.media_test_groups) or cm.infer_test_groups(
+                    plan_path="",
+                    after_snap_path=snap_for_test or self.after_snap_path,
+                    mf_record=mf_dict,
+                    include_ecc=True,
+                )
+        else:
+            try:
+                use_groups = cm.parse_groups(groups)
+            except ValueError as e:
+                msg = "REFUSED: %s" % e
+                self.log(msg)
+                return {"pass": False, "driver_not_loaded": False, "groups": [], "errors": [msg], "report": {}}
+
+        if plan_bytes_verified and verified_plan_doc is not None:
+            expect_min_nvdec = cm.expected_nvdec_engines_from_doc(verified_plan_doc)
+        else:
+            expect_min_nvdec = cm.expected_nvdec_engines(
+                plan_path="",
+                after_snap_path=snap_for_test or self.after_snap_path,
+            )
+
+        tgt = (target or "bench").strip()
+        is_local = (tgt.lower() == "local")
+        ext_host = "" if (is_local or tgt.lower() == "bench") else tgt
+        use_bdf = (bdf or self.card_cfg.get("bdf") or "").strip()
+        log_dir = str(self.eff.get("log_dir") or "")
+
+        try:
+            res = cm.run_media_test(
+                self.cimp, self.profile,
+                card_label=self.card_label,
+                groups=use_groups,
+                bdf=use_bdf,
+                local=is_local,
+                host=ext_host,
+                temp_driver=bool(temp_driver),
+                driver_dir=driver_dir,
+                skip_ofa=bool(skip_ofa),
+                allow_ecc_disabled=bool(allow_ecc_disabled),
+                expect_min_nvdec=expect_min_nvdec,
+                mock_json=mock_json,
+                eff=self.eff,
+                cards=self.cards,
+                snapshot_path=snap_for_test,
+                plan_sha256=plan_sha if plan_bytes_verified else "",
+                save_receipt_dir="" if mock_json else log_dir,
+                log=self.log,
+            )
+        except (ValueError, OSError) as e:
+            msg = "Media/ECC test error: %s" % e
+            self.log(msg)
+            return {"pass": False, "driver_not_loaded": False, "groups": use_groups, "errors": [msg], "report": {}}
+
+        res["plan_bytes_verified"] = bool(plan_bytes_verified)
+        res["expect_min_nvdec"] = int(expect_min_nvdec)
+        if not plan_bytes_verified:
+            res["plan_sha256"] = ""
+
+        self.media_test_result = res
+        self.media_test_groups = list(res.get("groups") or use_groups)
+        self.media_test_receipt_path = str(res.get("receipt_path") or "")
+        self.media_test_receipt_sha256 = str(res.get("receipt_sha256") or "")
+        if res.get("pass"):
+            rcpt_note = (" (receipt %s)" % os.path.basename(self.media_test_receipt_path)) if self.media_test_receipt_path else ""
+            if res.get("live_die_verified") and (mf_dict is None or plan_bytes_verified):
+                self.log("MEDIA/ECC TEST PASS [%s]: 0 new Xids (live die verified)%s" % (",".join(self.media_test_groups), rcpt_note))
+            elif mf_dict is not None and not plan_bytes_verified:
+                self.log("MEDIA/ECC DIAGNOSTIC PASS [%s]: 0 new Xids (owed plan bytes unverified; will not clear media_functional_owed)%s" % (
+                    ",".join(self.media_test_groups), rcpt_note
+                ))
+            else:
+                self.log("MEDIA/ECC DIAGNOSTIC PASS [%s]: 0 new Xids (standalone, die not live-verified; [K] manual ack available)%s" % (
+                    ",".join(self.media_test_groups), rcpt_note
+                ))
+        elif res.get("driver_not_loaded"):
+            self.log("MEDIA/ECC TEST: nvidia driver not loaded on target (pci-stub); test on NVIDIA host or use guarded TEMP DRIVER.")
+        else:
+            first_e = (res.get("errors") or ["failed"])[0]
+            self.log("MEDIA/ECC TEST FAIL [%s]: %s" % (",".join(self.media_test_groups), _sanitize_single_line(first_e)[:120]))
+        return res
+
     def ack_media_functional(self, typed_token: str) -> tuple[bool, str]:
         """Stage 7 [K]: acknowledge & journal functional media engine verification (exact 'MEDIA OK <card>')."""
         if self._refresh_bench_conflict():
@@ -5368,10 +6792,18 @@ class UIState:
                 or _snapshot_die_id_sha256(self.snap_path, self.info)
             )
             with _bench_locked(self.cimp, self.profile, cfg=self.eff, live_macs=lm):
+                m_rcpt = None
+                if self.media_test_covers_owed() and self.media_test_receipt_path:
+                    m_rcpt = {
+                        "path": self.media_test_receipt_path,
+                        "sha256": self.media_test_receipt_sha256,
+                        "groups": list((self.media_test_result or {}).get("groups") or []),
+                    }
                 ok, msg = _call_with_supported_kwargs(
                     cp.ack_media_functional,
                     self.cimp, self.profile, target_card, typed_token,
-                    source="tui", cfg=self.eff, die_id_sha256=want_die, live_macs=lm,
+                    source="tui", cfg=self.eff, die_id_sha256=want_die,
+                    media_receipt=m_rcpt, live_macs=lm,
                 )
         except _conflict_exc_types(self.cimp) as e:
             self._record_bench_conflict(e)
@@ -5504,33 +6936,422 @@ class UIState:
     def hbm_has_inputs(self) -> bool:
         return bool(self.hbm_log_files or self.hbm_addrs)
 
+    def _hbm_refresh_comparison(self) -> None:
+        """Pair baseline and active HBM report strictly by the card identity inside the captures."""
+        base_lines = bp.format_report_lines(self.hbm_report) if self.hbm_report else []
+        self.hbm_comparison = None
+        self.hbm_comparison_error = ""
+        if self.hbm_baseline_report is not None and self.hbm_report is not None:
+            try:
+                self.hbm_comparison = bp.compare_reports(self.hbm_baseline_report, self.hbm_report)
+            except ValueError as e:
+                self.hbm_comparison = None
+                self.hbm_comparison_error = str(e)
+        if self.hbm_comparison is not None:
+            self.hbm_report_lines = bp.format_comparison_lines(self.hbm_comparison) + [""] + base_lines
+        else:
+            self.hbm_report_lines = base_lines
+
     def hbm_run_triage(self) -> dict | None:
         if not self.hbm_has_inputs():
             self.hbm_report = None
+            self.hbm_report_from_receipt = False
             self.hbm_report_lines = []
+            self.hbm_comparison = None
+            self.hbm_comparison_error = ""
             self.hbm_error = ""
             return None
+
+        # Standalone log/address import NEVER blindly stamps the currently selected card's die_id_sha256
+        # or label; bind a die ONLY with durable corroboration (matching GPU UUID in imported files).
+        sel_die = self._warm_start_die_id_sha256() or None
+        card_cfg = getattr(self, "card_cfg", None) or {}
+        snap_p = (str(getattr(self, "snap_path", "") or "") or str(card_cfg.get("snapshot_local") or "")).strip()
+        snap_meta = None
+        if snap_p and os.path.isfile(snap_p):
+            try:
+                snap_meta = mr._load_snapshot_metadata(snap_p)
+                if not sel_die and snap_meta.get("die_id_sha256"):
+                    sel_die = snap_meta.get("die_id_sha256")
+            except (OSError, ValueError, KeyError, TypeError, json.JSONDecodeError):
+                snap_meta = None
+
         try:
+            log_lines: list[str] = []
+            for p in self.hbm_log_files:
+                with open(p, "r", encoding="utf-8", errors="replace") as fh:
+                    log_lines.extend(fh.read().splitlines())
+            diag_lines: list[str] = []
+            for p in self.hbm_diag_files:
+                with open(p, "r", encoding="utf-8", errors="replace") as fh:
+                    diag_lines.extend(fh.read().splitlines())
+            per_file_buses: set[str] = set()
+            per_file_bdfs: set[str] = set()
+            per_file_uuids: set[str] = set()
+            for p in self.hbm_log_files:
+                with open(p, "r", encoding="utf-8", errors="replace") as fh:
+                    f_txt = fh.read()
+                f_tg = mr.parse_memtest_tested_gpu(f_txt)
+                if f_tg.get("mixed_gpus"):
+                    raise ValueError(
+                        "REFUSED: workload log %s mixes multiple tested GPUs (%s); load logs from one GPU at a time"
+                        % (os.path.basename(p), ", ".join("Bus=0x%s" % b for b in f_tg.get("tested_buses") or []))
+                    )
+                if f_tg.get("ambiguous"):
+                    raise ValueError(
+                        "REFUSED: multi-GPU workload log %s does not identify which GPU was tested"
+                        % os.path.basename(p)
+                    )
+                if f_tg.get("pass_before_header"):
+                    raise ValueError(
+                        "REFUSED: pass banner precedes test-start header in %s"
+                        % os.path.basename(p)
+                    )
+                if f_tg.get("bus_dev"):
+                    per_file_buses.add(f_tg["bus_dev"])
+                for b in f_tg.get("explicit_full_bdfs") or []:
+                    per_file_bdfs.add(b)
+                for u in f_tg.get("explicit_uuids") or []:
+                    per_file_uuids.add(u)
+
+            log_text = "\n".join(log_lines)
+            tested_gpu = mr.parse_memtest_tested_gpu(log_text) if log_lines else {}
+            if tested_gpu.get("mixed_gpus") or len(per_file_buses) > 1:
+                buses = sorted(set(tested_gpu.get("tested_buses") or []) | per_file_buses)
+                raise ValueError(
+                    "REFUSED: imported workload logs mix multiple GPUs (%s); press [C] to clear and load logs from a single GPU only"
+                    % ", ".join("Bus=0x%s" % b for b in buses)
+                )
+            if tested_gpu.get("ambiguous"):
+                raise ValueError("REFUSED: multi-GPU workload log does not identify which GPU was tested")
+            if tested_gpu.get("pass_before_header"):
+                raise ValueError(
+                    "REFUSED: pass banner precedes test-start header for Bus=0x%s"
+                    % (tested_gpu.get("bus_dev") or "?")
+                )
+            if len(per_file_bdfs) > 1:
+                raise ValueError(
+                    "REFUSED: imported workload logs reference multiple PCI BDFs (%s); load logs from one GPU only"
+                    % ", ".join(sorted(per_file_bdfs))
+                )
+            if len(per_file_uuids) > 1:
+                raise ValueError(
+                    "REFUSED: imported workload logs reference multiple GPU UUIDs (%s); load logs from one GPU only"
+                    % ", ".join(sorted(per_file_uuids))
+                )
+            tested_bd = tested_gpu.get("bus_dev") if isinstance(tested_gpu, dict) else None
+
+            # Resolve workload GPU identity strictly from workload log_lines FIRST
+            # (NEVER let a foreign HBM_DIAG file override the tested workload's BDF or UUID).
+            wl_uuids = list(tested_gpu.get("explicit_uuids") or []) if isinstance(tested_gpu, dict) else []
+            wl_bdfs = list(tested_gpu.get("explicit_full_bdfs") or []) if isinstance(tested_gpu, dict) else []
+            if not tested_bd and not wl_uuids and not wl_bdfs and log_lines:
+                for raw in log_lines:
+                    lb, lu = mr._extract_line_full_bdfs_and_uuids(raw)
+                    for b in lb:
+                        if b not in wl_bdfs:
+                            wl_bdfs.append(b)
+                    for u in lu:
+                        if u not in wl_uuids:
+                            wl_uuids.append(u)
+
+            imp_uuid = wl_uuids[0] if len(wl_uuids) == 1 else None
+            imp_bdf = wl_bdfs[0] if len(wl_bdfs) == 1 else None
+            if imp_bdf and tested_bd and mr._bdf_bus_dev(imp_bdf) != tested_bd:
+                raise ValueError(
+                    "REFUSED: workload log full PCI BDF %s conflicts with tested Bus=0x%s"
+                    % (imp_bdf, tested_bd)
+                )
+
+            snap_uuid = snap_meta.get("gpu_uuid") if snap_meta else None
+            die_corroborated = bool(sel_die and imp_uuid and snap_uuid and imp_uuid == snap_uuid)
+            bound_die = sel_die if die_corroborated else None
+
+            other_bdfs = set(tested_gpu.get("other_index_full_bdfs") or []) if isinstance(tested_gpu, dict) else set()
+            other_uuids = set(tested_gpu.get("other_index_uuids") or []) if isinstance(tested_gpu, dict) else set()
+            dup_bd_listed = bool(tested_gpu.get("duplicate_bus_dev_listed")) if isinstance(tested_gpu, dict) else False
+            if imp_bdf and imp_bdf in other_bdfs:
+                raise ValueError(
+                    "REFUSED: workload target PCI BDF %s belongs to an unselected inventory adapter"
+                    % imp_bdf
+                )
+            if imp_uuid and imp_uuid in other_uuids:
+                raise ValueError(
+                    "REFUSED: workload target GPU UUID %s belongs to an unselected inventory adapter"
+                    % imp_uuid
+                )
+
+            bdf_cfg = str(card_cfg.get("bdf") or "").strip() or None
+            if bdf_cfg:
+                try:
+                    bdf_cfg = bp.parse_bdf(bdf_cfg)["canonical"]
+                except ValueError:
+                    bdf_cfg = None
+            # When two adapters share the workload's short Bus=0xBB:DD or the selected TUI profile BDF
+            # is explicitly listed as an unselected adapter, the TUI profile CANNOT identify which adapter ran.
+            cfg_is_excluded = bool(bdf_cfg and bdf_cfg in other_bdfs)
+            cfg_matches_wl = bool(
+                bdf_cfg
+                and (not cfg_is_excluded)
+                and (not dup_bd_listed or bool(imp_bdf and imp_bdf == bdf_cfg))
+                and ((not tested_bd) or mr._bdf_bus_dev(bdf_cfg) == tested_bd)
+                and ((not imp_bdf) or imp_bdf == bdf_cfg)
+            )
+
+            # Apply the same CLI target-attribution filter (including unselected-adapter exclusions!) to Stage 2 HBM_DIAG!
+            diag_info = {
+                "has_any_diag": False,
+                "target_diag_lines": [],
+                "foreign_diag_lines": [],
+                "unattributed_diag_lines": [],
+                "attribution_blocked": False,
+            }
+            effective_diag_lines: list[str] | None = None
+            accepted_diag_bdfs: set[str] = set()
+            accepted_diag_uuids: set[str] = set()
+            if diag_lines:
+                filter_bdf = imp_bdf or (bdf_cfg if cfg_matches_wl else None)
+                diag_info = mr.filter_hbm_diag_lines_for_target(
+                    "\n".join(diag_lines),
+                    target_bdf=filter_bdf,
+                    target_bus_dev=tested_bd,
+                    target_gpu_uuid=imp_uuid,
+                    host_bdfs=(other_bdfs | ({imp_bdf} if imp_bdf else set())),
+                    excluded_bdfs=other_bdfs,
+                    excluded_uuids=other_uuids,
+                    ambiguous_bus_dev=dup_bd_listed,
+                )
+                has_workload_id = bool(tested_bd or imp_bdf or imp_uuid)
+                any_diag_has_id = any(
+                    any(_x is not None for _x in (lb, lu, lbd, lidx))
+                    for raw in diag_lines
+                    if bp.R_HBM_DIAG.search(raw)
+                    for (lb, _hd, _hf, lu, lbd, lidx) in [mr._extract_diag_line_gpu_identity(raw)]
+                )
+                if has_workload_id or any_diag_has_id or diag_info["foreign_diag_lines"]:
+                    effective_diag_lines = list(diag_info["target_diag_lines"]) if diag_info["target_diag_lines"] else None
+                    for dl in (effective_diag_lines or []):
+                        lb, hd, hf, lu, _lbd, _lidx = mr._extract_diag_line_gpu_identity(dl)
+                        if lb and hd and hf:
+                            accepted_diag_bdfs.add(lb)
+                        if lu:
+                            accepted_diag_uuids.add(lu)
+                else:
+                    # Legacy manual single-GPU paste where neither workload nor HBM_DIAG carries any GPU tag
+                    effective_diag_lines = list(diag_lines)
+                    diag_info["attribution_blocked"] = False
+
+            if len(accepted_diag_bdfs) > 1:
+                raise ValueError(
+                    "REFUSED: accepted HBM_DIAG lines span multiple PCI BDFs (%s)"
+                    % ", ".join(sorted(accepted_diag_bdfs))
+                )
+            diag_bdf = next(iter(accepted_diag_bdfs)) if len(accepted_diag_bdfs) == 1 else None
+            diag_uuid = next(iter(accepted_diag_uuids)) if len(accepted_diag_uuids) == 1 else None
+            if imp_bdf and diag_bdf and imp_bdf != diag_bdf:
+                raise ValueError("REFUSED: workload BDF %s conflicts with HBM_DIAG BDF %s" % (imp_bdf, diag_bdf))
+            if imp_uuid and diag_uuid and imp_uuid != diag_uuid:
+                raise ValueError("REFUSED: workload UUID %s conflicts with HBM_DIAG UUID %s" % (imp_uuid, diag_uuid))
+            rep_bdf = imp_bdf or diag_bdf or (bdf_cfg if (die_corroborated and cfg_matches_wl) else None)
+            rep_uuid = imp_uuid or diag_uuid
+            rep_label = self.card_label if (die_corroborated and cfg_matches_wl) else None
+
+            parsed_logs = bp.parse_log_lines(log_lines) if log_lines else {"tested_mb": None}
+            inferred_vram, cap_source = mr._infer_geom_gib(
+                parsed_logs,
+                tested_gpu=tested_gpu if log_lines else None,
+                mem_text=log_text,
+                explicit_vram_gib=(self.hbm_vram_gib if self._hbm_vram_manual else None),
+                snap_meta=(snap_meta if die_corroborated else None),
+            )
+            cap_verified = inferred_vram is not None and inferred_vram > 0
+
             rep = bp.run_triage(
-                log_files=list(self.hbm_log_files) if self.hbm_log_files else None,
-                diag_files=list(self.hbm_diag_files) if self.hbm_diag_files else None,
+                log_lines=log_lines if log_lines else None,
+                diag_lines=effective_diag_lines,
                 addrs=list(self.hbm_addrs) if self.hbm_addrs else None,
-                vram_gib=self.hbm_vram_gib,
+                vram_gib=inferred_vram if cap_verified else self.hbm_vram_gib,
                 is_physical=self.hbm_is_physical,
+                die_id_sha256=bound_die,
+                gpu_uuid=rep_uuid,
+                bdf=rep_bdf,
+                card_label=rep_label,
             )
         except (OSError, ValueError) as e:
             self.hbm_report = None
+            self.hbm_report_from_receipt = False
             self.hbm_report_lines = []
+            self.hbm_ifttt = None
+            self.hbm_comparison = None
+            self.hbm_comparison_error = ""
             self.hbm_error = str(e)
             self.log("HBM triage error: %s" % str(e).splitlines()[0][:90])
             return None
+
+        rep["capacity_verified"] = cap_verified
+        rep["capacity_source"] = cap_source
+        rep["vram_gib_inferred"] = inferred_vram
+        if tested_bd:
+            rep["workload_bus_dev"] = tested_bd
+        if other_bdfs:
+            rep["excluded_bdfs"] = sorted(other_bdfs)
+        if other_uuids:
+            rep["excluded_uuids"] = sorted(other_uuids)
+        if dup_bd_listed:
+            rep["workload_ambiguous_bus_dev"] = True
+        if diag_info["attribution_blocked"]:
+            rep["diag_attribution_blocked"] = True
+            rep.setdefault("warnings", []).append(
+                "Excluded %d foreign and %d unattributed HBM_DIAG line(s); physical page mapping and retirement advice withheld until target-GPU allocation is captured."
+                % (len(diag_info["foreign_diag_lines"]), len(diag_info["unattributed_diag_lines"]))
+            )
+        elif diag_info["foreign_diag_lines"]:
+            rep.setdefault("warnings", []).append(
+                "Excluded %d HBM_DIAG line(s) belonging to other GPU(s)." % len(diag_info["foreign_diag_lines"])
+            )
+        if sel_die and not die_corroborated:
+            rep["snapshot_context"] = {
+                "snapshot_file": (snap_meta.get("snapshot_file") if snap_meta else (os.path.basename(snap_p) if snap_p else "")),
+                "snapshot_die_id_sha256": sel_die,
+                "snapshot_active_gib": (snap_meta.get("active_gib") if snap_meta else None),
+                "corroborated": False,
+                "binding_status": "uncorroborated_selected_card",
+                "reason": (
+                    "Imported standalone log has no durable GPU UUID matching the selected card snapshot; "
+                    "card_identity.die_id_sha256 was NOT bound to avoid mixing cards across slot reuse."
+                ),
+            }
+            rep.setdefault("warnings", []).append(
+                "Selected card snapshot (%s) is uncorroborated for this standalone log import; "
+                "card_identity.die_id_sha256 was NOT attached." % sel_die[:16]
+            )
+
+        dev_health = mr.evaluate_device_health(
+            rep,
+            capacity_verified=cap_verified,
+            geom_gib=inferred_vram,
+            nsmi_present=False,
+            dmesg_capture_complete=None,
+            dev_id=(tested_gpu.get("dev_id") if isinstance(tested_gpu, dict) else None)
+            or (snap_meta.get("devida") if (snap_meta and die_corroborated) else None),
+            snapshot_already_at_ceiling=(snap_meta.get("already_at_ceiling") if (snap_meta and die_corroborated) else None),
+            snapshot_unlockable_gib=(snap_meta.get("unlockable_gib") if (snap_meta and die_corroborated) else None),
+        )
+        rep["device_health"] = dev_health
         self.hbm_report = rep
-        self.hbm_report_lines = bp.format_report_lines(rep)
+        self.hbm_report_from_receipt = False
+        self.hbm_ifttt = mr.compute_ifttt_next_step(
+            rep,
+            card_geom_gib=inferred_vram,
+            capacity_verified=cap_verified,
+            device_health=dev_health,
+        )
+        rep["ifttt"] = self.hbm_ifttt
+        self._hbm_refresh_comparison()
         self.hbm_error = ""
         self.hbm_scroll = 0
         self.log("HBM triage: %s (%s, %d event(s))" % (
             rep.get("verdict", "?"), rep.get("address_space", "?"), int(rep.get("event_count", 0))))
         return rep
+
+    def hbm_save_receipt(self, path: str) -> tuple[bool, str]:
+        if not self.hbm_report:
+            msg = "REFUSED: run HBM triage ([L]/[A]) or open a receipt ([O]) before saving."
+            self.hbm_error = msg
+            self.log(msg)
+            return False, msg
+        try:
+            saved = bp.save_receipt(self.hbm_report, path)
+        except (ValueError, OSError) as e:
+            msg = str(e)
+            self.hbm_error = msg
+            self.log("HBM save receipt failed: %s" % msg.splitlines()[0][:90])
+            return False, msg
+        cid = self.hbm_report.get("card_identity") if isinstance(self.hbm_report.get("card_identity"), dict) else {}
+        is_bound = bool(cid.get("die_id_sha256") or cid.get("gpu_uuid"))
+        if self.hbm_report.get("operation_ok") is False:
+            self.hbm_error = str(self.hbm_report.get("operation_error") or "Saved failed-operation evidence (NOT a verified clean receipt).")
+            msg = "Saved failed-operation HBM evidence (0600, NOT clean) -> %s" % _display_path(saved)
+        elif is_bound:
+            self.hbm_error = ""
+            msg = "Saved card-bound HBM receipt (0600) -> %s" % _display_path(saved)
+        else:
+            self.hbm_error = ""
+            msg = "Saved unbound HBM triage receipt (0600) -> %s" % _display_path(saved)
+        self.log(msg)
+        return True, msg
+
+    def hbm_open_receipt(self, path: str) -> bool:
+        try:
+            rep = bp.load_receipt(path)
+            _ = bp.format_report_lines(rep)
+        except (ValueError, KeyError, TypeError, OSError, json.JSONDecodeError) as e:
+            self.hbm_error = "Cannot open HBM receipt (kept prior capture): %s" % e
+            self.log(self.hbm_error)
+            return False
+        self.hbm_log_files = []
+        self.hbm_diag_files = []
+        self.hbm_addrs = []
+        self.hbm_report = rep
+        self.hbm_report_from_receipt = True
+        self.hbm_show_snippet = False
+        self.hbm_show_topo = False
+        rep_geom = rep.get("vram_gib_inferred") if "vram_gib_inferred" in rep else rep.get("vram_gib")
+        rep_cap_ok = rep.get("capacity_verified") if "capacity_verified" in rep else None
+        rep_dh = rep.get("device_health") if isinstance(rep.get("device_health"), dict) else None
+        if rep_cap_ok is True and isinstance(rep_geom, (int, float)) and float(rep_geom) in (64.0, 80.0):
+            self.hbm_vram_gib = float(rep_geom)
+            self._hbm_vram_manual = False
+            self._hbm_vram_source = "from verified HBM receipt"
+        self.hbm_ifttt = mr.compute_ifttt_next_step(
+            rep,
+            card_geom_gib=rep_geom,
+            capacity_verified=rep_cap_ok,
+            device_health=rep_dh,
+        )
+        self.hbm_export_info = None
+        if rep.get("operation_ok") is False:
+            self.hbm_error = str(rep.get("operation_error") or "Opened failed-operation evidence (NOT a verified clean receipt).")
+        else:
+            self.hbm_error = ""
+        self.hbm_scroll = 0
+        self._hbm_refresh_comparison()
+        cid = rep.get("card_identity") or {}
+        die_tag = (cid.get("die_id_sha256") or "")[:16] or (cid.get("gpu_uuid") or "unbound")
+        self.log("Opened saved HBM receipt (%s, verdict=%s)" % (die_tag, rep.get("verdict", "?")))
+        return True
+
+    def hbm_load_baseline(self, path: str) -> bool:
+        try:
+            base = bp.load_receipt(path)
+            _ = bp.format_report_lines(base)
+        except (ValueError, KeyError, TypeError, OSError, json.JSONDecodeError) as e:
+            self.hbm_error = "Cannot load HBM baseline receipt (kept prior state): %s" % e
+            self.log(self.hbm_error)
+            return False
+        cand_cmp = None
+        if self.hbm_report is not None:
+            try:
+                cand_cmp = bp.compare_reports(base, self.hbm_report)
+            except ValueError as e:
+                msg = str(e)
+                self.hbm_comparison_error = msg
+                self.hbm_error = "HBM baseline REFUSED (kept prior baseline): %s" % msg
+                self.log("HBM baseline REFUSED: %s" % msg.splitlines()[0][:90])
+                return False
+        self.hbm_baseline_report = base
+        self.hbm_baseline_path = os.path.abspath(os.path.expanduser(str(path or "").strip()))
+        self.hbm_show_snippet = False
+        self.hbm_error = ""
+        self.hbm_comparison_error = ""
+        self.hbm_scroll = 0
+        if cand_cmp is not None:
+            self.hbm_comparison = cand_cmp
+            self.hbm_report_lines = bp.format_comparison_lines(cand_cmp) + [""] + bp.format_report_lines(self.hbm_report)
+        else:
+            self._hbm_refresh_comparison()
+        self.log("Loaded card-bound HBM baseline: %s" % os.path.basename(self.hbm_baseline_path))
+        return True
 
     def hbm_load_log(self, path: str) -> bool:
         p = os.path.abspath(os.path.expanduser(str(path or "").strip()))
@@ -5610,26 +7431,439 @@ class UIState:
         self.hbm_addrs = []
         self.hbm_is_physical = False
         self.hbm_report = None
+        self.hbm_report_from_receipt = False
         self.hbm_report_lines = []
+        self.hbm_baseline_report = None
+        self.hbm_baseline_path = ""
+        self.hbm_comparison = None
+        self.hbm_comparison_error = ""
         self.hbm_error = ""
         self.hbm_export_info = None
         self.hbm_show_snippet = False
+        self.hbm_show_topo = False
+        self.hbm_topo_report = None
+        self.hbm_topo_lines = []
+        self.hbm_ifttt = None
+        self.hbm_last_receipt_path = ""
         self.hbm_scroll = 0
         self.log("Cleared HBM triage inputs.")
 
-    def hbm_export_kit(self, export_dir: str, bdf: str, allow_large_blacklist: bool = False) -> tuple[bool, str]:
+    def hbm_load_topo(
+        self,
+        snapshot_path: str = "",
+        *,
+        fbp_disable: str | int | None = None,
+        fbp_defective: str | int | None = None,
+    ) -> bool:
+        """Decode read-only GA100 6-stack HBM2e topology from active snapshot or explicit masks."""
+        try:
+            if fbp_disable is not None and fbp_defective is not None:
+                topo = ht.decode_hbm_topology(
+                    fbp_disable=fbp_disable,
+                    fbp_defective=fbp_defective,
+                )
+            else:
+                ver_after = str(getattr(self, "verify_after_path", "") or "").strip()
+                sp = (
+                    snapshot_path
+                    or (ver_after if (ver_after and os.path.isfile(ver_after) and getattr(self, "verify_rc", None) == 0) else "")
+                    or self.snap_path
+                    or str(self.card_cfg.get("snapshot_local") or "")
+                ).strip()
+                if not sp:
+                    self.hbm_error = "No snapshot loaded for HBM topology; provide a snapshot JSON or FBP_DIS/FBP_DEF masks."
+                    return False
+                topo = ht.load_snapshot_topo(sp)
+            self.hbm_topo_report = topo
+            self.hbm_topo_lines = ht.format_topo_lines(topo)
+            self.hbm_show_topo = True
+            self.hbm_show_snippet = False
+            self.hbm_scroll = 0
+            self.hbm_error = ""
+            summ = topo["summary"]
+            if not self._hbm_vram_manual and summ.get("active_gib") in (64, 80):
+                self.hbm_vram_gib = float(summ["active_gib"])
+                self._hbm_vram_source = "from HBM stack topology"
+            self.log("Loaded HBM stack topology: %d/%d GiB (%d/12 active FBPs)" % (
+                summ["active_gib"], summ["unlock_ceiling_gib"], summ["active_fbp_count"]
+            ))
+            return True
+        except (OSError, ValueError, json.JSONDecodeError) as e:
+            self.hbm_error = "HBM topology decode failed: %s" % e
+            self.log("HBM topology error: %s" % str(e).splitlines()[0][:90])
+            return False
+
+    def hbm_toggle_topo(self, snapshot_path: str = "") -> bool:
+        if self.hbm_show_topo:
+            self.hbm_show_topo = False
+            self.hbm_scroll = 0
+            return True
+        return self.hbm_load_topo(snapshot_path=snapshot_path)
+
+    def hbm_run_memtest(
+        self,
+        *,
+        target_mode: str = "bench",
+        host: str = "",
+        driver_dir: str = "",
+        vk_dir: str = "",
+        memtest_bin: str = "",
+        fetch: bool = False,
+        duration: float = mr.DEFAULT_DURATION_S,
+        mock_log: str = "",
+        mock_nsmi: str = "",
+        mock_dmesg: str = "",
+        stream_cb=None,
+    ) -> tuple[bool, str]:
+        """Run E2E memtest_vulkan, save 0600 receipt, auto-load into HBM viewer, and refresh IFTTT verdict."""
+        base_dir = (
+            self.card_cfg.get("plan_local")
+            or os.path.dirname(self.plan_path or self.snap_path or "")
+            or os.path.join(os.path.expanduser("~"), ".cache", "cimp", "hbm-receipts")
+        )
+        os.makedirs(base_dir, exist_ok=True)
+        ts = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
+        lbl = (self.card_label or "card").strip() or "card"
+        receipt_path = os.path.join(base_dir, "%s-memtest-%s.receipt.json" % (lbl, ts))
+
+        ver_after = str(getattr(self, "verify_after_path", "") or "").strip()
+        snap_p = (
+            ver_after if (ver_after and os.path.isfile(ver_after) and getattr(self, "verify_rc", None) == 0)
+            else (self.snap_path or str(self.card_cfg.get("snapshot_local") or ""))
+        ).strip()
+        if (not snap_p or not os.path.isfile(snap_p)) and self.card_cfg.get("plan_local") and self.card_cfg.get("die_dump"):
+            cand_s = os.path.join(str(self.card_cfg["plan_local"]), str(self.card_cfg["die_dump"]))
+            if os.path.isfile(cand_s):
+                snap_p = cand_s
+        if snap_p and not os.path.isfile(snap_p):
+            snap_p = ""
+
+        bdf = str(
+            self.card_cfg.get("bdf")
+            or self.eff.get("bdf")
+            or (self.snap.get("bdf") if isinstance(getattr(self, "snap", None), dict) else "")
+            or ""
+        ).strip()
+        if not bdf and snap_p:
+            try:
+                with open(snap_p, "r", encoding="utf-8") as _sfh:
+                    bdf = str((json.load(_sfh) or {}).get("bdf") or "").strip()
+            except Exception:
+                pass
+        if not bdf and target_mode == "bench" and not mock_log and self.cimp is not None:
+            try:
+                ds = cm.probe_target_driver_state(self.cimp, self.profile, eff=self.eff, cards=self.cards)
+                if isinstance(ds, dict) and ds.get("ok") and ds.get("bdf"):
+                    bdf = str(ds["bdf"]).strip()
+            except Exception:
+                pass
+
+        is_local = (target_mode == "local")
+        is_temp = (target_mode == "bench")
+        use_host = host.strip()
+        ssh_cmd = None
+        ssh_env = None
+        if is_temp and not use_host:
+            use_host = str(self.eff.get("bench_host") or "").strip()
+            if use_host and hasattr(self.cimp, "bench_env"):
+                try:
+                    _gen, env, batch = self.cimp.bench_env(self.profile, self.eff, self.cards)
+                    ssh_cmd = ["ssh"] + list(batch) + ["cimp-bench"]
+                    ssh_env = dict(env)
+                except Exception:
+                    ssh_cmd = None
+                    ssh_env = None
+            elif use_host and hasattr(self.cimp, "ssh_base"):
+                try:
+                    ssh_cmd = list(self.cimp.ssh_base(self.eff))
+                except Exception:
+                    ssh_cmd = None
+
+        try:
+            res = mr.run_mem_e2e(
+                card_label=lbl,
+                bdf=bdf,
+                local=is_local,
+                host=use_host,
+                temp_driver=is_temp,
+                driver_dir=driver_dir,
+                vk_dir=vk_dir,
+                memtest_bin=memtest_bin,
+                fetch=fetch,
+                duration=duration,
+                snapshot=snap_p,
+                save_receipt=receipt_path,
+                mock_log=mock_log,
+                mock_nsmi=mock_nsmi,
+                mock_dmesg=mock_dmesg,
+                vram_gib=(self.hbm_vram_gib if (self._hbm_vram_manual and mock_log) else None),
+                ssh_cmd=ssh_cmd,
+                ssh_env=ssh_env,
+                stream_cb=stream_cb,
+            )
+        except (OSError, ValueError, RuntimeError, mr.LockBusyError) as e:
+            msg = "memtest_vulkan run failed: %s" % e
+            self.hbm_error = msg
+            self.log(msg[:90])
+            return False, msg
+
+        if not res.get("ok"):
+            err_detail = str(res.get("error") or "memtest_vulkan operation failed")
+            rep_fail = res.get("report")
+            if isinstance(rep_fail, dict) and rep_fail.get("verdict"):
+                self.hbm_report = rep_fail
+                self.hbm_report_from_receipt = False
+                self.hbm_report_lines = bp.format_report_lines(rep_fail)
+            self.hbm_ifttt = res.get("ifttt")
+            self.hbm_last_receipt_path = ""
+            self.hbm_show_topo = False
+            self.hbm_show_snippet = False
+            self.hbm_error = err_detail
+            self.hbm_scroll = 0
+            ev_p = res.get("evidence_path") or ""
+            msg = "memtest_vulkan FAILED: %s%s" % (
+                err_detail,
+                (" (evidence: %s)" % _display_path(ev_p)) if ev_p else "",
+            )
+            self.log(msg[:96])
+            return False, msg
+
+        saved = res.get("receipt_path") or ""
+        self.hbm_last_receipt_path = saved
+        if saved and os.path.isfile(saved):
+            self.hbm_open_receipt(saved)
+        else:
+            self.hbm_report = res["report"]
+            self.hbm_report_from_receipt = False
+            self.hbm_report_lines = bp.format_report_lines(res["report"])
+        if not self._explicit_card_label:
+            live_die = str(((res.get("report") or {}).get("card_identity") or {}).get("die_id_sha256") or "").strip().lower()
+            if live_die:
+                resolved_lbl, resolve_why = self._resolve_card_label_from_die(live_die)
+                if resolved_lbl and resolved_lbl != self.card_label:
+                    self._switch_active_card_label(resolved_lbl)
+                    self.log("Auto-identified card by live HBM Die ID -> %s (die=%s, %s)" % (resolved_lbl, live_die[:12], resolve_why))
+        self.hbm_ifttt = res["ifttt"]
+        self.hbm_show_topo = False
+        self.hbm_show_snippet = False
+        self.hbm_error = ""
+        self.hbm_scroll = 0
+        msg = "memtest_vulkan done: %s | IFTTT=%s (receipt: %s)" % (
+            res["report"].get("verdict", "?"),
+            res["ifttt"].get("code", "?"),
+            _display_path(saved),
+        )
+        self.log(msg[:96])
+        return True, msg
+
+    def _hbm_export_identity_conflict(self, bdf: str = "", gpu_uuid: str | None = None) -> tuple[str | None, dict]:
+        """Check whether exporting the active HBM report conflicts with the selected card or target args."""
+        rep = self.hbm_report or {}
+        cid = rep.get("card_identity") if isinstance(rep.get("card_identity"), dict) else {}
+        rep_die = str(cid.get("die_id_sha256") or "").strip().lower()
+        rep_uuid = str(cid.get("gpu_uuid") or "").strip()
+        rep_bdf = str(cid.get("bdf") or "").strip()
+        rep_label = str(cid.get("card_label") or "").strip()
+        sel_die = self._warm_start_die_id_sha256()
+
+        # 1. Refuse whenever active capture's die_id_sha256 conflicts with the currently selected card's die
+        #    (catches both different-slot and reused-slot cross-card exports).
+        if rep_die and sel_die and rep_die != sel_die:
+            return (
+                "REFUSED: active HBM capture belongs to die=%s, which conflicts with selected card die=%s "
+                "(refusing cross-card export even if sharing the same PCI slot); switch to the matching card "
+                "or export via CLI."
+                % (rep_die[:16], sel_die[:16]),
+                {},
+            )
+
+        req_bdf_raw = str(bdf or "").strip()
+        req_bdf_canon = ""
+        if req_bdf_raw:
+            try:
+                req_bdf_canon = bp.parse_bdf(req_bdf_raw)["canonical"]
+            except ValueError as e:
+                return "REFUSED: %s" % e, {}
+
+        rep_bdf_canon = ""
+        if rep_bdf:
+            try:
+                rep_bdf_canon = bp.parse_bdf(rep_bdf)["canonical"]
+            except ValueError:
+                rep_bdf_canon = rep_bdf
+
+        sel_bdf_raw = str(self.card_cfg.get("bdf") or "").strip()
+        sel_bdf_canon = ""
+        sel_bdf_error = ""
+        if sel_bdf_raw:
+            try:
+                sel_bdf_canon = bp.parse_bdf(sel_bdf_raw)["canonical"]
+            except ValueError as e:
+                sel_bdf_canon = ""
+                sel_bdf_error = str(e)
+
+        req_uuid_raw = str(gpu_uuid or "").strip()
+        req_uuid_canon = ""
+        if req_uuid_raw:
+            try:
+                req_uuid_canon = bp.parse_gpu_uuid(req_uuid_raw)["canonical"]
+            except ValueError as e:
+                return "REFUSED: %s" % e, {}
+
+        rep_uuid_canon = ""
+        if rep_uuid:
+            try:
+                rep_uuid_canon = bp.parse_gpu_uuid(rep_uuid)["canonical"]
+            except ValueError:
+                rep_uuid_canon = rep_uuid
+
+        if rep_uuid_canon and req_uuid_canon and req_uuid_canon != rep_uuid_canon:
+            return (
+                "REFUSED: target GPU UUID %s conflicts with saved capture GPU UUID %s; refusing cross-card export."
+                % (req_uuid_canon, rep_uuid_canon),
+                {},
+            )
+
+        eff_uuid = req_uuid_canon or rep_uuid_canon or None
+        die_verified_match = bool(rep_die and sel_die and rep_die == sel_die)
+
+        # Preserve UUID-bound exports across verified slot moves (UUID follows silicon, not PCI slot);
+        # otherwise refuse any discrepancy between requested BDF and saved capture BDF.
+        allow_uuid_slot_move = bool(
+            eff_uuid is not None
+            and die_verified_match
+            and sel_bdf_canon
+            and req_bdf_canon == sel_bdf_canon
+        )
+        if rep_bdf_canon and req_bdf_canon and req_bdf_canon != rep_bdf_canon and not allow_uuid_slot_move:
+            return (
+                "REFUSED: target PCI BDF %s conflicts with saved capture PCI BDF %s; refusing cross-card export."
+                % (req_bdf_canon, rep_bdf_canon),
+                {},
+            )
+        rep_tested_bd = str(rep.get("workload_bus_dev") or "").strip().lower()
+        if rep_tested_bd and req_bdf_canon and mr._bdf_bus_dev(req_bdf_canon) != rep_tested_bd and not allow_uuid_slot_move:
+            return (
+                "REFUSED: target PCI BDF %s (Bus=0x%s) conflicts with workload tested Bus=0x%s; refusing cross-card export."
+                % (req_bdf_canon, mr._bdf_bus_dev(req_bdf_canon), rep_tested_bd),
+                {},
+            )
+        rep_excl_bdfs = {str(b).strip().lower() for b in (rep.get("excluded_bdfs") or []) if b}
+        if req_bdf_canon and req_bdf_canon.lower() in rep_excl_bdfs:
+            return (
+                "REFUSED: target PCI BDF %s belongs to an explicitly unselected adapter in the workload inventory; refusing cross-card export."
+                % req_bdf_canon,
+                {},
+            )
+        rep_excl_uuids = {str(u).strip() for u in (rep.get("excluded_uuids") or []) if u}
+        if eff_uuid and eff_uuid in rep_excl_uuids:
+            return (
+                "REFUSED: target GPU UUID %s belongs to an explicitly unselected adapter in the workload inventory; refusing cross-card export."
+                % eff_uuid,
+                {},
+            )
+
+        eff_bdf = req_bdf_canon or rep_bdf_canon or ""
+
+        # 2. For an opened saved receipt (`hbm_report_from_receipt`), enforce strict slot/identity checks:
+        if self.hbm_report_from_receipt:
+            # Refuse conflicting selected card label unless cryptographic die ID proves same silicon.
+            if (not die_verified_match) and rep_label and self.card_label and rep_label != self.card_label:
+                return (
+                    "REFUSED: opened HBM receipt belongs to card %r, which conflicts with selected card %r; "
+                    "switch to the matching card or export via CLI."
+                    % (rep_label, self.card_label),
+                    {},
+                )
+            # Refuse conflicting selected card BDF when not a verified UUID-bound move.
+            if (not die_verified_match) and rep_bdf_canon and sel_bdf_canon and sel_bdf_canon != rep_bdf_canon:
+                return (
+                    "REFUSED: opened HBM receipt PCI BDF %s conflicts with selected card PCI BDF %s."
+                    % (rep_bdf_canon, sel_bdf_canon),
+                    {},
+                )
+            # Before a saved capture becomes a SLOT-ONLY kit (no GPU UUID), REQUIRE verified die-ID evidence
+            # AND confirm the card has NOT moved PCI slots (even when die matches, exporting the old slot
+            # would target whichever card now occupies that slot!).
+            if eff_uuid is None:
+                if not rep_die:
+                    return (
+                        "REFUSED: opened HBM receipt has neither GPU UUID nor die_id_sha256 to verify the "
+                        "card occupying slot %s; refusing slot-only export (use CLI `--gpu-uuid`)."
+                        % (eff_bdf or "(none)"),
+                        {},
+                    )
+                if not die_verified_match:
+                    return (
+                        "REFUSED: opened HBM receipt (die=%s) has no GPU UUID and no matching snapshot is "
+                        "loaded for selected card %r; load the matching card snapshot to confirm silicon "
+                        "identity before exporting a slot-only kit (or export via CLI with `--gpu-uuid`)."
+                        % (rep_die[:16], self.card_label or "(none)"),
+                        {},
+                    )
+                if sel_bdf_error:
+                    return (
+                        "REFUSED: selected card current PCI BDF %r is invalid (%s); cannot verify current slot "
+                        "for slot-only export from a saved capture (fix the card PCI BDF or export via CLI with `--gpu-uuid`)."
+                        % (sel_bdf_raw, sel_bdf_error),
+                        {},
+                    )
+                if not sel_bdf_canon:
+                    return (
+                        "REFUSED: selected card has no current PCI BDF configured; refusing slot-only export from a "
+                        "saved capture without a verified current slot (configure the card PCI BDF, export via CLI "
+                        "with `--gpu-uuid`, or re-capture in the current slot).",
+                        {},
+                    )
+                if rep_bdf_canon and rep_bdf_canon != sel_bdf_canon:
+                    return (
+                        "REFUSED: saved capture PCI BDF %s disagrees with selected current PCI BDF %s and "
+                        "no GPU UUID is present; refusing slot-only export so the kit cannot match a different "
+                        "card occupying %s (export via CLI with `--gpu-uuid` or re-capture in the current slot)."
+                        % (rep_bdf_canon, sel_bdf_canon, rep_bdf_canon),
+                        {},
+                    )
+                if req_bdf_canon and req_bdf_canon != sel_bdf_canon:
+                    return (
+                        "REFUSED: requested slot-only PCI BDF %s disagrees with selected current PCI BDF %s."
+                        % (req_bdf_canon, sel_bdf_canon),
+                        {},
+                    )
+
+        # Preserve the receipt's own label; never stamp a different selected card's label onto an opened receipt.
+        eff_label = rep_label if (self.hbm_report_from_receipt or rep_label) else self.card_label
+        return None, {
+            "bdf": eff_bdf,
+            "gpu_uuid": eff_uuid,
+            "card_label": eff_label or None,
+        }
+
+    def hbm_export_kit(
+        self,
+        export_dir: str,
+        bdf: str = "",
+        allow_large_blacklist: bool = False,
+        gpu_uuid: str | None = None,
+    ) -> tuple[bool, str]:
         if not self.hbm_report:
-            msg = "REFUSED: load a memtest log ([L]) or hex offset ([A]) before exporting."
+            msg = "REFUSED: load a memtest log ([L]), open a receipt ([O]), or add a hex offset ([A]) before exporting."
             self.hbm_error = msg
             self.log(msg)
             return False, msg
+        conflict_msg, resolved_id = self._hbm_export_identity_conflict(bdf=bdf, gpu_uuid=gpu_uuid)
+        if conflict_msg:
+            self.hbm_error = conflict_msg
+            self.hbm_export_info = None
+            self.log("HBM export " + conflict_msg[:90])
+            return False, conflict_msg
         out_dir = os.path.abspath(os.path.expanduser(str(export_dir or "").strip()))
         try:
             res = bp.export_retirement_kit(
                 self.hbm_report,
                 export_dir=out_dir,
-                bdf=str(bdf or "").strip(),
-                card_label=self.card_label,
+                bdf=resolved_id["bdf"],
+                gpu_uuid=resolved_id["gpu_uuid"],
+                card_label=resolved_id["card_label"],
                 allow_large_blacklist=allow_large_blacklist,
             )
         except (ValueError, OSError) as e:
@@ -5640,8 +7874,9 @@ class UIState:
             return False, msg
         self.hbm_export_info = res
         self.hbm_error = ""
-        msg = "Exported retirement kit (%d 64KiB page(s), BDF %s) -> %s" % (
-            res["retired_page_count_64k"], res["bdf"], _display_path(res["export_dir"]))
+        target_tag = ("UUID %s" % res["gpu_uuid"]) if res.get("gpu_uuid") else ("BDF %s" % (res.get("bdf") or "?"))
+        msg = "Exported retirement kit (%d 64KiB page(s), %s) -> %s" % (
+            res["retired_page_count_64k"], target_tag, _display_path(res["export_dir"]))
         self.log(msg)
         return True, msg
 
@@ -5695,8 +7930,46 @@ def _flush_modal_input() -> None:
     _flush_tty()
 
 
-def run_interactive_burn_screen(st: UIState, test_row_only: bool = False) -> int:
-    """Print crisp ANSI checklist and hand the real TTY directly to `cimp burn run --step`."""
+def _stage6_plan_allows_burn_all(st: UIState) -> tuple[bool, str]:
+    """Return (True, '') iff the locked Stage 6 plan contains Green Core groups only (no Yellow/Red)."""
+    ext_groups = st.allowed_extended_groups(require_preburn_brief=False)
+    if ext_groups:
+        return False, "REFUSED: [A] BurnAll is allowed for Green Core plans only; Yellow/Red groups (%s) require [B] StepBurn." % ", ".join(ext_groups)
+    brief_src = st.preburn_brief or st.prehunt_brief or {}
+    if brief_src.get("column_writes"):
+        return False, "REFUSED: [A] BurnAll is forbidden for Red one-shot column-write plans; use [B] StepBurn."
+    plan_groups = list(brief_src.get("groups") or ())
+    if not plan_groups and st.plan_path and os.path.isfile(st.plan_path):
+        try:
+            with open(st.plan_path, encoding="utf-8") as _pf:
+                _pd = json.load(_pf)
+            if isinstance(_pd, dict):
+                plan_groups = list(_pd.get("groups") or ())
+        except (OSError, ValueError):
+            pass
+    bad_g = [g for g in plan_groups if g in cp.EXTENDED_GROUPS or g in cp.RED_GROUPS]
+    if bad_g:
+        return False, "REFUSED: [A] BurnAll is allowed for Green Core plans only; Yellow/Red groups (%s) require [B] StepBurn." % ", ".join(sorted(set(bad_g)))
+    return True, ""
+
+
+def run_interactive_burn_screen(
+    st: UIState,
+    test_row_only: bool = False,
+    burn_all: bool = False,
+    burn_all_confirmed: bool = False,
+) -> int:
+    """Print crisp ANSI checklist and hand the real TTY directly to `cimp burn run` (--step default, or continuous Green Core BurnAll)."""
+    if burn_all and test_row_only:
+        msg = "REFUSED: burn_all and test_row_only are mutually exclusive."
+        print(msg)
+        st.log(msg)
+        return vb.RC_REFUSED
+    if burn_all and not burn_all_confirmed:
+        msg = "REFUSED: Stage 6 BurnAll requires explicit BURN ALL confirmation."
+        print(msg)
+        st.log(msg)
+        return vb.RC_REFUSED
     if not (sys.stdin.isatty() and sys.stdout.isatty()):
         print("REFUSED: Stage 6 interactive burn requires a real TTY.")
         return vb.RC_REFUSED
@@ -5831,8 +8104,22 @@ def run_interactive_burn_screen(st: UIState, test_row_only: bool = False) -> int
                 r["old"], r["new"], ",".join(r["fields"]), tag))
     print(dim + "-" * 78 + rst)
     print(yellow + "  SAFETY: vfi_burn.py now owns this terminal directly under /run/lock/vfi-pico.lock." + rst)
+    if burn_all:
+        ok_ba, why_ba = _stage6_plan_allows_burn_all(st)
+        if not ok_ba or ext_groups:
+            msg_ba = why_ba or "REFUSED: [A] BurnAll is allowed for Green Core plans only."
+            print(msg_ba)
+            st.log(msg_ba)
+            return vb.RC_REFUSED
     all_rows = [cw["row"] for cw in col_ws] + [r["row"] for r in recs]
-    if all_rows:
+    if burn_all:
+        n_target = len(all_rows)
+        print(yellow + "  MODE: BURN ALL (continuous Green Core; vfi_burn checks read-back & controller health after every row)." + rst)
+        if n_target:
+            print("  Exact word to type on vfi_burn TTY:  BURN %d   (one-time pre-arm confirm; no per-row GO prompts; Ctrl-C stops cleanly).\n" % n_target)
+        else:
+            print("  Type BURN <n> once on the vfi_burn TTY to arm and burn all rows continuously.\n")
+    elif all_rows:
         n_target = 1 if test_row_only else len(all_rows)
         r_first = all_rows[0]
         r_last = all_rows[0] if test_row_only else all_rows[-1]
@@ -5853,7 +8140,8 @@ def run_interactive_burn_screen(st: UIState, test_row_only: bool = False) -> int
 
     argv = [
         "run", "--card", st.card_label, "--plan", st.plan_path, "--snapshot", st.snap_path,
-        "--plan-sha256", st.plan_sha, "--snapshot-sha256", st.snap_sha, "--step",
+        "--plan-sha256", st.plan_sha, "--snapshot-sha256", st.snap_sha,
+        "--no-step" if burn_all else "--step",
     ]
     if not st.plan_synced:
         argv.append("--sync-plan")
@@ -5869,6 +8157,11 @@ def run_interactive_burn_screen(st: UIState, test_row_only: bool = False) -> int
         argv.extend(["--media-sweep", ms_burn])
     args = cb.build_parser().parse_args(argv)
     args.profile = st.profile
+    if burn_all and burn_all_confirmed:
+        args._ui_burn_all_confirmed = True
+    _jbase = st.hunt_log_dir if (st.hunt_log_dir and os.path.isdir(st.hunt_log_dir)) else st.cimp.profile_dir(st.profile)
+    args.rc4_journal_out = os.path.join(_jbase, "burn-rc4-journal-%s-%d.jsonl" % (time.strftime("%Y%m%dT%H%M%S"), os.getpid()))
+    args.rc4_journal_path = ""
 
     st._disable_live_temp()
 
@@ -6014,6 +8307,23 @@ def run_interactive_burn_screen(st: UIState, test_row_only: bool = False) -> int
     elif rc == vb.RC_WINDOW:
         st.burn_note = "WINDOW CLOSED / NOT READY (rc=4; nothing programmed). Cold-cycle via Stage 7 [C], then hunt a fresh window in Stage 4."
         print(red + "  " + st.burn_note + rst)
+        try:
+            rc4_bid = st.burn_boot_id if (st.burn_boot_id and not _is_bad_sentinel_bid(st.burn_boot_id)) else (cur_bid or "")
+            rc4_jpath = str(getattr(args, "rc4_journal_path", "") or "").strip()
+            ok_vc, msg_vc = st.record_rc4_closed_window(
+                burn_boot_id=rc4_bid,
+                journal_path=rc4_jpath,
+                plan_sha=st.plan_sha,
+                snap_sha=st.snap_sha,
+            )
+            if ok_vc and msg_vc:
+                print(yellow + "  " + msg_vc + rst)
+                st.log(msg_vc)
+            elif msg_vc:
+                print(dim + "  " + msg_vc + rst)
+                st.log(msg_vc)
+        except Exception as e:
+            st.log("Skipped rc=4 floor update (%s)." % e)
     elif rc == vb.RC_WRONG_CARD:
         st.burn_note = (
             "WRONG CARD detected (rc=5; nothing programmed): "
@@ -6094,6 +8404,10 @@ def run_interactive_arm_check_screen(st: UIState) -> int:
     ok_mf, why_mf = st._check_media_functional_not_owed()
     if not ok_mf:
         st.log(why_mf)
+        return vb.RC_REFUSED
+    ok_lk, why_lk = st._check_plan_lock_current()
+    if not ok_lk:
+        st.log(why_lk + " before arm-check.")
         return vb.RC_REFUSED
     ok_gate, why_gate, gate = st._enforce_bench_gate(
         action="arm-check",
@@ -7082,8 +9396,8 @@ def _next_step_text(st: UIState) -> tuple[str, str]:
             low_hs = (st.last_hunt_summary or "").lower()
             if st.last_hunt_rc == 5 or "identity" in low_hs or "mismatch" in low_hs:
                 return "Hunt hit IDENTITY MISMATCH (card fuses changed) -> Stage 1 [R] Re-read cold snapshot.", "yellow"
-            return "Last hunt exited rc=%d. Review LAST RUN below; pick mode [1-5] + [G], or [Bksp] back." % st.last_hunt_rc, "yellow"
-        return "Pick mode [1-5], check temp/fan, then press [G] and type HUNT.", "green"
+            return "Last hunt exited rc=%d. Review LAST RUN below; pick mode [1-6] + [G], or [Bksp] back." % st.last_hunt_rc, "yellow"
+        return "Pick mode [1-6] ([A] sub-mode), check temp/fan, press [G] and type HUNT.", "green"
     if st.stage == 5:
         if missing_id:
             return (
@@ -7273,7 +9587,20 @@ def _draw_header_and_footer(scr, st: UIState, col: dict[str, int], hotkeys: str)
                                                   "; pre-burn, verify owed" if st._verify_owed() else "")
     top = " CiMP AIO | %s | %s | %s | temp:%s | live-temp:%s " % (
         st.profile, st.eff.get("bench_host") or "unset", card_desc, t_str, lt_str)
-    _safe_add(scr, 0, 0, top.ljust(w), col["hdr"])
+    badge, upd_avail = cupd.format_header_badge(
+        getattr(st, "build_info", None),
+        getattr(st, "update_info", None),
+        max_len=max(10, min(42, w // 3)),
+    )
+    rtxt = " %s " % badge
+    rx = max(0, w - len(rtxt))
+    if rx > 12:
+        left_part = (top[:rx - 1] + " ") if len(top) >= rx else top.ljust(rx)
+        _safe_add(scr, 0, 0, left_part, col["hdr"], rx)
+        b_attr = (col["yellow"] | curses.A_BOLD) if upd_avail else col["hdr"]
+        _safe_add(scr, 0, rx, rtxt, b_attr, len(rtxt))
+    else:
+        _safe_add(scr, 0, 0, top.ljust(w), col["hdr"])
 
     x = 1
     _safe_add(scr, 1, 0, " " * (w - 1), col["dim"])
@@ -7537,16 +9864,16 @@ def _draw_stage2(scr, st: UIState, col: dict[str, int], top: int, bot: int) -> N
 
     ok_red_rdy, _ = st.red_unlock_ready()
     red_locked_hdr = (
-        "RED - LOCKED (Green complete: press [R] to unlock Red FF + column)"
+        "RED - LOCKED (Green done: [R] unlocks +4 SM RECONFIG, NVLink, A100/ECC)"
         if (not st.red_unlocked and ok_red_rdy)
         else "RED - LOCKED (NOT OFFERED: A100 MAGIC_D)"
         if st.red_unlocked
-        else "RED - LOCKED (NOT OFFERED: NVLink, A100 MAGIC_D, A100 DevID)"
+        else "RED - LOCKED (finish Green first; [R] unlocks +4 SM RECONFIG, NVLink, A100/ECC)"
     )
     section_headers = {
         ("green", False): ("GREEN - CORE (DEFAULT ON: Compute, Memory, PCIe)", col["green"]),
         ("green", True): ("GREEN - OPT-IN (OFF BY DEFAULT: MIG/SYS_PIPE, NVDEC, NVJPG+OFA)", col["green"]),
-        ("red", True): ("RED - OPT-IN (FF + ONE-SHOT COLUMN: OFF BY DEFAULT; [R]=A100 preset)", col["red"]),
+        ("red", True): ("RED - OPT-IN (all OFF; [Spc] toggle, [R] A100 preset, [=] already set)", col["red"]),
         ("red", False): (red_locked_hdr, col["red"]),
     }
     # Build display rows so small terminals can scroll cleanly while keeping fuse_cursor visible
@@ -7559,8 +9886,21 @@ def _draw_stage2(scr, st: UIState, col: dict[str, int], top: int, bot: int) -> N
             last_section = sec
             htxt, hattr = section_headers.get(sec, (item["tier"].upper(), col["title"]))
             rows_to_draw.append(("hdr", None, htxt, hattr))
+        already_done = bool(item["burnable"] and item.get("has_change") is False)
+        ineligible = bool(
+            item["burnable"]
+            and item.get("live_regs_ok") is False
+            and (item.get("tier") == "red" or already_done)
+        )
         if item["burnable"]:
-            box = "[x]" if st.groups.get(item["key"], False) else "[ ]"
+            if st.groups.get(item["key"], False):
+                box = "[x]"
+            elif ineligible:
+                box = "[!]"
+            elif already_done:
+                box = "[=]"
+            else:
+                box = "[ ]"
         else:
             box = "[!]"
         is_cur = (idx == st.fuse_cursor)
@@ -7574,6 +9914,8 @@ def _draw_stage2(scr, st: UIState, col: dict[str, int], top: int, bot: int) -> N
                     attr = col["yellow"] if item.get("live_regs_ok") is False else col["red"]
                 else:
                     attr = col["yellow"] if (item.get("opt_in") and item.get("live_regs_ok") is False) else col["green"]
+            elif ineligible:
+                attr = col["red"]
             else:
                 attr = col["dim"]
         else:
@@ -7614,6 +9956,9 @@ def _draw_stage2(scr, st: UIState, col: dict[str, int], top: int, bot: int) -> N
         elif cur.get("live_regs_note"):
             note = cur["live_regs_note"]
             attr = col["yellow"]
+        elif cur.get("burnable") and cur.get("has_change") is False and not st.groups.get(cur["key"], False):
+            note = "ALREADY AT TARGET ON SILICON (0 records needed; [Space] prompts OVERRIDE)"
+            attr = col["cyan"]
         else:
             note = cur["detail"]
             if cur["key"] in st.media_keep_off:
@@ -7644,6 +9989,9 @@ def _draw_stage2(scr, st: UIState, col: dict[str, int], top: int, bot: int) -> N
         rw = w - rx - 1
         ry = top
         _safe_add(scr, ry, rx, "LIVE COMPUTED PLAN PREVIEW (Python ffcheck + Node)", col["title"], rw); ry += 1
+        adv_s = st.advanced_options_summary()
+        if adv_s:
+            _safe_add(scr, ry, rx, "ADV FLAGS ([X]): %s" % adv_s, col["yellow"], rw); ry += 1
         s = st.info["summary"]
         gpc_line = " ".join("G%d:%d->%d" % (g["gpc"], g["sm_now"], g["sm_ceiling"]) for g in s["per_gpc"])
         _safe_add(scr, ry, rx, gpc_line, col["dim"], rw); ry += 1
@@ -7875,12 +10223,20 @@ def _draw_stage4(scr, st: UIState, col: dict[str, int], top: int, bot: int) -> N
     _fcol, fcue = st.cimp.fan_cue(ws) if ws else ("2", "no temperature reading yet")
     _safe_add(scr, ly, 2, "FAN:     %s" % fcue, col["cyan"], lw); ly += 1
 
+    ad = ws.get("adapt") if isinstance(ws, dict) else None
+    if ad:
+        _safe_add(
+            scr, ly, 2,
+            "ADAPT:   %s | %s | arm %s | hint %smV | arms=%s tier=%s" % (
+                ad.get("regime", "-"), ad.get("phase", "-"), ad.get("arm", "-"),
+                ad.get("v_hint", "-"), ad.get("arms", "0"), ad.get("tier", "0"),
+            ),
+            col["cyan"], lw,
+        )
+        ly += 1
+
     eff_trace, eff_desc = st.effective_hunt_plan_info()
-    pmode = (
-        "PROBE-ON / TRACE (%s; for calibration sessions)" % eff_desc
-        if eff_trace else
-        "PROBE-OFF (production hunts; probe lead shifts thresholds)"
-    )
+    pmode = ("PROBE-ON / TRACE (%s)" % eff_desc) if eff_trace else "PROBE-OFF (production)"
     _safe_add(scr, ly, 2, "PROBE:   %s" % pmode, col["yellow"] if eff_trace else col["green"], lw); ly += 1
     if running:
         r_txt = "RUNNING pid %d" % st.hunt_proc.pid
@@ -7891,11 +10247,19 @@ def _draw_stage4(scr, st: UIState, col: dict[str, int], top: int, bot: int) -> N
     else:
         r_txt = "IDLE"
         r_attr = col["dim"]
-    _safe_add(scr, ly, 2, "RUNNER:  %s   NO_ON_HOLD=1 (hunting never burns)" % r_txt, r_attr, lw); ly += 1
+    _safe_add(scr, ly, 2, "RUNNER:  %s   | NO_ON_HOLD=1 (never burns)" % r_txt, r_attr, lw); ly += 1
 
     sel_mode = HUNT_MODES[st.hunt_mode_idx]
     shot_cap = st.hunt_plan_shot_cap if st.hunt_plan_custom else int(sel_mode.get("shot_cap") or 0)
     cap_s = (" | cap=%d/boot" % shot_cap) if shot_cap else ""
+    if sel_mode["key"] == "adaptive" and not st.hunt_plan_custom:
+        ws_sum = st.warm_start_summary()
+        ws_txt = ("READY %s (Shot-2 fast start)" % ws_sum) if ws_sum else "none yet (auto-saved on hold)"
+        adv_s = st.advanced_options_summary()
+        adv_tag = (" | %s" % adv_s) if adv_s else ""
+        _safe_add(scr, ly, 2, "WARM:    %s  | sub=%s ([A])%s" % (ws_txt, st.adaptive_submode, adv_tag),
+                  col["green"] if ws_sum else (col["yellow"] if adv_s else col["dim"]), lw)
+        ly += 1
     if st.hunt_plan_error:
         _safe_add(scr, ly, 2, "PLAN ERR: %s" % st.hunt_plan_error, col["red"], lw); ly += 1
     elif st.hunt_plan_custom:
@@ -7909,17 +10273,20 @@ def _draw_stage4(scr, st: UIState, col: dict[str, int], top: int, bot: int) -> N
 
     if wide:
         ry = y
-        mode_panel_rows = 7
+        mode_panel_rows = len(HUNT_MODES) + 2
         for ry_line in range(y, min(y + mode_panel_rows, bot)):
             _safe_add(scr, ry_line, split, "|", col["dim"])
         rx = split + 2
         rw = w - rx - 1
-        _safe_add(scr, ry, rx, "HUNT MODE ([1-5] select, [G] launch, [T] probe/trace)", col["title"], rw); ry += 1
+        _safe_add(scr, ry, rx, "HUNT MODE ([1-%d] pick, [A] sub-mode, [G] launch)" % len(HUNT_MODES), col["title"], rw); ry += 1
         for i, m in enumerate(HUNT_MODES):
-            if ry >= y + 6:
+            if ry >= y + len(HUNT_MODES) + 1 or ry >= bot:
                 break
             mark = ">" if i == st.hunt_mode_idx else " "
-            _safe_add(scr, ry, rx, "%s [%d] %s" % (mark, i + 1, m["label"]),
+            lbl = m["label"]
+            if m["key"] == "adaptive" and st.adaptive_submode != "turbo":
+                lbl = "Adaptive (%s) [Thompson]" % st.adaptive_submode
+            _safe_add(scr, ry, rx, "%s [%d] %s" % (mark, i + 1, lbl),
                       col["sel"] if i == st.hunt_mode_idx else col["dim"], rw)
             ry += 1
         if ry < bot:
@@ -7941,11 +10308,12 @@ def _draw_stage4(scr, st: UIState, col: dict[str, int], top: int, bot: int) -> N
             if y >= bot:
                 break
             when = time.strftime("%H:%M:%S", time.localtime(s["seen"])) if s.get("seen") else "  earlier"
-            knob = "%d/vr%d/pw%d/d%d" % (s["v"], s["vr"], s["pw"], s["delay"])
+            reg_tag = ("[%s] " % s["regime"][:5]) if s.get("regime") else ""
+            knob = "%s%d/vr%d/pw%d/d%d" % (reg_tag, s["v"], s["vr"], s["pw"], s["delay"])
             fr_t = s.get("frame")
             fr = ("DSOV=%s CRC=%s" % (fr_t[0], fr_t[1])) if (fr_t and len(fr_t) >= 2) else ""
-            ln = "  %-8s b%-2d %-22s %5sC %-18s %s" % (
-                when, s.get("boot", 0), knob,
+            ln = "  %-8s b%-2d %-26s %5sC %-18s %s" % (
+                when, s.get("boot", 0), knob[:26],
                 ("%.1f" % (s["temp"] / 10.0)) if s.get("temp") else "--",
                 fr, s.get("words", ""),
             )
@@ -8109,6 +10477,9 @@ def _draw_stage6_launcher(scr, st: UIState, col: dict[str, int], top: int, bot: 
     else:
         _safe_add(scr, y, 4, "All pre-burn gates PASSED and verification sign-off bound to current brief.", col["green"], mw); y += 1
         _safe_add(scr, y, 4, "Press [B] to launch step-by-step burn (--step; human GO <row> per row).", col["title"], mw); y += 1
+        ok_ba_draw, _ = _stage6_plan_allows_burn_all(st)
+        if ok_ba_draw:
+            _safe_add(scr, y, 4, "Press [A] Burn All in Plan (Green Core only; BURN ALL confirm -> one BURN <n>, no per-row GO).", col["cyan"], mw); y += 1
         if recs:
             r0 = recs[0]["row"]
             if len(recs) == 1:
@@ -8450,12 +10821,24 @@ def _draw_stage7(scr, st: UIState, col: dict[str, int], top: int, bot: int) -> N
                 _safe_add(scr, y, 4, sln, col["red"] | curses.A_REVERSE, lw - 2); y += 1
         y += 1
 
+    if st.media_test_offer_pending and y <= bot - 2:
+        grp_lbl = ",".join(st.media_test_groups or cm.DEFAULT_MEDIA_GROUPS)
+        offer_h = "[TEST FUSES NOW?] Verified (%s) - run in-app Decode/Image/ECC test?" % grp_lbl
+        offer_k = "  Press [Y] or [T] to run now | [N] Later (MIG/sys_pipe not tested here)"
+        for sln in _wrap_text(offer_h, lw - 2, max_lines=2):
+            if y > bot:
+                break
+            _safe_add(scr, y, 4, sln, col["cyan"] | curses.A_REVERSE, lw - 2); y += 1
+        if y <= bot:
+            _safe_add(scr, y, 4, offer_k, col["cyan"], lw - 2); y += 1
+        y += 1
+
     mf_cur = st._get_media_functional_owed()
     if mf_cur is not None and not _is_conflict_sentinel(mf_cur) and not mf_cur.get("corrupt") and y <= bot - 1:
         mf_card = str(mf_cur.get("card") or st.card_label or "default").strip()
         mf_vrc = mf_cur.get("verify_rc", 7)
         mf_head = (
-            "[MEDIA TEST OWED (rc=%s)] run functional NVDEC / NVJPG / OFA test -> press [K] AckMedia (MEDIA OK %s)"
+            "[MEDIA TEST OWED (rc=%s)] press [T] TestMedia (NVDEC/NVJPG/OFA/ECC) -> then [K] AckMedia (MEDIA OK %s)"
             % (mf_vrc, mf_card)
         )
         for sln in _wrap_text(mf_head, lw - 2, max_lines=2):
@@ -8464,7 +10847,30 @@ def _draw_stage7(scr, st: UIState, col: dict[str, int], top: int, bot: int) -> N
             _safe_add(scr, y, 4, sln, col["yellow"] | curses.A_REVERSE, lw - 2); y += 1
         y += 1
 
-    # Show BEFORE -> AFTER UNLOCK RECEIPT on BOTH COMPLETE and PARTIAL whenever both infos exist
+    if isinstance(st.media_test_result, dict) and y <= bot - 1:
+        mt_res = st.media_test_result
+        mt_grps = ",".join(mt_res.get("groups") or st.media_test_groups or []) or "media"
+        if mt_res.get("pass"):
+            rcpt_b = os.path.basename(st.media_test_receipt_path) if st.media_test_receipt_path else ""
+            die_note = "" if mt_res.get("live_die_verified") else " (standalone; [K] manual ack)"
+            mt_line = "[MEDIA/ECC TEST PASS] %s verified, 0 new Xids%s%s" % (
+                mt_grps, die_note, (" | " + rcpt_b) if rcpt_b else ""
+            )
+            mt_attr = col["green"] | curses.A_REVERSE
+        elif mt_res.get("driver_not_loaded"):
+            mt_line = "[MEDIA/ECC TEST: DRIVER NEEDED] nvidia not loaded on target; press [T] to pick NVIDIA host or TEMP DRIVER"
+            mt_attr = col["yellow"]
+        else:
+            fe = _sanitize_single_line((mt_res.get("errors") or ["failed"])[0])
+            mt_line = "[MEDIA/ECC TEST FAIL (%s)] %s" % (mt_grps, fe)
+            mt_attr = col["red"] | curses.A_REVERSE
+        for sln in _wrap_text(mt_line, lw - 2, max_lines=2):
+            if y > bot:
+                break
+            _safe_add(scr, y, 4, sln, mt_attr, lw - 2); y += 1
+        y += 1
+
+        # Show BEFORE -> AFTER UNLOCK RECEIPT on BOTH COMPLETE and PARTIAL whenever both infos exist
     if st.info and st.after_info and y <= bot - 2:
         b_s = st.info["summary"]
         a_s = st.after_info["summary"]
@@ -8507,6 +10913,8 @@ def _draw_help_overlay(scr, st: UIState, col: dict[str, int]) -> None:
         1: [
             ("[T] Test", "Run bench SSH / Pico / HotPlug+ health checks."),
             ("[F] MAC", "Find bench DHCP IP by MAC with strict SSH host-key check."),
+            ("[U] PicoFW", "Verify & flash fresh RP2350 Pico 2 firmware (lab-psr1-push3)."),
+            ("[W] Update", "Check GitHub repo for latest CiMP build and optionally pull."),
             ("[P] PowerON", "Send IPMI chassis power ON (typed POWERON / DISCARD HOLD)."),
             ("[R] ReadCard", "Capture live 512-row cold snapshot from bench (~15s; core Green)."),
             ("[E] ReadExt", "Capture 512-row cold snapshot with --ext (12 MIG/Media/NVLink regs)."),
@@ -8528,7 +10936,8 @@ def _draw_help_overlay(scr, st: UIState, col: dict[str, int]) -> None:
             ("[Enter]", "Advance to Stage 4 Auto-Hunt (prompts to sync if not synced)."),
         ],
         4: [
-            ("[1-5] Mode", "Select hunt preset (1:Slow 2:Train 3:Init 4:Overlap 5:Watch)."),
+            ("[1-6] Mode", "Select hunt preset (1:Adaptive 2:Slow 3:Train 4:Init 5:Overlap 6:Watch)."),
+            ("[A] SubMode", "Cycle Adaptive Turbo submode (auto / trough / standard)."),
             ("[G] LaunchHunt", "Launch hunt with NO_ON_HOLD=1 (typed HUNT / DISCARD HOLD)."),
             ("[T] Probe", "Toggle TRACE/PROBE-ON (for calibration sessions only; off for prod)."),
             ("[O] LiveTemp", "Toggle live Pico temp polling (disabled while held or armed)."),
@@ -8544,6 +10953,7 @@ def _draw_help_overlay(scr, st: UIState, col: dict[str, int]) -> None:
         ],
         6: [
             ("[B] StepBurn", "Hand TTY directly to vfi_burn --step (human BURN <n> + GO <row>)."),
+            ("[A] BurnAll", "Burn all locked Green Core rows continuously (BURN ALL confirm -> single BURN <n>)."),
             ("[X] TestRow1", "Burn ONLY test row 1 (any remaining rows need cold cycle + NEW hold)."),
             ("[Enter]", "Advance to Stage 7 Cold Cycle & Verify."),
         ],
@@ -8552,6 +10962,7 @@ def _draw_help_overlay(scr, st: UIState, col: dict[str, int]) -> None:
             ("[V] Verify", "Capture 512-row post-burn cold snapshot & verify targets/no-op."),
             ("[A] AbandonVerify", "Owner-only escape from verify_required -> SUSPECT (typed ABANDON <card>)."),
             ("[S] AckSuspect", "Acknowledge & clear persisted SUSPECT after owner review (typed SUSPECT)."),
+            ("[T] TestMedia", "Run in-app NVDEC / NVJPG / OFA / HBM2e ECC functional test (0600 receipt)."),
             ("[K] AckMedia", "Acknowledge functional media tests passed after rc=7/8 (typed MEDIA OK <card>)."),
             ("[U] UsePartial", "After verified PARTIAL: reload snap -> Stage 2 (SUSPECT if post-fault)."),
             ("[M] HBM Repair", "Open HBM Memory Repair & Triage overlay (logs / HBM_DIAG / retirement kit)."),
@@ -8572,6 +10983,7 @@ def _draw_help_overlay(scr, st: UIState, col: dict[str, int]) -> None:
         "CYCLE         Stage 7 [C]: cold power cycle via cycle.sh, 45..600s (exact uppercase).",
         "ABANDON <card> Stage 7 [A]: owner-only abandon verify_required -> SUSPECT (exact uppercase).",
         "SUSPECT       Stage 7 [S]/[U]: acknowledge persisted SUSPECT / post-fault PARTIAL (exact uppercase).",
+        "TEMP DRIVER   Stage 7 [T]: cold-boot (DSOV=1) temp nvidia load + auto pci-stub restore (exact uppercase).",
         "MEDIA OK <card> Stage 7 [K]: acknowledge functional media tests passed after rc=7/8 (exact uppercase).",
         "QUIT          [Q] while held/armed/verify-owed: exit UI (exact uppercase; running-hunt D/S/C case-insensitive).",
     ]
@@ -8629,16 +11041,32 @@ def _draw_help_overlay(scr, st: UIState, col: dict[str, int]) -> None:
 
 
 def _hbm_next_step_text(st: UIState) -> tuple[str, str]:
+    if getattr(st, 'hbm_show_topo', False):
+        return "Viewing GA100 HBM2e 6-stack physical topology (read-only). Press [T] to return to Triage Report.", "cyan"
     if st.hbm_show_snippet:
         return "Viewing HBM_DIAG kernel trace snippet. Press [S] for Triage Report or [D] to load dmesg log.", "cyan"
     if st.hbm_error:
         return "Fix input or mapping error above (or press [C] to clear, [S] for HBM_DIAG snippet).", "red"
     if not st.hbm_report:
-        return "Press [L] to load memtest log (or [A] hex offset), [S] for HBM_DIAG snippet, [Esc/M/Bksp] to close.", "cyan"
+        return "Press [R] to run memtest_vulkan, [T] for HBM stack topology, [L] to load log, [Esc/M] to close.", "cyan"
+    if st.hbm_comparison_error:
+        return "Baseline refused (card identity mismatch); press [B] for matching card or [C] to clear.", "red"
+    _ifttt = getattr(st, 'hbm_ifttt', None)
+    if _ifttt and not st.hbm_export_info:
+        sev = str(_ifttt.get("severity") or "cyan")
+        if sev not in ("green", "yellow", "red", "cyan"):
+            sev = "cyan"
+        return "[%s] %s" % (_ifttt.get("code", "IFTTT"), _ifttt.get("headline", "")), sev
     verdict = st.hbm_report.get("verdict", "")
     aspace = st.hbm_report.get("address_space", "")
+    if st.hbm_comparison_error:
+        return "Baseline refused (card identity mismatch); press [B] for matching card or [C] to clear.", "red"
     if verdict == "CLEAN":
-        return "CLEAN: no failing HBM addresses found. Press [Esc/M/Bksp] to return.", "green"
+        return "CLEAN: completed memtest pass with 0 failing HBM addresses. Press [W] to save or [Esc] to return.", "green"
+    if verdict == "INSUFFICIENT_EVIDENCE":
+        return "INSUFFICIENT EVIDENCE: no completed pass banner or errors found; capture a full memtest run.", "cyan"
+    if verdict == "NO_ADDRESSES_PARSED":
+        return "Failure text detected without hex addresses; inspect raw log or add hex offset [A].", "red"
     if aspace == "mapping_failed":
         return "Mapping failed! Re-capture memtest + HBM_DIAG in the SAME run ([S] for snippet).", "red"
     if verdict == "WIDESPREAD_OR_SCATTERED":
@@ -8657,15 +11085,24 @@ def _draw_hbm_overlay(scr, st: UIState, col: dict[str, int]) -> int:
     scr.erase()
 
     mode_s = "PHYSICAL" if st.hbm_is_physical else ("HBM_DIAG->PHYS" if st.hbm_diag_files else "VULKAN-OFFSET")
-    hdr = " CiMP AIO | HBM MEMORY REPAIR & TRIAGE | Card:%s | VRAM:%.0fGiB | %s " % (
-        st.card_label, st.hbm_vram_gib, mode_s)
+    snap_sum = (st.info or {}).get("summary") or {}
+    gib_now_s = snap_sum.get("gib_now")
+    gib_ceil_s = snap_sum.get("gib_ceiling")
+    unlock_note = ""
+    hdr_vram = "%.0fGiB" % st.hbm_vram_gib
+    if isinstance(gib_now_s, (int, float)) and isinstance(gib_ceil_s, (int, float)) and gib_ceil_s > gib_now_s:
+        unlock_note = " | unlockable to %.0f GiB (+%.0f GiB)" % (gib_ceil_s, gib_ceil_s - gib_now_s)
+        if not st._hbm_vram_manual and abs(st.hbm_vram_gib - float(gib_now_s)) < 0.5:
+            hdr_vram = "%.0f->%.0fGiB" % (gib_now_s, gib_ceil_s)
+    hdr = " CiMP AIO | HBM MEMORY REPAIR & TRIAGE | Card:%s | VRAM:%s | %s " % (
+        st.card_label, hdr_vram, mode_s)
     _safe_add(scr, 0, 0, hdr.ljust(w), col["hdr"])
 
-    view_lbl = "HBM_DIAG SNIPPET" if st.hbm_show_snippet else "TRIAGE REPORT"
+    view_lbl = "HBM TOPOLOGY" if getattr(st, "hbm_show_topo", False) else ("HBM_DIAG SNIPPET" if st.hbm_show_snippet else "TRIAGE REPORT")
     in_s = " Logs:%d  Diag:%d  Addrs:%d  View:%s  ([S] toggle snippet/report)" % (
         len(st.hbm_log_files), len(st.hbm_diag_files), len(st.hbm_addrs), view_lbl)
     _safe_add(scr, 1, 0, in_s[:w - 1], col["dim"])
-    vram_s = " VRAM bound: %.0f GiB (%s; [G] toggle 64/80)" % (st.hbm_vram_gib, st._hbm_vram_source)
+    vram_s = " VRAM bound: %.0f GiB (%s%s; [G] toggle 64/80)" % (st.hbm_vram_gib, st._hbm_vram_source, unlock_note)
     _safe_add(scr, 2, 0, vram_s[:w - 1], col["cyan"])
 
     y = 3
@@ -8675,11 +11112,13 @@ def _draw_hbm_overlay(scr, st: UIState, col: dict[str, int]) -> int:
                 break
             _safe_add(scr, y, 2, eln, col["red"] | curses.A_REVERSE, mw)
             y += 1
-    elif st.hbm_report:
+    if st.hbm_report and y < h - 4:
         v = st.hbm_report.get("verdict", "?")
         aspace = st.hbm_report.get("address_space", "?")
         if v == "CLEAN":
             vattr = col["green"] | curses.A_REVERSE
+        elif v == "INSUFFICIENT_EVIDENCE":
+            vattr = col["cyan"] | curses.A_REVERSE
         elif aspace == "mapping_failed" or v in ("WIDESPREAD_OR_SCATTERED", "NO_ADDRESSES_PARSED"):
             vattr = col["red"] | curses.A_REVERSE
         else:
@@ -8689,12 +11128,37 @@ def _draw_hbm_overlay(scr, st: UIState, col: dict[str, int]) -> int:
             v, aspace, p64, int(st.hbm_report.get("event_count", 0)))
         _safe_add(scr, y, 2, banner, vattr, mw)
         y += 1
-        if st.hbm_export_info and y < h - 4:
-            ex = st.hbm_export_info
+        _ifttt_d = getattr(st, 'hbm_ifttt', None)
+        if _ifttt_d and y < h - 4:
+            if_sev = str(_ifttt_d.get("severity") or "cyan")
+            if_attr = col.get(if_sev, col["cyan"]) | curses.A_REVERSE
+            if_banner = " IFTTT [%s]: %s " % (_ifttt_d.get("code", "?"), _ifttt_d.get("headline", ""))
+            _safe_add(scr, y, 2, if_banner, if_attr, mw)
+            y += 1
+        rep_die = str(((st.hbm_report.get("card_identity") or {}).get("die_id_sha256") or "")).strip().lower()
+        sel_die = st._warm_start_die_id_sha256()
+        if rep_die and sel_die and rep_die != sel_die and y < h - 4:
             _safe_add(
                 scr, y, 2,
-                "EXPORTED (%d page(s), BDF %s): %s" % (
-                    ex["retired_page_count_64k"], ex["bdf"], _display_path(ex["export_dir"])),
+                "NOTE: opened capture die=%s differs from selected snapshot die=%s (bound to capture)"
+                % (rep_die[:16], sel_die[:16]),
+                col["yellow"], mw,
+            )
+            y += 1
+        if st.hbm_comparison_error and y < h - 4:
+            _safe_add(
+                scr, y, 2,
+                "BASELINE REFUSED: %s" % st.hbm_comparison_error,
+                col["red"] | curses.A_REVERSE, mw,
+            )
+            y += 1
+        if st.hbm_export_info and y < h - 4:
+            ex = st.hbm_export_info
+            ex_tgt = ("UUID %s" % ex["gpu_uuid"]) if ex.get("gpu_uuid") else ("BDF %s" % (ex.get("bdf") or "?"))
+            _safe_add(
+                scr, y, 2,
+                "EXPORTED (%d page(s), %s): %s" % (
+                    ex["retired_page_count_64k"], ex_tgt, _display_path(ex["export_dir"])),
                 col["green"], mw,
             )
             y += 1
@@ -8707,7 +11171,24 @@ def _draw_hbm_overlay(scr, st: UIState, col: dict[str, int]) -> int:
     body_h = max(1, body_bot - body_top + 1)
 
     display_lines: list[tuple[str, int]] = []
-    if st.hbm_show_snippet:
+    if getattr(st, 'hbm_show_topo', False):
+        for raw_ln in (getattr(st, 'hbm_topo_lines', None) or ["No HBM topology loaded. Press [T] to decode a snapshot or hex masks."]):
+            if not raw_ln.strip():
+                display_lines.append(("", 0))
+                continue
+            if raw_ln.startswith(("GA100 HBM2e", "Physical Die Layout", "Site   Code")):
+                lattr = col["cyan"]
+            elif "DEFECTIVE" in raw_ln or "[!]" in raw_ln:
+                lattr = col["red"]
+            elif "HARVESTED" in raw_ln or "PARTIAL" in raw_ln or "Unlockable" in raw_ln:
+                lattr = col["yellow"]
+            elif "ACTIVE" in raw_ln or "Capacity:" in raw_ln:
+                lattr = col["green"]
+            else:
+                lattr = 0
+            for wln in _wrap_text(raw_ln, mw, max_lines=3):
+                display_lines.append((wln, lattr))
+    elif st.hbm_show_snippet:
         for raw_ln in bp.render_diag_snippet().splitlines():
             if not raw_ln.strip():
                 display_lines.append(("", 0))
@@ -8747,6 +11228,8 @@ def _draw_hbm_overlay(scr, st: UIState, col: dict[str, int]) -> int:
             ("   BDF + output dir; strictly refuses unmapped Vulkan offsets or scattered faults).", col["title"]),
             ("", 0),
             ("Options:", col["cyan"]),
+            ("  [R] RunMemtest: execute SHA-256-pinned memtest_vulkan v0.5.0 (bench --temp-driver, local, or SSH) + IFTTT verdict.", 0),
+            ("  [T] Topo: decode GA100 6-stack HBM2e physical layout (Site 0..5) from active snapshot or hex masks.", 0),
             ("  [G] Toggle 64 / 80 GiB VRAM bound (auto-defaults from loaded snapshot current gib_now).", 0),
             ("  [P] Toggle --physical ONLY when entered addresses are already verified physical HBM addresses.", 0),
             ("  [S] Switch between Triage Report and the read-only HBM_DIAG kernel trace snippet.", 0),
@@ -8769,10 +11252,423 @@ def _draw_hbm_overlay(scr, st: UIState, col: dict[str, int]) -> int:
     nxt_txt, nxt_ckey = _hbm_next_step_text(st)
     _safe_add(scr, h - 3, 0, (" NEXT:   " + nxt_txt).ljust(max(1, w - 1)), col.get(nxt_ckey, col["cyan"]))
     _safe_add(scr, h - 2, 0, (" STATUS: " + st.status_msg).ljust(max(1, w - 1)), col["cyan"])
-    bar = " [L]Log [A]Addr [D]DiagLog [S]Snippet/Rpt [G]64/80G [P]Phys [E]Export [C]Clear [Up/Dn]Scroll [Esc/M/Bksp]Close "
+    bar = " [R]RunMemtest [T]Topo [L]Log [A]Addr [D]Diag [O]Open [W]Save [B]Base [S]Snip [G]64/80G [P]Phys [E]Export [C]Clear [Esc] "
     _safe_add(scr, h - 1, 0, bar.ljust(max(1, w - 1)), col["bar"])
     scr.refresh()
     return len(display_lines)
+
+
+def _advanced_drawer_items(st: UIState) -> list[dict]:
+    """Ordered CLI-flag overrides surfaced in the Stage 2 / Stage 4 [X] Advanced Options drawer."""
+    dt_val = "Auto (0x20B5 / rollback 0x20C2)" if st.devid_target is None else ("%#06x" % st.devid_target)
+    return [
+        {
+            "key": "include_devidb",
+            "label": "DEVIDB (0x20F5)",
+            "value": "ON  (DEVIDA+DEVIDB, 2 rows)" if st.include_devidb else "OFF (DEVIDA only, 1 row)",
+            "cli": "default" if st.include_devidb else "--no-devidb",
+            "desc": "Burn c2/b38 DEVIDB=0x20F5 alongside c2/b37 DEVIDA=0x20B5 (OFF saves 1 FF row; DEVIDA bit 15 is already 0).",
+            "action": st.toggle_include_devidb,
+            "modified": not st.include_devidb,
+        },
+        {
+            "key": "devid_target",
+            "label": "DevID Target",
+            "value": dt_val,
+            "cli": "auto" if st.devid_target is None else ("--devid-target %#06x" % st.devid_target),
+            "desc": "Target PCI device ID when a100_devid is selected (0x20B5 A100 80GB or 0x20C2 CMP rollback).",
+            "action": st.cycle_devid_target,
+            "modified": st.devid_target is not None,
+        },
+        {
+            "key": "adaptive_allow_overlap",
+            "label": "Push3 Overlap",
+            "value": "AUTO (on lab-psr1-push3)" if st.adaptive_allow_overlap else "OFF  (no release-edge overlap)",
+            "cli": "default" if st.adaptive_allow_overlap else "--no-overlap",
+            "desc": "Allow adaptive turbo hunter to escalate to push3 release-edge overlap on CRC 0x44 cards.",
+            "action": st.toggle_adaptive_overlap,
+            "modified": not st.adaptive_allow_overlap,
+        },
+        {
+            "key": "adaptive_vband",
+            "label": "Adaptive V-Band",
+            "value": (
+                "%d..%d mV (LOWERS FLOOR <338!)" % (st.adaptive_min_v, st.adaptive_max_v)
+                if st.adaptive_min_v < st.ADAPTIVE_SAFE_FLOOR_DEFAULT
+                else "%d..%d mV" % (st.adaptive_min_v, st.adaptive_max_v)
+            ),
+            "cli": "--min-v %d --floor %d --max-v %d" % (st.adaptive_min_v, st.adaptive_min_v, st.adaptive_max_v),
+            "desc": (
+                "Voltage dip floor and ceiling (338..406 default; 338/388..450 shallow; "
+                "325..406 LOWERS hard floor 338->325 mV and requires FLOOR325 confirmation)."
+            ),
+            "action": st.cycle_adaptive_vband,
+            "modified": (st.adaptive_min_v, st.adaptive_max_v) != (338, 406),
+        },
+        {
+            "key": "adaptive_poison_streak",
+            "label": "Poison Streak",
+            "value": "%d consecutive" % st.adaptive_poison_streak,
+            "cli": "--poison-streak %d" % st.adaptive_poison_streak,
+            "desc": "Max consecutive recovered poisons before power-cycling in adaptive hunts.",
+            "action": st.cycle_adaptive_poison_streak,
+            "modified": st.adaptive_poison_streak != 4,
+        },
+        {
+            "key": "adaptive_fast_shot",
+            "label": "Fast Shot",
+            "value": "ON  (newline I2C + tight BAR0 + early DSOV=1)" if getattr(st, "adaptive_fast_shot", False) else "OFF (default safe mode)",
+            "cli": "--fast-shot" if getattr(st, "adaptive_fast_shot", False) else "default",
+            "desc": "Opt-in fast shot loop: newline PMBus reads, 20 ms BAR0 poll, and early passive DSOV=1 closed classify (DSOV=0 always runs full GFW_WAIT).",
+            "action": st.toggle_adaptive_fast_shot,
+            "modified": bool(getattr(st, "adaptive_fast_shot", False)),
+        },
+        {
+            "key": "adaptive_on_poison",
+            "label": "Adaptive Poison",
+            "value": "CONTINUE (auto cold-cycle)" if getattr(st, "adaptive_on_poison_continue", True) else "STOP (halt on poison tip)",
+            "cli": "--on-poison continue" if getattr(st, "adaptive_on_poison_continue", True) else "--on-poison stop",
+            "desc": "Whether TUI adaptive/trough hunts auto cold-cycle into boot 2+ after an unrecoverable poison streak (default CONTINUE).",
+            "action": st.toggle_adaptive_on_poison,
+            "modified": not getattr(st, "adaptive_on_poison_continue", True),
+        },
+        {
+            "key": "rc4_floor_reset",
+            "label": "RC4 Closed Floor",
+            "value": (
+                "rc4>%dmV [Enter=Clear]" % vc_cur
+                if (vc_cur := st.warm_start_v_closed_mv()) is not None
+                else "(none recorded)"
+            ),
+            "cli": ("--v-closed %d" % vc_cur) if vc_cur is not None else "none",
+            "desc": "Per-die floor raised after PLM rc=4 closed window; press Enter/Space to clear for this die.",
+            "action": st.clear_rc4_closed_window,
+            "modified": vc_cur is not None,
+        },
+    ]
+
+
+def _draw_advanced_drawer(scr, st: UIState, col: dict[str, int]) -> None:
+    scr.erase()
+    h, w = scr.getmaxyx()
+    items = _advanced_drawer_items(st)
+    st.adv_cursor = max(0, min(st.adv_cursor, len(items) - 1))
+    _safe_add(scr, 0, 0, (" CiMP ADVANCED OPTIONS DRAWER (CLI Flags) " + " " * w)[:w], col["hdr"], w)
+    y = 2
+    _safe_add(scr, y, 2, "Optional CLI overrides (kept out of main stages until changed; defaults match standard workflow):", col["dim"], w - 4)
+    y += 2
+    for idx, it in enumerate(items):
+        is_cur = (idx == st.adv_cursor)
+        mark = ">" if is_cur else ("*" if it["modified"] else " ")
+        line = " %s %-17s : %-30s  [%s]" % (mark, it["label"], it["value"], it["cli"])
+        attr = col["sel"] if is_cur else (col["yellow"] if it["modified"] else 0)
+        _safe_add(scr, y, 2, line[:w - 4].ljust(min(w - 4, len(line))), attr, w - 4)
+        y += 1
+    cur = items[st.adv_cursor]
+    y += 1
+    _safe_add(scr, y, 2, "-" * max(20, w - 4), col["dim"], w - 4); y += 1
+    _safe_add(scr, y, 2, "Effect: %s" % cur["desc"], col["cyan"], w - 4); y += 1
+    adv_s = st.advanced_options_summary()
+    _safe_add(
+        scr, y + 1, 2,
+        "Active overrides: %s" % (adv_s if adv_s else "(none - all standard defaults)"),
+        col["yellow"] if adv_s else col["green"],
+        w - 4,
+    )
+    cy = y + 2
+    if st.plan_relock_required and cy < h - 2:
+        _safe_add(scr, cy, 2, "NOTICE: Plan lock invalidated; re-lock in Stage 3 before Stage 5/6.", col["yellow"], w - 4)
+        cy += 1
+    clim = st.custom_hunt_plan_limits()
+    if clim and cy < h - 2:
+        _safe_add(scr, cy, 2, "Custom plan limits: %s" % clim["summary"], col["cyan"], w - 4)
+        cy += 1
+        ok_cc, why_cc = st.check_custom_hunt_plan_conflicts()
+        if not ok_cc and cy < h - 2:
+            _safe_add(scr, cy, 2, why_cc, col["red"], w - 4)
+    if h >= 3:
+        _safe_add(
+            scr, h - 1, 0,
+            (" [Up/Dn]Select [Space/Enter]Toggle/Cycle [R]ResetDefaults [Esc/X/Q]Close " + " " * w)[:w],
+            col["bar"], w,
+        )
+    scr.refresh()
+
+
+def _run_advanced_drawer(scr, st: UIState, col: dict[str, int]) -> None:
+    """Interactive Advanced Options Drawer overlay (Stage 2 / Stage 4 [X])."""
+    while True:
+        _draw_advanced_drawer(scr, st, col)
+        try:
+            ch = scr.getch()
+        except KeyboardInterrupt:
+            break
+        if ch == -1:
+            continue
+        if ch == curses.KEY_RESIZE:
+            try:
+                curses.update_lines_cols()
+            except Exception:
+                pass
+            continue
+        items = _advanced_drawer_items(st)
+        if ch in (27, 3, ord("x"), ord("X"), ord("q"), ord("Q"), curses.KEY_BACKSPACE, 127, 8):
+            break
+        if ch == curses.KEY_UP:
+            st.adv_cursor = max(0, st.adv_cursor - 1)
+        elif ch == curses.KEY_DOWN:
+            st.adv_cursor = min(len(items) - 1, st.adv_cursor + 1)
+        elif ch in (ord(" "), 10, 13, curses.KEY_ENTER):
+            cur_it = items[st.adv_cursor]
+            if cur_it["key"] == "adaptive_vband" and st.next_adaptive_vband()[0] < st.ADAPTIVE_SAFE_FLOOR_DEFAULT:
+                nxt_lo, nxt_hi = st.next_adaptive_vband()
+                want_tok = "FLOOR%d" % nxt_lo
+                ans = _call_prompt(
+                    scr,
+                    "Band %d..%d mV LOWERS hard floor from %d to %d mV. Type %s to confirm (Esc/Enter skips)"
+                    % (nxt_lo, nxt_hi, st.ADAPTIVE_SAFE_FLOOR_DEFAULT, nxt_lo, want_tok),
+                    "",
+                    title="WARNING: Lower Hard Voltage Floor (%d -> %d mV)" % (st.ADAPTIVE_SAFE_FLOOR_DEFAULT, nxt_lo),
+                )
+                st.cycle_adaptive_vband(confirm_low_floor=(ans is not None and ans.strip() == want_tok))
+            else:
+                cur_it["action"]()
+        elif ch in (ord("r"), ord("R")):
+            st.reset_advanced_options()
+
+
+def _draw_pico_overlay(scr, st: UIState, col: dict[str, int]) -> None:
+    scr.erase()
+    h, w = scr.getmaxyx()
+    _safe_add(scr, 0, 0, (" CiMP FRESH-PICO FIRMWARE VERIFY & FLASH (lab-psr1-push3) " + " " * w)[:w], col["hdr"], w)
+    y = 2
+    spec = cpico.BOARD_SPECS.get(st.pico_board, cpico.BOARD_SPECS["pico2_w"])
+    uf2, uf2_err = st.pico_selected_uf2_info()
+    target_lbl = "LOCAL USB (--local)" if st.pico_local else ("BENCH SSH (%s)" % (st.eff.get("bench_host") or "unconfigured"))
+    _safe_add(scr, y, 2, "Target Host : %s   ([L] toggle Local / Bench)" % target_lbl, col["cyan"], w - 4); y += 1
+    _safe_add(scr, y, 2, "Board ([B]) : %s  (%s)" % (spec["board"], spec["label"]), 0, w - 4); y += 1
+    _safe_add(scr, y, 2, "Pinout      : I2C=%s | PEX_RST=%s | ADC=%s" % (spec["i2c_pins"], spec["pex_rst_pin"], spec["adc_pin"]), col["dim"], w - 4); y += 1
+    custom_p = getattr(st, "pico_custom_uf2", "") or ""
+    if custom_p:
+        _safe_add(scr, y, 2, "Source ([C]): CUSTOM UF2 -> %s (press [C] + empty Enter to reset)" % custom_p, col["yellow"], w - 4); y += 1
+    else:
+        _safe_add(scr, y, 2, "Source ([C]): BUILT-IN normal 150 MHz `pwmvid` (press [C] to pick your own .uf2)", col["green"], w - 4); y += 1
+    ab_txt = "AUTO (picotool reboot -f -u -> 1200-baud -> button)" if st.pico_auto_bootsel else "MANUAL (hold BOOTSEL button + replug USB, safest)"
+    _safe_add(scr, y, 2, "BOOTSEL([A]): %s" % ab_txt, col["yellow"] if st.pico_auto_bootsel else col["dim"], w - 4); y += 1
+    if uf2:
+        fw_lbl = uf2.get("fw_marker") or "CUSTOM/UNVERIFIED"
+        extra_lbl = " [1.50V DEBUG!]" if uf2.get("is_debug") else (" [UNVERIFIED]" if not uf2.get("is_push3") else "")
+        uf2_attr = col["yellow"] if (uf2.get("is_debug") or not uf2.get("is_push3")) else col["green"]
+        _safe_add(
+            scr, y, 2,
+            "UF2 Image   : %s (%s%s, board=%s, build=%s, sha256=%s...)" % (
+                uf2["filename"], fw_lbl, extra_lbl, uf2.get("board_id") or "(none)",
+                uf2.get("build_id") or "(none)", uf2["sha256"][:16],
+            ),
+            uf2_attr, w - 4,
+        )
+    else:
+        _safe_add(scr, y, 2, "UF2 Image   : ERROR: %s" % uf2_err, col["red"], w - 4)
+    y += 1
+    _safe_add(scr, y, 2, "Probe Safety: power card OFF or lift needles before fresh-Pico flash or USB replug!", col["yellow"], w - 4); y += 1
+    _safe_add(scr, y, 2, "-" * max(20, w - 4), col["dim"], w - 4); y += 1
+    if st.pico_error:
+        _safe_add(scr, y, 2, "Live Probe  : %s" % st.pico_error, col["red"], w - 4); y += 1
+    elif st.pico_status is None:
+        _safe_add(scr, y, 2, "Live Probe  : (not queried yet - press [R] to check connected Pico)", col["yellow"], w - 4); y += 1
+    else:
+        for ln in cpico.format_status_lines(st.pico_status)[1:]:
+            if y >= h - 4:
+                break
+            attr = col["red"] if ("WRONG_CHIP" in ln or "UNPATCHED" in ln or "BOARD_MISMATCH" in ln or "campaign ready: NO" in ln) else (
+                col["yellow"] if ("FRESH_BOOTSEL" in ln or "OUTDATED" in ln or "BUSY" in ln or "build=outdated" in ln or "legacy" in ln) else (
+                    col["green"] if ("campaign ready: YES" in ln or "[READY" in ln) else 0
+                )
+            )
+            _safe_add(scr, y, 2, ln, attr, w - 4)
+            y += 1
+    if h >= 4:
+        _safe_add(scr, h - 2, 0, (" STATUS: " + st.status_msg).ljust(max(1, w - 1)), col["cyan"], w)
+        bar = " [R]Refresh [B]Board [C]CustomUF2 [A]AutoBOOTSEL [L]Local/Bench [F]Flash [Esc/U]Close "
+        _safe_add(scr, h - 1, 0, bar.ljust(max(1, w - 1)), col["bar"], w)
+    scr.refresh()
+
+
+def _run_pico_overlay(scr, st: UIState, col: dict[str, int]) -> None:
+    """Interactive Fresh-Pico Firmware Verification & Flash overlay (Stage 1 / Stage 4 [U])."""
+    why_open = st._pico_bench_busy_reason()
+    if why_open:
+        st.pico_status = None
+        st.pico_error = why_open
+        st.log(why_open)
+    elif st.pico_status is None and not st.pico_error:
+        _paint_busy_status(scr, st, col, "Probing Pico USB / live firmware banner (canonical lock)...")
+        st.pico_refresh_status()
+    while True:
+        _draw_pico_overlay(scr, st, col)
+        try:
+            ch = scr.getch()
+        except KeyboardInterrupt:
+            break
+        if ch == -1:
+            continue
+        if ch == curses.KEY_RESIZE:
+            try:
+                curses.update_lines_cols()
+            except Exception:
+                pass
+            continue
+        if ch in (27, 3, ord("u"), ord("U"), ord("q"), ord("Q"), curses.KEY_BACKSPACE, 127, 8):
+            break
+        if ch in (ord("b"), ord("B")):
+            st.pico_cycle_board()
+            if st.pico_status is not None and st.pico_status.get("serial", {}).get("banner"):
+                st.pico_status["fw"] = cpico.parse_pico_banner(
+                    st.pico_status["serial"]["banner"], expected_board=st.pico_board
+                )
+        elif ch in (ord("a"), ord("A")):
+            st.pico_toggle_auto_bootsel()
+        elif ch in (ord("c"), ord("C")):
+            cur_c = getattr(st, "pico_custom_uf2", "") or ""
+            ans_c = _call_prompt(
+                scr,
+                "Path to custom RP2350 .uf2 (empty Enter = reset to built-in, Esc = cancel)",
+                "",
+                title="Select Custom Pico Firmware UF2",
+                explain=[
+                    "Current source: %s" % (cur_c if cur_c else "(built-in normal 150 MHz prebuilt)"),
+                    "Enter a .uf2 path to flash your own RP2350 image instead of the bundled lab-psr1-push3 image.",
+                    "Press empty Enter to reset back to built-in prebuilt; press Esc to cancel without changing.",
+                    "Note: fast-profile/overlap hunts require fw=lab-psr1-push3 for VRM restore & reset timing.",
+                ],
+                strip=True,
+                allow_empty=True,
+            )
+            if ans_c is not None:
+                st.pico_set_custom_uf2(ans_c)
+        elif ch in (ord("l"), ord("L")):
+            st.pico_toggle_local()
+            why_l = st._pico_bench_busy_reason()
+            if why_l:
+                st.pico_status = None
+                st.pico_error = why_l
+                st.log(why_l)
+            else:
+                _paint_busy_status(scr, st, col, "Probing Pico USB / live firmware banner (canonical lock)...")
+                st.pico_refresh_status()
+        elif ch in (ord("r"), ord("R")):
+            why_r = st._pico_bench_busy_reason()
+            if why_r:
+                st.pico_status = None
+                st.pico_error = why_r
+                st.log(why_r)
+            else:
+                _paint_busy_status(scr, st, col, "Probing Pico USB / live firmware banner (canonical lock)...")
+                st.pico_refresh_status()
+        elif ch in (ord("f"), ord("F")):
+            why_f = st._pico_bench_busy_reason()
+            if why_f:
+                st.log(why_f)
+                continue
+            uf2, uf2_err = st.pico_selected_uf2_info()
+            if not uf2:
+                st.log("REFUSED: %s" % uf2_err)
+                continue
+            custom_p = getattr(st, "pico_custom_uf2", "") or ""
+            approved_sha = str(uf2["sha256"]).lower()
+            is_cust_unv = bool(custom_p and not uf2.get("is_push3"))
+            is_cust_dbg = bool(custom_p and uf2.get("is_debug"))
+            want_tok = "FLASH DEBUG" if is_cust_dbg else ("FLASH CUSTOM" if is_cust_unv else "FLASH")
+            explain = [
+                "Target: %s | Board: %s (%s) | Image: %s" % (
+                    "LOCAL USB" if st.pico_local else (st.eff.get("bench_host") or "bench"),
+                    st.pico_board,
+                    uf2.get("board_id") or st.pico_board,
+                    uf2["filename"],
+                ),
+                "Approved RP2350 UF2 (%s, build=%s) SHA-256: %s" % (
+                    uf2.get("fw_marker") or "(custom/unverified)",
+                    uf2.get("build_id") or "(none)",
+                    approved_sha,
+                ),
+                (
+                    "BOOTSEL mode: AUTO (tries picotool reboot -f -u, then 1200-baud touch, then button)."
+                    if st.pico_auto_bootsel
+                    else "BOOTSEL mode: MANUAL (power card OFF or lift needles before unplugging USB for BOOTSEL)."
+                ),
+                "CARD SAFETY: confirm GPU card is OFF or PARKED before proceeding (never unplug USB on a live card).",
+                "Holds canonical /run/lock/vfi-burn.lock + /run/lock/vfi-pico.lock exclusively across reset/flash/verify.",
+            ]
+            if is_cust_dbg:
+                explain.append("DEBUG WARNING: -DDEBUG=ON raises RP2350 DVDD to 1.50 V (>1.21 V max; calibration only).")
+            if is_cust_unv:
+                explain.append("CUSTOM WARNING: image lacks fw=lab-psr1-push3; fast-profile/overlap hunts will refuse it.")
+            ans = _call_prompt(
+                scr,
+                "Type %s (confirming card is OFF or PARKED) to flash RP2350 Pico" % want_tok,
+                "",
+                title="Confirm Pico Firmware Flash (%s)" % (uf2.get("fw_marker") or "CUSTOM"),
+                explain=explain,
+                strip=False,
+            )
+            if ans != want_tok:
+                st.log("Pico flash cancelled.")
+                continue
+            why_f2 = st._pico_bench_busy_reason()
+            if why_f2:
+                st.log(why_f2)
+                continue
+            uf2_now, uf2_now_err = st.pico_selected_uf2_info()
+            if not uf2_now or str(uf2_now.get("sha256") or "").lower() != approved_sha:
+                st.log(
+                    "REFUSED: UF2 image changed while confirmation prompt was open (%s); re-verify and confirm again."
+                    % (uf2_now_err or ("expected %s got %s" % (approved_sha[:12], (uf2_now or {}).get("sha256", "none")[:12])))
+                )
+                continue
+            st._disable_live_temp()
+            curses.flushinp()
+            _set_bracketed_paste(False)
+            curses.endwin()
+            try:
+                ctx = cpico.TargetExec(local=st.pico_local, profile=st.profile, cimp_mod=st.cimp)
+                res = cpico.flash_pico(
+                    ctx,
+                    board=st.pico_board,
+                    uf2_path=(custom_p or None),
+                    allow_unverified=is_cust_unv,
+                    allow_debug=is_cust_dbg,
+                    expected_sha256=approved_sha,
+                    auto_bootsel=st.pico_auto_bootsel,
+                    card_parked=True,
+                    wait_bootsel_s=60,
+                )
+                st.pico_status = res.get("status")
+                st.pico_error = ""
+                st_res = res.get("status") or {}
+                fw_res = st_res.get("fw") or {}
+                camp_ok = bool(st_res.get("campaign_ready"))
+                if res.get("live_verified") and fw_res.get("fw_marker"):
+                    st.log(
+                        "Pico flashed and live-verified: %s (campaign_ready=%s)"
+                        % (fw_res.get("fw_marker"), "YES" if camp_ok else "NO")
+                    )
+                else:
+                    fw_st = fw_res.get("status") or "NO_BANNER"
+                    st.log(
+                        "Pico custom UF2 flashed (unverified: %s, campaign_ready=%s)"
+                        % (fw_st, "YES" if camp_ok else "NO")
+                    )
+            except Exception as e:
+                st.pico_error = str(e)
+                st.log("Pico flash failed: %s" % str(e).splitlines()[0][:90])
+                print("\nERROR: %s" % e)
+            try:
+                input("\nPress Enter to return to CiMP UI...")
+            except (EOFError, KeyboardInterrupt):
+                pass
+            finally:
+                curses.flushinp()
+                scr.refresh()
 
 
 def _run_hbm_overlay(scr, st: UIState, col: dict[str, int]) -> None:
@@ -8846,37 +11742,212 @@ def _run_hbm_overlay(scr, st: UIState, col: dict[str, int]) -> None:
             if p:
                 st.hbm_load_diag(p)
         elif ch in (ord("s"), ord("S")):
+            st.hbm_show_topo = False
             st.hbm_show_snippet = not st.hbm_show_snippet
             st.hbm_scroll = 0
+        elif ch in (ord("t"), ord("T")):
+            if st.hbm_show_topo:
+                st.hbm_show_topo = False
+                st.hbm_scroll = 0
+            else:
+                auto_snap = (st.snap_path or str(st.card_cfg.get("snapshot_local") or "")).strip()
+                if (not auto_snap or not os.path.isfile(auto_snap)) and st.card_cfg.get("plan_local") and st.card_cfg.get("die_dump"):
+                    cand_t = os.path.join(str(st.card_cfg["plan_local"]), str(st.card_cfg["die_dump"]))
+                    if os.path.isfile(cand_t):
+                        auto_snap = cand_t
+                if auto_snap and os.path.isfile(auto_snap):
+                    st.hbm_load_topo(auto_snap)
+                else:
+                    ans = _call_prompt(
+                        scr,
+                        "Snapshot JSON path OR FBP_DIS/FBP_DEF hex (e.g. 0x852/0x840)",
+                        auto_snap,
+                        title="GA100 HBM2e Stack Topology (Read-Only)",
+                        explain=[
+                            "What this does: maps GA100 FBP/FBPA/FBIO/ROP_L2 registers onto physical HBM2e stacks (Site 0..5).",
+                            "Input: enter a vfi_snap.py JSON path, OR two hex masks separated by '/' (e.g. 0x852/0x840).",
+                            "Reversible? Strictly read-only; never touches bench or fuses.",
+                            "Cancel: press Esc or empty Enter to cancel safely.",
+                        ],
+                    )
+                    if ans:
+                        if "/" in ans and not os.path.isfile(ans):
+                            parts = [x.strip() for x in ans.split("/", 1)]
+                            if len(parts) == 2 and parts[0] and parts[1]:
+                                st.hbm_load_topo(fbp_disable=parts[0], fbp_defective=parts[1])
+                            else:
+                                st.hbm_error = "Invalid FBP_DIS/FBP_DEF format (expected e.g. 0x852/0x840)"
+                        else:
+                            st.hbm_load_topo(ans)
+        elif ch in (ord("r"), ord("R")):
+            default_tgt = "bench" if st.eff.get("bench_host") else "local"
+            tgt = _call_prompt(
+                scr,
+                "Target: 'bench' (--temp-driver), 'local', or user@host",
+                default_tgt,
+                title="Run SHA-256-Pinned memtest_vulkan v0.5.0",
+                explain=[
+                    "What this does: runs memtest_vulkan v0.5.0 outside curses streaming live output,",
+                    "auto-saves a private (0600) card-bound receipt, and computes the IFTTT Next-Step verdict.",
+                    "  bench      = guarded cold-boot --temp-driver load/restore on configured bench profile",
+                    "  local      = run memtest_vulkan on this local machine",
+                    "  user@host  = run memtest_vulkan over SSH on a custom host",
+                    "Cancel: press Esc or empty Enter to cancel safely.",
+                ],
+            )
+            if tgt:
+                t_clean = tgt.strip()
+                t_low = t_clean.lower()
+                if t_low == "bench":
+                    mode, host_arg = "bench", ""
+                elif t_low == "local":
+                    mode, host_arg = "local", ""
+                else:
+                    mode, host_arg = "ssh", t_clean
+                st._disable_live_temp()
+                curses.flushinp()
+                _set_bracketed_paste(False)
+                curses.endwin()
+                try:
+                    print("=== CiMP HBM memtest_vulkan v0.5.0 runner (mode=%s, card=%s) ===" % (mode, st.card_label))
+                    if mode == "bench":
+                        print("Running guarded 5-min memtest_vulkan on bench (--temp-driver, auto driver/vk/binary); pci-stub restores on exit...")
+                    print("Note: memtest_vulkan prints progress every ~30s during the 5-min soak (30s quiet pauses between lines are normal; Ctrl+C cancels cleanly).", flush=True)
+                    try:
+                        ok_run, run_msg = st.hbm_run_memtest(
+                            target_mode=mode,
+                            host=host_arg,
+                            fetch=True,
+                            stream_cb=lambda chunk: (sys.stdout.write(chunk), sys.stdout.flush()),
+                        )
+                        print("\n" + run_msg)
+                        if ok_run and st.hbm_ifttt:
+                            for ln in mr.format_ifttt_lines(st.hbm_ifttt):
+                                print(ln)
+                    except KeyboardInterrupt:
+                        st.hbm_error = "memtest_vulkan cancelled by user (bench driver restored)"
+                        print("\nCancelled cleanly; bench driver restored and locks released.")
+                    try:
+                        input("\nPress Enter to return to CiMP HBM viewer...")
+                    except (EOFError, KeyboardInterrupt):
+                        pass
+                finally:
+                    curses.flushinp()
+                    scr.refresh()
+                    _set_bracketed_paste(True)
         elif ch in (ord("g"), ord("G")):
             st.hbm_toggle_vram_gib()
         elif ch in (ord("p"), ord("P")):
             st.hbm_toggle_physical()
+        elif ch in (ord("w"), ord("W")):
+            p = _call_prompt(
+                scr,
+                "Save card-bound HBM receipt JSON path",
+                "",
+                title="Save HBM Memory Receipt (0600 JSON)",
+                explain=[
+                    "What this does: saves the current triage report with its card_identity and runtime_context.",
+                    "Reversible? Yes (local private 0600 JSON file; never touches bench or fuses).",
+                    "Cancel: press Esc or empty Enter to cancel safely.",
+                ],
+            )
+            if p:
+                st.hbm_save_receipt(p)
+        elif ch in (ord("o"), ord("O")):
+            p = _call_prompt(
+                scr,
+                "Open saved HBM receipt JSON path",
+                "",
+                title="Open Saved HBM Memory Receipt",
+                explain=[
+                    "What this does: opens a saved HBM receipt keeping its own card identity intact.",
+                    "Card binding: never pairs with a different card selected in the TUI.",
+                    "Cancel: press Esc or empty Enter to cancel safely.",
+                ],
+            )
+            if p:
+                st.hbm_open_receipt(p)
+        elif ch in (ord("b"), ord("B")):
+            p = _call_prompt(
+                scr,
+                "Baseline HBM receipt JSON path (same card)",
+                "",
+                title="Compare Against Card-Bound Baseline Receipt",
+                explain=[
+                    "What this does: pairs a saved baseline receipt side by side with the current capture.",
+                    "Safety: strictly refuses pairing unless die_id_sha256 / gpu_uuid matches both captures.",
+                    "Cancel: press Esc or empty Enter to cancel safely.",
+                ],
+            )
+            if p:
+                st.hbm_load_baseline(p)
         elif ch in (ord("c"), ord("C")):
             st.hbm_clear()
         elif ch in (ord("e"), ord("E")):
             if not st.hbm_report:
-                st.hbm_error = "Load a memtest log ([L]) or hex offset ([A]) before exporting a kit."
+                st.hbm_error = "Load a memtest log ([L]), open a receipt ([O]), or add a hex offset ([A]) before exporting a kit."
                 st.log("REFUSED: " + st.hbm_error)
                 continue
-            default_bdf = str(st.card_cfg.get("bdf") or "").strip()
+            conflict_pre, resolved_pre = st._hbm_export_identity_conflict()
+            if conflict_pre:
+                st.hbm_error = conflict_pre
+                st.hbm_export_info = None
+                st.log("HBM export " + conflict_pre[:90])
+                continue
+            cid_e = st.hbm_report.get("card_identity") or {}
+            saved_uuid = str(cid_e.get("gpu_uuid") or "").strip()
+            saved_bdf = str(cid_e.get("bdf") or "").strip()
+            saved_label = str(cid_e.get("card_label") or "").strip()
+            cur_sel_bdf_raw = str(st.card_cfg.get("bdf") or "").strip()
+            cur_sel_bdf = ""
+            if cur_sel_bdf_raw:
+                try:
+                    cur_sel_bdf = bp.parse_bdf(cur_sel_bdf_raw)["canonical"]
+                except ValueError:
+                    cur_sel_bdf = ""
+            rep_wl_bd = str(st.hbm_report.get("workload_bus_dev") or "").strip().lower()
+            sel_conflicts_wl = bool(
+                cur_sel_bdf
+                and (
+                    (saved_bdf and saved_bdf != cur_sel_bdf)
+                    or (rep_wl_bd and mr._bdf_bus_dev(cur_sel_bdf) != rep_wl_bd)
+                )
+            )
+            if st.hbm_report_from_receipt:
+                if saved_uuid:
+                    default_bdf = saved_bdf or ("" if sel_conflicts_wl else cur_sel_bdf)
+                else:
+                    default_bdf = saved_bdf or ("" if sel_conflicts_wl else cur_sel_bdf)
+            else:
+                default_bdf = saved_bdf or ("" if sel_conflicts_wl else cur_sel_bdf)
+            bdf_explain = [
+                "What this does: sets optional/target PCI BDF (e.g. 0000:41:00.0); saved GPU UUID is preserved for silicon-bound matching.",
+                "Safety gates: refuses conflicting card identity, unmapped Vulkan offsets, scattered faults, or >512 pages (32 MiB GA100 limit).",
+                "Reversible? Yes (writes local files only; never touches bench or installs modules).",
+                "Cancel: press Esc to cancel safely.",
+            ]
+            if saved_uuid:
+                bdf_explain.insert(0, "Saved GPU UUID %s will be preserved in the retirement kit." % saved_uuid)
             bdf = _call_prompt(
                 scr,
-                "Target card PCI BDF (DDDD:BB:DD.F)",
+                "Target card PCI BDF (DDDD:BB:DD.F)" + (" [Enter=keep UUID-only]" if (saved_uuid and not default_bdf) else ""),
                 default_bdf,
                 title="Export GA100 Retirement Kit (1/2: Target PCI BDF)",
-                explain=[
-                    "What this does: pins the generated per-card retirement snippet to one PCI BDF (e.g. 0000:41:00.0).",
-                    "Safety gates: refuses unmapped Vulkan offsets, scattered faults, or >1024 pages (64 MiB cap).",
-                    "Reversible? Yes (writes local files only; never touches bench or installs modules).",
-                    "Cancel: press Esc or empty Enter to cancel safely.",
-                ],
+                explain=bdf_explain,
+                allow_empty=bool(saved_uuid),
             )
-            if not bdf:
+            if bdf is None or ((not bdf) and (not saved_uuid)):
                 st.log("HBM retirement kit export cancelled.")
                 continue
+            conflict_post, _ = st._hbm_export_identity_conflict(bdf=bdf, gpu_uuid=saved_uuid or None)
+            if conflict_post:
+                st.hbm_error = conflict_post
+                st.hbm_export_info = None
+                st.log("HBM export " + conflict_post[:90])
+                continue
             base_dir = st.card_cfg.get("plan_local") or os.path.dirname(st.plan_path or st.snap_path or "") or "."
-            default_out = os.path.join(base_dir, "%s-retirement-kit" % st.card_label)
+            kit_lbl = saved_label if (st.hbm_report_from_receipt and saved_label) else (saved_label or st.card_label)
+            default_out = os.path.join(base_dir, "%s-retirement-kit" % kit_lbl)
             out_dir = _call_prompt(
                 scr,
                 "Output directory for private kit",
@@ -8892,7 +11963,7 @@ def _run_hbm_overlay(scr, st: UIState, col: dict[str, int]) -> None:
             if not out_dir:
                 st.log("HBM retirement kit export cancelled.")
                 continue
-            st.hbm_export_kit(out_dir, bdf)
+            st.hbm_export_kit(out_dir, bdf, gpu_uuid=saved_uuid or None)
 
 
 def _prompt_line(
@@ -8902,7 +11973,8 @@ def _prompt_line(
     title: str = "",
     explain: list[str] | tuple[str, ...] | None = None,
     strip: bool = True,
-) -> str:
+    allow_empty: bool = False,
+) -> str | None:
     """Real Esc-cancelling getch() line editor with optional plain-English explanation modal."""
     curses.flushinp()
     scr.timeout(-1)
@@ -9044,7 +12116,9 @@ def _prompt_line(
         if cancelled or not val:
             curses.flushinp()
     if cancelled:
-        return ""
+        return None if allow_empty else ""
+    if allow_empty:
+        return val
     return val or default
 
 
@@ -9073,7 +12147,8 @@ def _call_prompt(
     title: str = "",
     explain: list[str] | tuple[str, ...] | None = None,
     strip: bool = True,
-) -> str:
+    allow_empty: bool = False,
+) -> str | None:
     """Call _prompt_line with modal title/explain/strip when supported (preserves 3-arg test mock compatibility)."""
     fn = _prompt_line
     target = getattr(fn, "side_effect", None)
@@ -9088,14 +12163,20 @@ def _call_prompt(
                 kwargs["explain"] = explain
             if not strip and (has_kw or "strip" in sig.parameters):
                 kwargs["strip"] = False
+            if allow_empty and (has_kw or "allow_empty" in sig.parameters):
+                kwargs["allow_empty"] = True
         except (TypeError, ValueError):
             kwargs = {"title": title, "explain": explain}
             if not strip:
                 kwargs["strip"] = False
+            if allow_empty:
+                kwargs["allow_empty"] = True
     else:
         kwargs = {"title": title, "explain": explain}
         if not strip:
             kwargs["strip"] = False
+        if allow_empty:
+            kwargs["allow_empty"] = True
     return fn(scr, prompt, default, **kwargs)
 
 
@@ -9128,19 +12209,181 @@ def _curses_loop(scr, st: UIState) -> int:
     col = _init_colors()
 
     hotkeys_by_stage = {
-        1: "[T]Test [F]MAC [P]PowerON [R]Read [E]ReadExt [L]Load [O]Temp [Enter]Next [?]Help [Q]Quit",
-        2: "[Spc]Tog [A]Core [Y]Yel [R]Red [M]HBM [Enter]Lock->3 [Bksp]Bk [?]Help [Q]Quit",
+        1: "[T]Test [F]MAC [U]PicoFW [W]Upd [P]PwrON [R]Read [E]ReadExt [L]Load [O]Temp [?]Help [Q]Quit",
+        2: "[Spc]Tog [A]Core [Y]Yel [R]Red [X]Adv [M]HBM [Enter]Lock->3 [Bksp]Bk [?]Help [Q]Quit",
         3: "[L]LockLocal [S]Lock+Sync [Up/Dn]Scroll [Enter]Hunt->4 [Bksp]Back [?]Help [Q]Quit",
-        4: "[1-5]Mode [G]Hunt [T]Probe [O]Temp [P/K]STOP [V/Enter]Gate [Bksp]Back [?]Help [Q]Quit",
+        4: "[1-6]Mode [A]SubMode [X]Adv [U]PicoFW [G]Hunt [P]STOP [T]Probe [O]Temp [V/Enter]Gate [?]Help [Q]Quit",
         5: "[R]VerifyAll [A]ArmCheck(USES HOLD) [C]Confirm [B]Burn->6 [Bksp]Back [?]Help [Q]Quit",
-        6: "[B]StepBurn [X]TestRow1 [Enter]Verify->7 [Bksp]Back [?]Help [Q]Quit",
+        6: "[B]StepBurn [A]BurnAll [X]TestRow1 [Enter]Verify->7 [Bksp]Back [?]Help [Q]Quit",
         7: "[C]ColdCycle [V]Verify [U]UsePartial->2 [M]HBM [Bksp]Back [1-7]Go [?]Help [Q]Quit",
     }
 
     def _stage2_hotkeys() -> str:
         if st.red_unlocked:
-            return "[Spc]Tog [A]Grn [Y]Yel [R]A100 [D]Kit [K]Bkup [Enter]Lock->3 [?]Help [Q]Quit"
+            return "[Spc]Tog [A]Grn [Y]Yel [R]A100 [X]Adv [D]Kit [K]Bkup [Enter]Lock->3 [?]Help [Q]Quit"
         return hotkeys_by_stage[2]
+
+    def _run_stage7_media_test_flow(from_verify_prompt: bool = False) -> None:
+        if st._refresh_bench_conflict():
+            st.log(st._bench_conflict_refusal())
+            return
+        if st.hunt_alive():
+            st.log("REFUSED: hunt is running; stop hunt before running media/ECC tests.")
+            return
+        if st._controller_lock_busy():
+            st.log("REFUSED: controller bench lock busy (another cimp hunt or burn is active).")
+            return
+        mf_cur = st._get_media_functional_owed()
+        mf_dict = mf_cur if isinstance(mf_cur, dict) and not _is_conflict_sentinel(mf_cur) and not mf_cur.get("corrupt") else None
+        def_groups = list(st.media_test_groups) or cm.infer_test_groups(
+            plan_path=st.plan_path, after_snap_path=st.after_snap_path,
+            mf_record=mf_dict, include_ecc=True,
+        )
+        grp_str = ",".join(def_groups)
+        if from_verify_prompt:
+            _flush_modal_input()
+            go_ans = _call_prompt(
+                scr,
+                "Run in-app Decode/Image/ECC test now? [Y/n]",
+                "Y",
+                title="Fuses Verified on Silicon: Run Functional Decode / Image / ECC Test?",
+                explain=[
+                    "Detected test groups from this card/plan: %s" % grp_str,
+                    "Tests real NVDEC video decode, NVJPG hardware JPEG decode, OFA optical flow, and/or HBM2e ECC sweep.",
+                    "Note: MIG (sys_pipe) is not tested here (requires A100 VBIOS + nvidia-smi -mig 1).",
+                    "Press Enter / Y to run now, or N / Esc to skip for later (Stage 7 [T] TestMedia is always available).",
+                ],
+            )
+            _flush_modal_input()
+            st.media_test_offer_pending = False
+            if not go_ans or go_ans.strip().lower() in ("n", "no"):
+                st.log("Decode/Image/ECC test deferred; press Stage 7 [T] TestMedia anytime.")
+                return
+        else:
+            st.media_test_offer_pending = False
+
+        _flush_modal_input()
+        grp_in = _call_prompt(
+            scr,
+            "Test groups (nvdec,nvjpg_ofa,ecc | media | all)",
+            grp_str,
+            title="In-App Decode / Image / ECC Test (1/2: Select Groups)",
+            explain=[
+                "Available groups: nvdec (5x H264/HEVC bit-exact decode), nvjpg_ofa (NVJPG HW JPEG + OFA flow), ecc (HBM2e ECC sweep).",
+                "Enter comma-separated groups, media, or all (Esc cancels safely).",
+            ],
+        )
+        _flush_modal_input()
+        if not grp_in:
+            st.log("Media/ECC test cancelled.")
+            return
+        try:
+            chosen_groups = cm.parse_groups(grp_in)
+        except ValueError as e:
+            st.log("REFUSED: %s" % e)
+            return
+
+        tgt_in = _call_prompt(
+            scr,
+            "Target host (bench | local | user@host)",
+            "bench",
+            title="In-App Decode / Image / ECC Test (2/2: Target Host)",
+            explain=[
+                "bench: tests the configured bench GPU (passive if nvidia loaded; guarded TEMP DRIVER prompt if pci-stub).",
+                "local: runs directly on this machine if the GPU and nvidia driver are here.",
+                "user@host: runs over SSH on another Linux host where this card and nvidia driver are loaded.",
+                "Esc cancels safely.",
+            ],
+        )
+        _flush_modal_input()
+        if not tgt_in:
+            st.log("Media/ECC test cancelled.")
+            return
+
+        _paint_busy_status(scr, st, col, "Running in-app %s functional test on %s..." % (",".join(chosen_groups), tgt_in))
+        res = st.run_media_functional_test(groups=chosen_groups, target=tgt_in)
+
+        if res.get("driver_not_loaded") and tgt_in.strip().lower() == "bench":
+            ds = (res.get("report") or {}).get("driver_state") or {}
+            drv_src = str(ds.get("staged_driver_dir") or "") or ("system" if ds.get("system_nvidia_available") else "")
+            if (
+                ds.get("dsov") == 1
+                and ds.get("en_sw") == 0
+                and drv_src
+                and not st._verify_owed()
+                and not st.has_active_hold()
+            ):
+                _flush_modal_input()
+                td_ans = _call_prompt(
+                    scr,
+                    "Bench GPU is on pci-stub (DSOV=1). Type TEMP DRIVER to test & auto-restore pci-stub",
+                    "",
+                    title="Guarded Cold-Boot Temporary Driver Load (pci-stub Auto-Restore)",
+                    explain=[
+                        "Target: %s (%s) | cold state verified: DSOV=0x1, EN_SW=0x0 | driver source: %s"
+                        % (ds.get("bdf") or "?", ds.get("pci_did") or "?", drv_src),
+                        "What this does: acquires Pico lock, re-checks DSOV=1/EN_SW=0, loads nvidia + nvidia-uvm,",
+                        "runs the %s test, then UNCONDITIONALLY unloads nvidia and rebinds pci-stub on exit." % ",".join(chosen_groups),
+                        "Type exact TEMP DRIVER to proceed (Esc or empty Enter cancels safely).",
+                    ],
+                    strip=False,
+                )
+                _flush_modal_input()
+                if td_ans == "TEMP DRIVER":
+                    _paint_busy_status(scr, st, col, "Guarded cold-boot %s test on bench (auto-restores pci-stub)..." % ",".join(chosen_groups))
+                    res = st.run_media_functional_test(
+                        groups=chosen_groups, target="bench", temp_driver=True, driver_dir=drv_src,
+                    )
+                else:
+                    st.log("Temporary driver load cancelled; bench left on pci-stub.")
+                    return
+
+        summary_lines = cm.format_media_summary_lines(res)
+        standalone_pass = bool(res.get("pass") and not res.get("live_die_verified"))
+        if standalone_pass and st._is_media_functional_owed():
+            summary_lines = list(summary_lines) + [
+                "Standalone diagnostic PASS (die ID not live-verified against bench silicon).",
+                "Receipt-backed auto-ack is skipped; Stage 7 [K] AckMedia manual ack remains available.",
+            ]
+        _flush_modal_input()
+        _call_prompt(
+            scr,
+            "Press Enter or Esc to return to Stage 7",
+            "",
+            title="In-App Media / ECC Test Result: %s" % ("PASS" if res.get("pass") else ("DRIVER NEEDED" if res.get("driver_not_loaded") else "FAIL")),
+            explain=summary_lines[:16],
+        )
+        _flush_modal_input()
+
+        if st._is_media_functional_owed():
+            if st.media_test_covers_owed(res):
+                mf_now = st._get_media_functional_owed() or {}
+                mf_card = str(mf_now.get("card") or st.card_label or "default").strip()
+                want_tok = "MEDIA OK %s" % mf_card
+                rcpt_path = str(res.get("receipt_path") or st.media_test_receipt_path or "")
+                ans_ok = _call_prompt(
+                    scr,
+                    "All owed media tests PASSED (0 Xids). Type %s to acknowledge & clear" % want_tok,
+                    "",
+                    title="Media Verification Passed: Acknowledge & Clear media_functional_owed?",
+                    explain=[
+                        "Verified groups: %s | 0 new NVRM Xids | live die ID verified" % ", ".join(res.get("groups") or []),
+                        "Receipt: %s" % (rcpt_path or "(none)"),
+                        "What this does: journals this verified receipt (0600) and clears media_functional_owed.",
+                        "Type exact %s to clear now, or Esc to keep owed and clear later with [K]." % want_tok,
+                    ],
+                    strip=False,
+                )
+                _flush_modal_input()
+                if ans_ok:
+                    st.ack_media_functional(ans_ok)
+                else:
+                    st.log("Media test passed; media_functional_owed left active (press [K] when ready).")
+            elif standalone_pass:
+                st.log(
+                    "MEDIA/ECC PASS [%s] (standalone diagnostic; die ID not live-verified). "
+                    "Manual Stage 7 [K] AckMedia remains available." % ",".join(res.get("groups") or [])
+                )
 
     def _stage7_hotkeys() -> str:
         parts = ["[C]ColdCycle"]
@@ -9153,6 +12396,14 @@ def _curses_loop(scr, st: UIState) -> int:
             parts.append("[A]AbandonVerify")
         if st._is_suspect():
             parts.append("[S]AckSuspect")
+        if st.media_test_offer_pending:
+            parts.append("[Y]TestNow [N]Later")
+        elif (
+            st._is_media_functional_owed()
+            or st.verify_rc in (vb.RC_OK, getattr(vb, "RC_MEDIA_UNVERIFIED", 7), getattr(vb, "RC_MEDIA_PARTIAL_UNVERIFIED", 8))
+            or st.media_test_result is not None
+        ):
+            parts.append("[T]TestMedia")
         if st._is_media_functional_owed():
             parts.append("[K]AckMedia")
         parts.extend(["[U]UsePartial->2", "[M]HBM", "[Bksp]Back"])
@@ -9226,6 +12477,153 @@ def _curses_loop(scr, st: UIState) -> int:
             return False
         return True
 
+    def _run_update_flow(from_startup: bool = False) -> int | None:
+        """Check/apply repo update. Returns exit code (0=updated, 2=post-merge verification failure) or None to stay in UI."""
+        st.update_prompt_shown = True
+        if not from_startup:
+            _paint_busy_status(scr, st, col, "Checking repo for latest CiMP build...")
+            st.check_update_sync()
+        u = st.update_info or {}
+        u_status = u.get("status") or "OFFLINE"
+        if u_status != "UPDATE_AVAILABLE":
+            if not from_startup:
+                _call_prompt(
+                    scr,
+                    "Press Enter to close",
+                    "",
+                    title="CiMP Build & Update Status (%s)" % u_status,
+                    explain=[
+                        "Local build : %s (branch: %s)" % (
+                            st.build_info.get("display", ""),
+                            st.build_info.get("branch") or "unknown",
+                        ),
+                        "Remote check: %s (%s)" % (
+                            cupd.redact_url(u.get("remote_url") or cupd.DEFAULT_REMOTE_URL),
+                            u.get("branch") or cupd.DEFAULT_BRANCH,
+                        ),
+                        u.get("message") or ("Status: %s" % u_status),
+                    ],
+                )
+            return None
+
+        def _live_ui_activity_blocker() -> str:
+            if st.hunt_alive():
+                return "REFUSED: active hunt running; stop hunt before updating CiMP."
+            if st.has_active_hold():
+                return "REFUSED: an unburned hold is active; do not update CiMP while held."
+            if st._armed_or_cold_cycle_required():
+                return "REFUSED: bench is armed/burned; cold-cycle and verify before updating CiMP."
+            if st._verify_owed():
+                return "REFUSED: post-burn cold verification is owed; verify before updating CiMP."
+            return ""
+
+        why_u = _live_ui_activity_blocker() or ("REFUSED: controller bench lock busy." if st._controller_lock_busy() else "")
+        if why_u:
+            if not from_startup:
+                st.log(why_u)
+            return None
+
+        if not u.get("can_pull", False):
+            if not from_startup:
+                why_no = (
+                    "Working tree has local uncommitted changes; commit or stash them first."
+                    if st.build_info.get("dirty")
+                    else ("Not a git checkout; re-clone from %s." % cupd.DEFAULT_REMOTE_URL
+                          if not st.build_info.get("is_git")
+                          else "No git remote `origin` configured; run `./cimp update --remote-url <url>`.")
+                )
+                _call_prompt(
+                    scr,
+                    "Press Enter to close",
+                    "",
+                    title="CiMP Update Available (%s -> %s)" % (st.build_info.get("git_sha", ""), u.get("remote_sha", "")),
+                    explain=[
+                        "Current build: %s" % st.build_info.get("display", ""),
+                        "Latest remote: %s (%s)" % (u.get("remote_sha", ""), u.get("branch", "main")),
+                        "Auto-pull blocked: %s" % why_no,
+                    ],
+                )
+            return None
+
+        ans = _call_prompt(
+            scr,
+            "Type UPDATE to pull latest CiMP now (Esc or empty Enter to skip)",
+            "",
+            title="CiMP Update Available (%s -> %s)" % (st.build_info.get("git_sha", ""), u.get("remote_sha", "")),
+            explain=[
+                "Current build: %s" % st.build_info.get("display", ""),
+                "Latest remote: %s on %s (%s)" % (
+                    u.get("remote_sha", ""),
+                    u.get("branch", "main"),
+                    cupd.redact_url(u.get("remote_url", "")),
+                ),
+                "Action: verifies fetched commit against all 18 frozen core pins BEFORE advancing HEAD.",
+                "After a successful update, CiMP exits cleanly so you restart on the new build.",
+            ],
+            strip=False,
+        )
+        if ans != "UPDATE":
+            st.log("CiMP update skipped; press Stage 1 [W] anytime to update.")
+            return None
+
+        st._disable_live_temp()
+        curses.flushinp()
+        _set_bracketed_paste(False)
+        curses.endwin()
+        exit_rc: int | None = None
+        prompt_tail = "return to CiMP UI"
+        try:
+            res = cupd.apply_update(
+                branch=u.get("branch") or cupd.DEFAULT_BRANCH,
+                precheck_fn=_live_ui_activity_blocker,
+            )
+            did_update = bool(res.get("updated"))
+            if did_update:
+                st.update_applied = True
+                exit_rc = 0
+                prompt_tail = "exit CiMP UI"
+            st.build_info = res["new"]
+            st.update_info = {
+                **u,
+                "status": "UP_TO_DATE",
+                "update_available": False,
+                "local": res["new"],
+                "message": res["message"],
+            }
+            st.log(res["message"])
+            if did_update:
+                try:
+                    print("\nCiMP was updated on disk (%s). Exiting UI now so you can restart `./cimp start` on the new build." % res["new"]["display"])
+                except OSError:
+                    pass
+        except Exception as e:
+            err_clean = cupd.redact_text(str(e))
+            changed = bool(getattr(e, "checkout_changed", False))
+            uncertain = bool(getattr(e, "checkout_uncertain", False))
+            if changed or uncertain:
+                st.update_applied = True
+                exit_rc = 2
+                prompt_tail = "exit CiMP UI (verification failed)"
+            st.log("CiMP update failed: %s" % (err_clean.splitlines()[0][:90] if err_clean else "error"))
+            try:
+                print("\nERROR: %s" % err_clean)
+                if changed or uncertain:
+                    print("\nCHECKOUT STATE %s: exiting old CiMP UI with failure so stale code cannot run. Inspect `git status` and restart." % (
+                        "CHANGED" if changed else "UNCERTAIN"
+                    ))
+            except OSError:
+                pass
+        try:
+            input("\nPress Enter to %s..." % prompt_tail)
+        except (EOFError, KeyboardInterrupt, OSError):
+            pass
+        if exit_rc is not None:
+            return exit_rc
+        curses.flushinp()
+        scr.refresh()
+        return None
+
+    st.start_background_update_check()
     last_watch_t = 0.0
     prev_drawn_stage = 0
     while True:
@@ -9287,6 +12685,11 @@ def _curses_loop(scr, st: UIState) -> int:
         elif st.stage == 7:
             _draw_stage7(scr, st, col, top, bot)
         scr.refresh()
+        if st.can_prompt_update_now():
+            upd_rc = _run_update_flow(from_startup=True)
+            if upd_rc is not None:
+                return upd_rc
+            continue
 
         try:
             ch = _read_key_no_paste(scr)
@@ -9342,6 +12745,12 @@ def _curses_loop(scr, st: UIState) -> int:
             if ch in (ord("t"), ord("T")):
                 _paint_busy_status(scr, st, col, "Running bench health checks (SSH / Pico / HotPlug+)...")
                 st.run_bench_checks()
+            elif ch in (ord("u"), ord("U")):
+                _run_pico_overlay(scr, st, col)
+            elif ch in (ord("w"), ord("W")):
+                upd_rc = _run_update_flow(from_startup=False)
+                if upd_rc is not None:
+                    return upd_rc
             elif ch in (ord("f"), ord("F")):
                 _paint_busy_status(scr, st, col, "Scanning LAN for bench MAC & verifying strict SSH host key...")
                 st.find_bench_mac()
@@ -9428,6 +12837,30 @@ def _curses_loop(scr, st: UIState) -> int:
                 if st.ext_fuses and 0 <= st.fuse_cursor < len(st.ext_fuses):
                     cur_item = st.ext_fuses[st.fuse_cursor]
                     cur_key = cur_item["key"]
+                    override_done = False
+                    if (
+                        cur_item.get("burnable")
+                        and not st.groups.get(cur_key, False)
+                        and cur_item.get("has_change") is False
+                    ):
+                        if cur_item.get("live_regs_ok") is False:
+                            st.toggle_fuse_at_cursor()
+                            continue
+                        ov = _call_prompt(
+                            scr,
+                            "%s is already at target. Type OVERRIDE to select anyway (anything else cancels)"
+                            % cur_item["label"],
+                            "",
+                            title="Already Active on Silicon",
+                            explain=[
+                                "This fuse group already matches target on silicon (0 records needed).",
+                                "Type OVERRIDE to select it anyway, or press Enter/Esc to leave it OFF.",
+                            ],
+                        )
+                        if (ov or "").strip().upper() != "OVERRIDE":
+                            st.log("%s kept OFF (already at target on silicon)." % cur_item["label"])
+                            continue
+                        override_done = True
                     if cur_item.get("burnable") and cur_item.get("opt_in") and cur_item.get("tier") != "red" and not st.groups.get(cur_key, False):
                         ok_green, pending_green = cp.check_green_complete_for_ext(st.info)
                         if not ok_green:
@@ -9458,10 +12891,11 @@ def _curses_loop(scr, st: UIState) -> int:
                                 continue
                             mko_val = mko_or_err
                         st.toggle_fuse_at_cursor(
-                            confirm_token=cur_key.upper(), media_keep_off_val=mko_val, media_sweep_path=ms_abs,
+                            confirm_token=cur_key.upper(), media_keep_off_val=mko_val,
+                            media_sweep_path=ms_abs, override_done=override_done,
                         )
                     else:
-                        st.toggle_fuse_at_cursor()
+                        st.toggle_fuse_at_cursor(override_done=override_done)
                 else:
                     st.toggle_fuse_at_cursor()
             elif ch in (ord("a"), ord("A")):
@@ -9481,7 +12915,21 @@ def _curses_loop(scr, st: UIState) -> int:
                 if not st.red_unlocked:
                     st.unlock_red()
                 else:
-                    st.enable_red_a100_preset()
+                    ans_r = _call_prompt(
+                        scr,
+                        "Type A100 to select the Red A100 preset (anything else cancels)",
+                        "",
+                        title="Confirm Red A100 Preset",
+                        explain=[
+                            "Selects pending Red A100 items: speed_select, reconfig (+4 SM), FP64, ECC, row-remap, A100 DevID.",
+                            "Fuses already at target or ineligible on silicon are skipped automatically.",
+                            "Type A100 to apply the preset, or press Enter/Esc to toggle items individually with Space.",
+                        ],
+                    )
+                    if (ans_r or "").strip().upper() == "A100":
+                        st.enable_red_a100_preset()
+                    else:
+                        st.log("Red A100 preset cancelled (Red items unchanged; use Space to toggle individually).")
             elif ch in (ord("d"), ord("D")):
                 _paint_busy_status(scr, st, col, "Fetching & SHA-256 verifying A100 kit from cmp.wiki (~5s)...")
                 try:
@@ -9513,6 +12961,8 @@ def _curses_loop(scr, st: UIState) -> int:
                         st.log("A100 remote backup failed: %s" % e)
             elif ch in (ord("m"), ord("M")):
                 _run_hbm_overlay(scr, st, col)
+            elif ch in (ord("x"), ord("X")):
+                _run_advanced_drawer(scr, st, col)
             elif ch in (curses.KEY_BACKSPACE, 127, 8):
                 st.stage = 1
             elif ch in (10, 13, curses.KEY_ENTER):
@@ -9610,11 +13060,16 @@ def _curses_loop(scr, st: UIState) -> int:
                         st.log("Stayed on Stage 3. Press [S] to lock & sync plan to bench.")
 
         elif st.stage == 4:
-            if ord("1") <= ch <= ord("5"):
+            if ord("1") <= ch <= ord("6"):
                 idx = ch - ord("1")
                 if idx < len(HUNT_MODES):
                     st.hunt_mode_idx = idx
                     st.log("Hunt mode: %s" % HUNT_MODES[idx]["label"])
+            elif ch in (ord("a"), ord("A")):
+                cur_i = ADAPTIVE_SUBMODES.index(st.adaptive_submode) if st.adaptive_submode in ADAPTIVE_SUBMODES else 0
+                st.adaptive_submode = ADAPTIVE_SUBMODES[(cur_i + 1) % len(ADAPTIVE_SUBMODES)]
+                st.hunt_mode_idx = 0
+                st.log("Adaptive sub-mode: %s" % st.adaptive_submode)
             elif ch == ord("7"):
                 if st._armed_or_cold_cycle_required() or st._verify_owed() or st._is_suspect() or st._is_media_functional_owed() or st.has_active_hold():
                     st.stage = 7
@@ -9657,6 +13112,8 @@ def _curses_loop(scr, st: UIState) -> int:
                     )
                 elif st.hunt_plan_custom and st.hunt_plan_error:
                     st.log("REFUSED: %s" % st.hunt_plan_error)
+                elif st.hunt_plan_custom and not st.check_custom_hunt_plan_conflicts()[0]:
+                    st.log(st.check_custom_hunt_plan_conflicts()[1])
                 else:
                     _tr, desc = st.effective_hunt_plan_info()
                     has_hold = st.has_active_hold()
@@ -9691,6 +13148,8 @@ def _curses_loop(scr, st: UIState) -> int:
                         st.log("Hunt launch cancelled.")
             elif ch in (ord("p"), ord("P"), ord("k"), ord("K")):
                 st.pause_hunt_graceful()
+            elif ch in (ord("x"), ord("X")):
+                _run_advanced_drawer(scr, st, col)
             elif ch in (ord("v"), ord("V"), 10, 13, curses.KEY_ENTER):
                 phase_k, phase_msg = (st.watch_snap.get("phase") or ("", ""))
                 if phase_k == "HOLD" and "NOT a burn window" in str(phase_msg):
@@ -9698,6 +13157,8 @@ def _curses_loop(scr, st: UIState) -> int:
                 else:
                     st.stage = 5
                     st.brief_scroll = 0
+            elif ch in (ord("u"), ord("U")):
+                _run_pico_overlay(scr, st, col)
             elif ch in (curses.KEY_BACKSPACE, 127, 8):
                 st.stage = 3
 
@@ -9727,6 +13188,7 @@ def _curses_loop(scr, st: UIState) -> int:
                     ok_s, why_s = st._check_not_suspect()
                     ok_abp, why_abp = st._check_plan_not_abandoned()
                     ok_pp, why_pp = st._check_partial_pending_not_owed()
+                    ok_mf, why_mf = st._check_media_functional_not_owed()
                     if blocked:
                         st.log(why_b)
                     elif not ok_pp:
@@ -9741,6 +13203,10 @@ def _curses_loop(scr, st: UIState) -> int:
                         st.log(why_s)
                     elif not ok_abp:
                         st.log(why_abp)
+                    elif not ok_mf:
+                        st.log(why_mf)
+                    elif not st._check_plan_lock_current()[0]:
+                        st.log(st._check_plan_lock_current()[1] + " before arm-check.")
                     else:
                         ans = _call_prompt(
                             scr,
@@ -9798,6 +13264,42 @@ def _curses_loop(scr, st: UIState) -> int:
                         _set_bracketed_paste(True)
                     if rc == vb.RC_OK and not test_only:
                         st.stage = 7
+            elif ch in (ord("a"), ord("A")):
+                ok, why = st.preburn_ready_for_stage6()
+                if not ok:
+                    st.log(why)
+                else:
+                    ok_ba, why_ba = _stage6_plan_allows_burn_all(st)
+                    if not ok_ba:
+                        st.log(why_ba)
+                    else:
+                        brief_src = st.preburn_brief or st.prehunt_brief or {}
+                        n_rows = len(brief_src.get("records") or ())
+                        ans = _call_prompt(
+                            scr,
+                            "Burn all %d locked Green Core row(s) continuously without per-row GO <row> prompts "
+                            "(vfi_burn still asks BURN %d once and verifies read-back + controller health after every row). "
+                            "Type BURN ALL to confirm (Esc/Enter cancels)" % (n_rows, n_rows),
+                            "",
+                            title="CONFIRM BURN ALL (%d Green Core row(s))" % n_rows,
+                        )
+                        if ans is None or ans.strip() != "BURN ALL":
+                            st.log("BurnAll cancelled (exact 'BURN ALL' not entered); hold unchanged.")
+                        else:
+                            st._disable_live_temp()
+                            curses.flushinp()
+                            _set_bracketed_paste(False)
+                            curses.endwin()
+                            try:
+                                rc = run_interactive_burn_screen(
+                                    st, test_row_only=False, burn_all=True, burn_all_confirmed=True,
+                                )
+                            finally:
+                                curses.flushinp()
+                                scr.refresh()
+                                _set_bracketed_paste(True)
+                            if rc == vb.RC_OK:
+                                st.stage = 7
             elif ch in (10, 13, curses.KEY_ENTER):
                 st.stage = 7
             elif ch in (curses.KEY_BACKSPACE, 127, 8):
@@ -9991,6 +13493,13 @@ def _curses_loop(scr, st: UIState) -> int:
                         st.log("Ack suspect cancelled; card remains SUSPECT.")
                     else:
                         st.ack_suspect(ans)
+            elif ch in (ord("t"), ord("T")):
+                _run_stage7_media_test_flow(from_verify_prompt=False)
+            elif ch in (ord("y"), ord("Y")) and st.media_test_offer_pending:
+                _run_stage7_media_test_flow(from_verify_prompt=False)
+            elif ch in (ord("n"), ord("N")) and st.media_test_offer_pending:
+                st.media_test_offer_pending = False
+                st.log("Decode/Image/ECC test deferred; press Stage 7 [T] TestMedia anytime.")
             elif ch in (ord("k"), ord("K")):
                 if st._refresh_bench_conflict():
                     st.log(st._bench_conflict_refusal())

@@ -80,6 +80,8 @@ class Card:
         return value.to_bytes(n, "little")
 
     def attempt(self, a):
+        self._last_v_dip = int(a.v_dip_mv)
+        self._attempt_count = getattr(self, "_attempt_count", 0) + 1
         code = b.next_shot()
         b.log("SHOT %s %s" % (code, a.command()))
         if code == "n":
@@ -106,4 +108,18 @@ class Card:
         return Report(True, e1, 0.7, wf, raw)
 
     def trace(self):
-        return []
+        if os.environ.get("FAKE_TRACE_PROBE_OFF") == "1":
+            # Disconnected ADC probe reading (~1200 mV)
+            val = int(round(1200.0 * 4096.0 / 3300.0))
+            return [val] * 80
+        delta_s = os.environ.get("FAKE_TRACE_DELTA", "").strip()
+        if not delta_s:
+            return []
+        delta = float(delta_s)
+        v_dip = getattr(self, "_last_v_dip", 381)
+        is_first = (getattr(self, "_attempt_count", 1) == 1)
+        base_mv = 710.0 if is_first else float(os.environ.get("FAKE_TRACE_BASE", "756"))
+        trough_mv = v_dip + (delta + 32.0 if is_first else delta)
+        b_adc = int(round(base_mv * 4096.0 / 3300.0))
+        t_adc = int(round(max(100.0, trough_mv) * 4096.0 / 3300.0))
+        return [b_adc] * 50 + [t_adc] * 25 + [b_adc] * 25

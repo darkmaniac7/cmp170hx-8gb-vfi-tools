@@ -59,7 +59,7 @@ try:
                 if reg == 0x8D: extra = f" (raw {v}: {v * 0.125:.2f} C if 0.125 C/LSB, {v * 0.1:.1f} C if 0.1 C/LSB; format unconfirmed, watch the trend)"
                 print(f"  {name} = {v:#06x}{extra}")
             except Exception as ex:
-                print(f"  {name}: read failed ({ex})")
+                print(f"  {name}: read failed ({ex})"); bad += 1
 finally:
     os.close(_pico_lock)
 print("PREFLIGHT", "OK" if bad == 0 else f"FAILED ({bad} problem(s)): do not glitch until reviewed")

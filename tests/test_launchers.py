@@ -204,7 +204,7 @@ case "$cmd" in
   "bash -s --"*) cat > "$FAKE_DIR/remote.sh"; printf '%s' "$cmd" > "$FAKE_DIR/remote.args"
                  printf '%b\n' "${FAKE_REMOTE_OUT:-sequence exhausted, all under}"
                  echo "end temp_raw=380 runner_rc=${FAKE_REMOTE_RC:-0}"; exit "${FAKE_REMOTE_RC:-0}" ;;
-  *uptime*) echo "${FAKE_UPTIME:-120}" ;;
+  *uptime*) echo "${FAKE_UPTIME:-120}"; exit "${FAKE_UPTIME_RC:-0}" ;;
   *boot_id*) if [ -z "${FAKE_SAME_BOOT:-}" ] && grep -q POWEROFF "$FAKE_DIR/ssh.log"; then echo "fake-boot-id-2"; else echo "fake-boot-id"; fi ;;
   *sha256sum*) exec bash -c "$cmd" ;;
   *poweroff*) echo POWEROFF >> "$FAKE_DIR/ssh.log" ;;
@@ -264,6 +264,7 @@ class BootrunTest(unittest.TestCase):
         real_path = os.environ["PATH"]
         e = dict(os.environ, PATH="%s/bin:%s" % (self.tmp, real_path), FAKE_DIR=self.tmp, NOCYCLE="1",
                  BENCH_CONF=os.path.join(self.tmp, "bench.conf"))
+        e.pop("NO_ON_HOLD", None)  # Each fake launcher starts with its own hook settings.
         e.update({k: str(v) for k, v in env.items()})
         p = subprocess.run(NETLESS + ["bash", os.path.join(RUNNER_DIR, "bootrun.sh"), card, "[[350,-60,3,80]]"], env=e,
                            capture_output=True, text=True, timeout=60)
@@ -443,9 +444,21 @@ class BootrunTest(unittest.TestCase):
     def test_power_cycle_path(self):
         rc, out, logs = self.run_bootrun(NOCYCLE="0")
         self.assertEqual(rc, 0, out)
+        self.assertRegex(out, r"(?m)^cycle clock: request \d+ cause=launcher_default$")
+        self.assertRegex(out, r"(?m)^cycle clock: power_on \d+$")
+        self.assertRegex(out, r"(?m)^bench up 120s\ncycle clock: ssh_ready \d+$")
         self.assertIn("power on (Wake-on-LAN)", out)
         self.assertIn("WOL 00:00:5e:00:00:01 255.255.255.255", logs["ssh.log"])
         self.assertIn("POWEROFF", logs["ssh.log"])
+
+    def test_cycle_requires_successful_numeric_ssh_uptime(self):
+        for reply, status in (("13", 255), ("notice from ssh", 0), ("12\n13", 0)):
+            with self.subTest(reply=reply, status=status):
+                rc, out, _ = self.run_bootrun(NOCYCLE="0", POWER="manual", MANUAL_WAIT="5",
+                                              FAKE_UPTIME=reply, FAKE_UPTIME_RC=status)
+                self.assertEqual(rc, 1, out)
+                self.assertIn("bench never came up: stop", out)
+                self.assertNotIn("cycle clock: ssh_ready", out)
 
     def test_no_batch_mode_when_a_password_comes_from_sshpass(self):
         # BatchMode=yes disables password authentication, so sshpass (cimp ssh_auth = password) could never log in

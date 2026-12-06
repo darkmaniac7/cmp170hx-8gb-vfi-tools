@@ -211,7 +211,7 @@ FUSE_CATALOG = (
         "opt_in": True,
         "default_on": False,
         "coords": "chain 1 blk 23 bits 4-11 (OPT_SYS_PIPE_DISABLE 0x8203A4)",
-        "detail": "Opt-in (OFF by default; separate post-Green pass): enables GR1-GR7 MIG slices; target = (OPT_SYS_PIPE_DEFECTIVE 0x8203AC | GPC_DISABLE); requires --ext snapshot + --allow-group sys_pipe.",
+        "detail": "Opt-in (OFF by default; separate post-Green pass): enables GR1-GR7 MIG slices; target = OPT_SYS_PIPE_DEFECTIVE 0x8203AC (never OR GPC_DISABLE; primary SYS_PIPE 0 stays enabled unless defective); requires --ext snapshot + --allow-group sys_pipe.",
         "lock_reason": "",
     },
     {
@@ -774,6 +774,49 @@ def snapshot_die_id_sha256(snap_obj_or_path) -> str:
     else:
         return ""
     material = ",".join("%08x" % v for v in die_words).encode("utf-8")
+    return hashlib.sha256(material).hexdigest()[:16]
+
+
+def verified_die_id_sha256(dump_path) -> str:
+    """Die digest of exactly the rows the bench preflight authenticates. Mirrors the pinned reader
+    vfi_snap.load_die_id (ff_rows first, else rows only when rows_match is true; values int or "0x..." strings)
+    over rows 8..15, same material as snapshot_die_id_sha256. Returns '' when the dump is unreadable, when the
+    preflight would refuse it, or when ff_rows and rows disagree on rows 8..15 (conflicting representations)."""
+    p = str(dump_path or "").strip()
+    if not p or not os.path.isfile(p):
+        return ""
+    try:
+        with open(p, encoding="utf-8") as fh:
+            obj = json.load(fh)
+    except (OSError, ValueError):
+        return ""
+    if not isinstance(obj, dict):
+        return ""
+
+    def _word(v):
+        return (int(v, 0) if isinstance(v, str) else int(v)) & 0xFFFFFFFF
+
+    ff = obj.get("ff_rows")
+    rows = obj.get("rows")
+    ff_words = rows_words = None
+    try:
+        if ff is not None:
+            if not isinstance(ff, dict):
+                return ""
+            ff_words = [_word(ff[str(r)]) for r in range(8, 16)]
+        if isinstance(rows, list) and len(rows) >= 16:
+            rows_words = [_word(rows[r]) for r in range(8, 16)]
+    except (KeyError, TypeError, ValueError):
+        return ""
+    if ff_words is None:
+        if rows_words is None or obj.get("rows_match") is not True:
+            return ""
+        words = rows_words
+    else:
+        if rows_words is not None and rows_words != ff_words:
+            return ""
+        words = ff_words
+    material = ",".join("%08x" % v for v in words).encode("utf-8")
     return hashlib.sha256(material).hexdigest()[:16]
 
 
@@ -6733,6 +6776,7 @@ def check_media_functional_not_owed(cimp_mod, profile: str, card_label: str = ""
 def ack_media_functional(cimp_mod, profile: str, card_label: str, typed_token: str,
                          source: str = "cli", cfg: dict | None = None, *,
                          die_id_sha256: str = "",
+                         media_receipt: dict | None = None,
                          live_macs: list[str] | set[str] | tuple[str, ...] | None = None) -> tuple[bool, str]:
     """Owner-only acknowledgment after functional media engine tests pass (requires unarmed, no matching verify_required, exact 'MEDIA OK <card>')."""
     label = (card_label or "").strip()
@@ -6814,7 +6858,7 @@ def ack_media_functional(cimp_mod, profile: str, card_label: str, typed_token: s
                 continue
             remaining_mf.append(cand)
         stamp = _utc_now_iso()
-        jpath = append_burnstate_journal(cimp_mod, profile, {
+        j_entry = {
             "event": "ack_media_functional",
             "card": label,
             "die_id_sha256": mf_die,
@@ -6822,7 +6866,10 @@ def ack_media_functional(cimp_mod, profile: str, card_label: str, typed_token: s
             "media_functional_owed": dict(mf),
             "typed": typed_token,
             "ts": stamp,
-        })
+        }
+        if isinstance(media_receipt, dict) and media_receipt:
+            j_entry["media_receipt"] = dict(media_receipt)
+        jpath = append_burnstate_journal(cimp_mod, profile, j_entry)
         data = _strip_runtime_keys(bs)
         _set_media_owed_list(data, remaining_mf)
         pp_list = _extract_partial_pending_list(bs)
@@ -8951,11 +8998,10 @@ def inspect_extended_fuses(info: dict, include_red: bool = False) -> list[dict]:
         sys_pipe_dis = (b23 >> 4) & 0xFF
         active_pipes = 8 - bin(sys_pipe_dis).count("1")
         if "OPT_SYS_PIPE_DEFECTIVE" in regs:
-            gpc_def_mask = int(s["gpc_defective"], 16) & 0xFF
-            sp_def = (regs["OPT_SYS_PIPE_DEFECTIVE"] | gpc_def_mask) & 0xFF
+            sp_def = regs["OPT_SYS_PIPE_DEFECTIVE"] & 0xFF
             def_cnt = bin(sp_def).count("1")
             ceil_pipes = 8 - def_cnt
-            def_suffix = (" (%d defective/dead-GPC)" % def_cnt) if def_cnt else ""
+            def_suffix = (" (%d defective)" % def_cnt) if def_cnt else ""
             if sp_ok:
                 cur_s = "%d -> %d pipes%s (DIS=%#04x)" % (active_pipes, ceil_pipes, def_suffix, sys_pipe_dis)
                 tgt_s = "SYS_PIPE_TGT=%#04x (%d/8 pipes%s)" % (sp_def, ceil_pipes, def_suffix)
@@ -10074,6 +10120,14 @@ def register_card_plan(cimp_mod, profile: str, eff: dict, card_label: str, info:
     c["die_dump"] = snap_name
     c["plan_sha256"] = plan_sha
     c["snapshot_sha256"] = info["snap_sha"]
+    die_sha = str(info.get("die_id_sha256") or s.get("die_id_sha256") or "").strip().lower()
+    if not die_sha and snap_abs:
+        try:
+            die_sha = str(snapshot_die_id_sha256(snap_abs) or "").strip().lower()
+        except Exception:
+            die_sha = ""
+    if die_sha:
+        c["die_id_sha256"] = die_sha
     if ms_abs:
         c["media_sweep"] = ms_abs
     else:

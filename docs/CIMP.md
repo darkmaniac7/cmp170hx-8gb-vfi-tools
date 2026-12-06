@@ -3,8 +3,8 @@
 `tools/cimp/cimp.py` (or `./cimp` at the repository root) puts the bench's pieces behind one command: an interactive
 7-stage terminal console (`start` / `ui`), a configurator that works across machines and benches, a live status panel,
 the cold-snapshot fuse planner, the goldilocks hunter (`NO_ON_HOLD=1`, never burns), a safe interactive burner CLI
-wrapper, an HBM bad-block triage helper, and the outcome ladder. The burner core is arm-checked and partial-burn
-verified on silicon; only a person at an interactive terminal can run it (`cimp hunt` never burns, `NO_ON_HOLD=1`).
+wrapper, an HBM bad-block triage helper, and the outcome ladder. The burner core is verified end-to-end on silicon
+across Green, Yellow, and Red native A100 tiers; only a person at an interactive terminal can run it (`cimp hunt` never burns, `NO_ON_HOLD=1`).
 Standard library Python only on the controller, plus Node.js on the controller for `plan` and `burn check`
 cross-checks and **Node.js on the bench host** for `arm-check` and `burn` cross-checks.
 
@@ -25,7 +25,18 @@ cross-checks and **Node.js on the bench host** for `arm-check` and `burn` cross-
 ./cimp cycle                                         # cold power-cycle (cycle.sh), verify boot_id, clear armed marker (keeps verify_required)
 ./cimp burn verify --card <label> --capture          # cold post-burn capture + verify (or --after cold-after.json); clears verify_required
 ./cimp burnstate show|clear-verify|ack-suspect|bind-replan|rebind # inspect burnstate; owner-only clear-verify (alias: cimp burn resolve), ack-suspect, bind-replan, rebind
+./cimp mem run --temp-driver --card <label> --snapshot cold.json  # pinned memtest_vulkan v0.5.0 runner + IFTTT verdict
+./cimp mem topo cold.json     # read-only GA100 6-stack HBM2e physical topology decoder
 ./cimp mem plan memtest.log   # read-only HBM bad-block triage and 64 KiB / 256 KiB / 2 MiB retirement ranges
+./cimp mem compare before.json after.json  # side-by-side card-bound memory receipt comparison
+./cimp mem diag-snippet       # print temporary read-only HBM_DIAG kernel trace snippet
+./cimp a100 fetch-kit         # download & SHA-256 verify A100 ROM, OC payload, nvflashk-k4, nvflash
+./cimp media test --card <label> --groups all  # in-app GA100 NVDEC/NVJPG/OFA + HBM2e ECC sweep
+./cimp pico status            # inspect RP2350 Pico 2 firmware, BOOTSEL state, and verified UF2s
+./cimp observe --logs ./hunt-logs --json  # summarize recorded boot events (--logs optional with --profile)
+./cimp support-bundle         # export private (0600) redacted .tar.gz support archive
+./cimp version --check        # show local version/build badge and compare against repo HEAD
+./cimp update --check         # check repo for newer builds and optionally fast-forward via git pull --ff-only
 ./cimp ladder                 # what each frame means
 ./cimp classify boot-01.log   # name the outcome of every shot in a runner log
 ```
@@ -252,17 +263,25 @@ cross-check), saves the plan with mode 0600, and prints both SHA-256 hashes.
 | Compute / SM Unlock | `compute` | Green (Core) | ON | Targets per-GPC/TPC/PES defective words; GPC block 8 burned last. |
 | Memory / 80 GB HBM Unlock | `memory` | Green (Core) | ON | Expands 8/12 FBPs (64 GB) to 10/12 FBPs (80 GB) with pair-expand check; FBP burned last. |
 | PCIe Gen3 / Gen4 Unlock | `pcie` | Green (Core) | ON | Clears the 4 PCIe disable bits (preserves all other `PCIE_MAGIC_BITS_D` bits). |
-| MIG / SYS_PIPE Unlock | `sys_pipe` | Opt-in (Unproven) | OFF | Separate post-Green pass only (unproven on silicon); targets `(OPT_SYS_PIPE_DEFECTIVE | GPC_DISABLE)`; requires `--ext` snapshot (incl. `OPT_NVLINK_*`) + `--allow-group sys_pipe`. |
-| NVDEC Video Decode (5x) | `nvdec` | Opt-in (Yellow) | OFF | Proven on silicon; defect state unreadable before burning; requires `--ext` snapshot and post-burn functional verification (`MEDIA OK`). |
-| NVJPG + OFA Media Pair | `nvjpg_ofa` | Opt-in (Yellow) | OFF | Proven on silicon; defect state unreadable before burning; requires `--ext` snapshot and post-burn functional verification (`MEDIA OK`). |
-| NVLink Enable | `nvlink` | Red (Locked) | Locked | Never offered: clearing NVLink disable does not enable NVLink on CMP hardware. |
+| MIG / SYS_PIPE Unlock | `sys_pipe` | Opt-in (Yellow) | OFF | Separate post-Green pass only (verified on silicon); `OPT_SYS_PIPE_DISABLE` targets `OPT_SYS_PIPE_DEFECTIVE & 0xFF` directly (never OR `GPC_DISABLE`, so primary `SYS_PIPE 0` stays enabled on `GPC 0`-defective dies and avoids a GFW `0x01` halt); requires `--ext` snapshot (incl. `OPT_NVLINK_*`) + `--allow-group sys_pipe`. |
+| NVDEC Video Decode (5x) | `nvdec` | Opt-in (Yellow) | OFF | Verified on silicon; defect state unreadable before burning; requires `--ext` snapshot and post-burn functional verification (`cimp media test` or Stage 7 `[T]` -> `[K] MEDIA OK`). |
+| NVJPG + OFA Media Pair | `nvjpg_ofa` | Opt-in (Yellow) | OFF | Verified on silicon; defect state unreadable before burning; requires `--ext` snapshot and post-burn functional verification (`cimp media test` or Stage 7 `[T]` -> `[K] MEDIA OK`). |
+| Compute Speed Selects | `speed_select` | Red (Opt-in) | OFF | Clears CMP compute speed-select throttles (chain 2 blocks 78-79); required before `a100_devid` (`--speed-select` / Stage 2 `[R]`). |
+| 4-SM TPC RECONFIG | `reconfig` | Red (Opt-in) | OFF | Clears non-zero `TPC_RECONFIG` overrides (chain 1 blocks 24-28) for native full SM ceiling; required before `a100_devid` (`--reconfig` / Stage 2 `[R]`). |
+| ECC Column Enable | `col_ecc` | Red (Opt-in) | OFF | One-shot delta-only column write setting `OPT_ECC_EN` (rows 6/7 bit 28; never touches `ECC_EN_CONTROL` bit 29); pairs with A100 VBIOS + InfoROM `EEN`/`ECC` (`--col-ecc` / Stage 2 `[R]`). |
+| Hardware Row Remapper Column | `col_row_remap` | Red (Opt-in) | OFF | One-shot delta-only column write setting `OPT_ROW_REMAPPER_EN` (rows 48/49 bit 5) for GA100 hardware HBM2e bad-row remapping (`--col-row-remap` / Stage 2 `[R]`). |
+| FP64 Full-Rate Column | `col_fp64` | Red (Opt-in) | OFF | One-shot delta-only column write setting the DP speed-select undo bit (rows 6/7 bit 27) to lift the FP64 rate cap (`--col-fp64` / Stage 2 `[R]`). |
+| Workstation OpenGL Column | `col_opengl` | Red (Opt-in) | OFF | One-shot delta-only column write setting `OPT_OPENGL_EN` (rows 6/7 bit 18; unused on headless GA100/A100, leave OFF unless needed; `--col-opengl`). |
+| NVLink Enable | `nvlink` | Red (Opt-in) | OFF | Opt-in Red FF group (`--nvlink` / `--allow-group nvlink`); clears `OPT_NVLINK_DISABLE` (CMP boards lack physical NVLink fingers and bridge reference clock). |
 | A100 `PCIE_MAGIC_BITS_D` Full Word | `a100_magic` | Red (Locked) | Locked | Never offered: untested; core PCIe unlock clears only bit 25. |
-| A100 PCIe DevID (`0x20B5` / `0x20F5`) | `a100_devid` | Red (Opt-in) | OFF | Two-shot final step after `speed_select` + `reconfig` and verified stock backup (Stage 2 `[K]` / `cimp a100 remote-backup`); boots `10de:20b5` recovery until Stage 7 `[F]` flashes the signed A100 VBIOS and patches InfoROM. |
+| A100 PCIe DevID (`0x20B5` / `0x20F5`) | `a100_devid` | Red (Opt-in) | OFF | Final step after `speed_select` + `reconfig` and verified stock backup (Stage 2 `[K]` / `cimp a100 remote-backup`); boots `10de:20b5` recovery until Stage 7 `[F]` flashes the signed A100 VBIOS and patches InfoROM. |
 
-**Extended tier status (unproven on silicon):** `sys_pipe`, `nvdec`, and `nvjpg_ofa` are unproven on silicon (no
-extended record has been burned or cold-verified on a card, and the `--ext` registers have not been read on silicon).
-Treat the first MIG/media pass as an owner-supervised bench experiment. CiMP ships no volatile sweep probe; running the
-volatile functional sweep and producing a Mode A log or Mode B attestation is up to the owner.
+**Tier status (verified on silicon):** Green Core (`compute`, `memory`, `pcie`), Yellow Opt-in (`sys_pipe`, `nvdec`,
+`nvjpg_ofa`), and Red Opt-in native A100 conversion groups (`speed_select`, `reconfig`, `col_fp64`, `col_ecc`,
+`col_row_remap`, `a100_devid`) are verified end-to-end on silicon. For `sys_pipe`, `OPT_SYS_PIPE_DISABLE` targets
+`OPT_SYS_PIPE_DEFECTIVE & 0xFF` directly (never ORing `GPC_DISABLE`, preserving primary `SYS_PIPE 0` on `GPC 0`-defective
+dies). Because media engine defect state (`nvdec`, `nvjpg_ofa`) cannot be read before burning, run post-burn
+functional verification (`./cimp media test` or Stage 7 `[T]` -> `[K] MEDIA OK`) after cold boot.
 
 Extended groups (`sys_pipe`, `nvdec`, `nvjpg_ofa`) are protected by layered opt-in gates:
 
@@ -347,15 +366,15 @@ Extended groups (`sys_pipe`, `nvdec`, `nvjpg_ofa`) are protected by layered opt-
 - `--all-fuses`: with `--inspect-only`, also display all 9 catalog fuse groups (Green core, Green opt-in, Red locked)
   decoded read-only from the snapshot's 512-row FF replay, noting whether live `--ext` MIG/Media/NVLink registers are
   present, followed by the ECC column fuse bits: rows 6/7 bit 28 (`OPT_ECC_EN`) and bit 29 (`ECC_EN_CONTROL`), rows
-  48/49 bit 5 (row remapper), with the raw words of those four rows. Stage 2 shows the same bits as one RED
-  informational line. This display is **read-only and contested** (see `docs/FUSES.md`, Column fuses): it is never
-  selectable, never part of a plan, and no plan or burn path reads it.
+  48/49 bit 5 (row remapper), with the raw words of those four rows. In Stage 2, Red opt-in groups (`col_ecc`, `col_row_remap`, `col_fp64`, `col_opengl`, plus Red FF groups) remain
+  locked until Green Core completes and the owner explicitly unlocks Red via `[R]` (or passes explicit CLI `--col-*` /
+  `--allow-red-group` flags); `ECC_EN_CONTROL` (bit 29) is never written (see `docs/FUSES.md`, Column fuses).
 - **Planner tests:** run `tools/fuseplan/tests/mutants.js` through `bash tools/fuseplan/tests/run_all.sh <ffcalc>`
   (passing a `cmp170hx-ffcalc` checkout path, or setting `FFCALC=<path>`), not standalone without `FFCALC`.
 
 ## burn
 
-The core burner is arm-checked and partial-burn verified on silicon; only a person at an interactive terminal can run it
+The core burner is verified end-to-end on silicon across Green, Yellow, and Red native A100 tiers; only a person at an interactive terminal can run it
 (`cimp hunt` never burns, `NO_ON_HOLD=1`). `cimp burn` wraps [`tools/burn/vfi_burn.py`](../tools/burn/README.md) with
 profile auto-resolution, local pre-checks, 18-file runtime core SHA-256 pinning (`FROZEN_CORE_SHA256`, including
 `tools/burn/media_sweep.py`), isolated bench staging
@@ -728,17 +747,168 @@ Agents may run `./cimp burnstate show`, but must **never** run, script, or sugge
 
 ## mem
 
-`cimp mem` delegates to [`tools/mem/badblk_plan.py`](../tools/mem/badblk_plan.py), a read-only HBM bad-block triage
-and page-retirement planner (`docs/HBM_BAD_BLOCKS.md`). It parses `memtest_vulkan` and `cuda_memtest` error logs (or
-explicit `--addr` hex offsets), classifies fixed single-bit vs clustered vs scattered errors, computes coalesced
-retirement ranges at 64 KiB, 256 KiB and 2 MiB granularity, flags reserved-tail addresses, and reminds the operator
-to re-map physical addresses after any 80 GB FBP burn.
+`cimp mem` delegates to [`tools/cimp/cimp_mem.py`](../tools/cimp/cimp_mem.py), providing three integrated HBM tools
+(also reachable in `./cimp start` Stage 2 / Stage 7 via `[M] HBM Repair`):
+
+1. **Offline triage & page-retirement planner (`./cimp mem ...`):** delegates to
+   [`tools/mem/badblk_plan.py`](../tools/mem/badblk_plan.py) (`docs/HBM_BAD_BLOCKS.md`). Parses `memtest_vulkan` and
+   `cuda_memtest` error logs (or explicit `--addr` hex offsets), classifies fixed single-bit vs clustered vs scattered
+   errors, maps `HBM_DIAG` logical offsets to physical 64 KiB PMA pages, compares card-bound baseline receipts, and
+   exports private (`0600`) per-card retirement kits (up to 512 x 64 KiB pages / 32 MiB GA100 cap).
+2. **SHA-256-pinned `memtest_vulkan` runner & IFTTT loop (`./cimp mem run`):** delegates to
+   [`tools/mem/mem_runner.py`](../tools/mem/mem_runner.py). Verifies the pinned `memtest_vulkan` v0.5.0 Linux x86-64
+   ELF SHA-256 (`eb9d518170e43700e97abc5df4f14d3bfc31c79366ea0c311fd5581192664760`, 846,136 bytes; `--fetch` downloads
+   and atomically caches into `~/.cache/cimp/memtest_vulkan/`). Supports `--local`, `--host user@host`, `--mock-log`
+   offline replay, and guarded bench `--temp-driver` mode:
+   - Across all live execution modes (`--local`, `--host`, and `--temp-driver`), acquires canonical
+     `/run/lock/vfi-burn.lock` then `/run/lock/vfi-pico.lock` (`O_NOFOLLOW | O_CLOEXEC`, `0600`) and verifies the
+     pinned `memtest_vulkan` binary SHA-256 and exact byte size before starting the worker (unless `--allow-unpinned`).
+   - Under `--temp-driver`, additionally enforces cold-boot `DSOV == 1` and `EN_SW == 0`, checks the live canonical
+     16-hex die-ID against `--snapshot`, refuses pre-loaded `nvidia` without `--allow-loaded-nvidia`, and fails
+     closed (`ok=false`, non-zero exit, preserved `0600` `.failed-restore-evidence.json`, no verified receipt) if
+     driver restoration fails or is missing.
+   - Auto-generates a private headless Vulkan ICD (`vk_egl_icd.json` with `libEGL_nvidia.so.0` and
+     `api_version: "1.4.351"`) when `--vk-dir` (or `<driver_dir>/../vk*`) is present, and creates missing
+     `/dev/nvidiactl`, `/dev/nvidia0`, `/dev/nvidia-modeset`, and `/dev/nvidia-uvm` device nodes under `--temp-driver`.
+   - Runs `memtest_vulkan` inside a dedicated PTY process group with multi-GPU `Bus=0xBB:DD` target selection and
+     post-run BDF/UUID/capacity identity reconciliation (refusing conflicting or unattributed multi-GPU evidence),
+     stopping cleanly on `Standard 5-minute test PASSed!` or `--duration` timeout via `Ctrl+C` (`0x03`) -> 2s grace
+     -> `os.killpg(pgid, SIGTERM)` -> 3s grace -> `SIGKILL`.
+   - Keeps application pass status separate from `device_health` (target-attributed kernel Xids, volatile uncorrectable
+     ECC, and remapped rows), saves a card-bound private (`0600`) receipt (`--save-receipt`), and emits a structured
+     IFTTT Next-Step verdict:
+     - `UNLOCK_READY_RETEST_80GB`: clean verified 64 GiB baseline with affirmative CMP 170HX device evidence (`DevId=0x20C2` or corroborated unlockable snapshot) plus complete post-test `nvidia-smi -q` and confirmed `dmesg` telemetry; proceed to 80 GiB / native A100 unlock and re-test on 80 GiB.
+     - `VERIFIED_CLEAN_80GB`: clean verified 80 GiB pass with 0 errors, confirmed pass banner, post-test `nvidia-smi -q` telemetry, and confirmed kernel `dmesg` Xid coverage. Non-`--temp-driver` runs require a durable `gpu_uuid` match before attaching `card_identity.die_id_sha256` from `--snapshot` (otherwise the snapshot is labeled separately in `snapshot_context` as uncorroborated).
+     - `RESET_TO_ACTIVATE_HW_REMAP`: clean pass with GA100 Hardware Row Remapper `Pending: Yes` (correctable or uncorrectable) or target `Xid 63`; reset or cold-boot the GPU once so the on-die spare row activates, then re-run to confirm `Pending: No`.
+     - `DEVICE_HEALTH_FAULT`: serious device fault recorded during the run (fatal target Xid such as Xid 79/48/94/95, or volatile uncorrectable ECC > 0); clearance withheld even if application output passed.
+     - `CAPACITY_UNVERIFIED`: clean pass where active VRAM capacity could not be verified from telemetry, workload header, snapshot topology, or `--vram-gib`; hardware-change and clearance recommendations withheld.
+     - `VERIFIED_CLEAN`: clean pass on verified non-80 GiB geometry where 64->80 GiB CMP unlock does not apply (e.g. 40 GiB A100, 48 GiB 10 GB CMP, or a 64 GiB card already at its non-defective FBP ceiling) with healthy device telemetry.
+     - `HEALTH_EVIDENCE_INCOMPLETE`: application test passed, but affirmative `nvidia-smi -q` device-health telemetry or an unbroken kernel `dmesg` capture window is missing/incomplete; production clearance withheld.
+     - `RESTORE_FAILED` / `WORKER_FAILED`: `--temp-driver` host driver restoration failed/unconfirmed or `memtest_vulkan` exited non-zero without a confirmed pass; diagnostic evidence preserved without marking success or writing a verified receipt, and preserved across receipt save/reopen.
+     - `RETIRE_64K_PAGES`: localized fault (`<= 512` x 64 KiB pages); retire pages in software or self-heal via native
+       A100 HW ECC + Row Remapper.
+     - `ITERATE_CAPTURE`: incomplete capture, missing pass banner, or failed `HBM_DIAG` mapping.
+     - `FBP_FUSE_LAST_RESORT`: exceeds 512-page limit, scattered faults, `remap_failure=Yes`, or target `Xid 64`; inspect
+       `cimp mem topo` before considering any FBP-disable fuse.
+3. **Read-only GA100 HBM stack topology decoder (`./cimp mem topo [SNAPSHOT | --snapshot SNAPSHOT]`):** delegates to
+   [`tools/mem/hbm_topo.py`](../tools/mem/hbm_topo.py). Maps `FBP_DISABLE`, `FBP_DEFECTIVE`, `FBPA_DISABLE`
+   (`FBP_R_820368`), `FBPA_DEFECTIVE`, `FBIO_DISABLE`, `FBIO_DEFECTIVE`, `ROP_L2_DISABLE`, and `ROP_L2_DEFECTIVE` onto
+   the 6 physical GA100 HBM2e stack sites (`Site 0..5`, 2 FBPs = 16 GiB per site, 12 FBPs = 96 GiB physical),
+   classifying each FBP and stack (`ACTIVE`, `DEFECTIVE`, `HARVESTED_UNLOCKABLE`, `PARTIAL_STACK`) with ASCII die
+   layout and `--json` output. Works from any `vfi_snap.py` JSON snapshot or explicit `--fbp-disable`/`--fbp-defective`
+   hex masks.
+
+```sh
+./cimp mem run --temp-driver --card <label> --snapshot cold.json --save-receipt hbm.json
+./cimp mem run --mock-log memtest.log --mock-nsmi nsmi.txt --mock-dmesg dmesg.log --json
+./cimp mem topo cold.json
+./cimp mem plan memtest.log --diag-log hbm_diag.log --vram-gib 80 --export-dir ./kit --gpu-uuid GPU-...
+./cimp mem compare before.json after.json
+./cimp mem diag-snippet
+```
+
+Offline replay supports `--mock-log`, `--mock-nsmi`, and `--mock-dmesg` together so saved runs can be re-evaluated
+deterministically without hardware access.
+
+### Stage 2 `[M]` HBM Overlay Hotkeys
+
+Inside `./cimp start` Stage 2 (or Stage 7), press `[M]` to open the HBM Memory Repair & Triage overlay:
+- `[R]` RunMemtest: prompts for `bench` (`--temp-driver`, requiring typed `TEMP DRIVER`), `local`, or `user@host`,
+  suspends curses to stream `cimp mem run`, auto-loads the saved `0600` receipt, and displays the color-coded IFTTT
+  Next-Step banner.
+- `[T]` Topo: decodes the active card snapshot (or prompted snapshot / `FBP_DIS/FBP_DEF` hex pair) into the read-only
+  6-stack GA100 HBM2e physical layout view.
+- `[L]` Log: load a `memtest_vulkan` or `cuda_memtest` log file for offline triage.
+- `[A]` Addr: add an explicit failing hexadecimal offset or range (`0x...` or `START..END`).
+- `[D]` Diag: attach one or more `HBM_DIAG` `dmesg` logs to map Vulkan buffer offsets to 64 KiB physical pages.
+- `[O]` Open: open a saved private (`0600`) card-bound memory receipt JSON.
+- `[W]` Save: atomically save the current card-bound triage report as a private (`0600`) receipt JSON.
+- `[B]` Base: load a baseline receipt for side-by-side before/after comparison (`cimp mem compare`).
+- `[S]` Snip: view the read-only `HBM_DIAG` kernel trace snippet (`cimp mem diag-snippet`).
+- `[G]` 64/80G: toggle visible VRAM geometry (`64` vs `80` GiB) for bounds checking and cost reporting.
+- `[P]` Phys: toggle whether explicit addresses/logs are already mapped physical HBM addresses (`--physical`).
+- `[E]` Export: export a fail-closed private (`0700`/`0600`) per-card GA100 retirement kit + rollback checklist.
+- `[C]` Clear: reset loaded logs, addresses, baseline, and overlay state.
+- `[Esc]`: close the HBM overlay and return to the active stage.
+
+### Stock CMP 170HX Software Page Retirement vs Native A100 Hardware Self-Healing
+
+- On stock CMP 170HX (`0x20C2`), `OPT_ECC_EN` and `OPT_ROW_REMAPPER_EN` are fused off, so even a single weak HBM cell
+  causes visible errors unless retired in software via `cimp mem` (64 KiB driver page retirement).
+- After full native A100 conversion (`0x20B5` + `col_ecc` + `col_row_remap` + A100 VBIOS + InfoROM `EEN/ECC/RRL`),
+  hardware SEC-DED ECC corrects single-bit errors live and the GA100 Hardware Row Remapper automatically logs repeated
+  weak rows into the InfoROM RRL table (`Xid 63`, `Pending: Yes`) and swaps them out for on-die physical spare rows
+  (up to 8 per bank across 640 banks) on the next GPU reset/cold boot, with zero driver patches, zero FBP fuse loss,
+  and full 80 GiB capacity intact.
+- Software page retirement via `cimp mem` is therefore intended for cards staying on CMP 170HX (no HW ECC or row
+  remapper) or cards whose HBM bank has exhausted all 8 hardware spare rows; native A100 conversion + `memtest_vulkan`
+  soak + 1 reset can permanently self-heal isolated weak rows in hardware.
+
+## pico
+
+`cimp pico` delegates to [`tools/cimp/cimp_pico.py`](../tools/cimp/cimp_pico.py) (`docs/PICO_FLASH.md`), providing
+end-to-end fresh-Pico firmware verification (`status`, `list`, `verify-uf2`), safe BOOTSEL flashing (`flash`, via
+`picotool load -v -x` or `RP2350` USB mass-storage fallback with live post-flash `v` banner verification),
+HTTPS release fetching (`fetch`), reproducible from-source builds (`build`), and patched `ga100vfi` host setup
+(`setup-host`). Also reachable from Stage 1 and Stage 4 in `./cimp start` via `[U]`.
+
+## a100
+
+`cimp a100` delegates to [`tools/cimp/cimp_a100.py`](../tools/cimp/cimp_a100.py), automating software-only conversion
+from a stock CMP 170HX 8 GB (`0x20C2`) to a native A100 80GB PCIe (`0x20B5`):
+
+- `cimp a100 fetch-kit`: download and SHA-256 verify the signed A100 ROM (`92.00.A0.00.03`), runtime OC payload,
+  `nvflashk-k4`, and `nvflash` into `~/.config/cimp/a100-kit` (TUI equivalent: Stage 2 `[D]`).
+- `cimp a100 remote-backup --snapshot cold.json [--card <label>]`: capture the card's stock CMP `.rom` and `.ifr` over
+  SSH on the bench and pull verified `0600` backups + die-ID-bound `manifest.json` locally (TUI equivalent: Stage 2 `[K]`).
+- `cimp a100 backup --bdf <BDF> [--snapshot cold.json]`: local-host SPI `.rom` + `.ifr` backup with SHA-256 manifest.
+- `cimp a100 preflight --bdf <BDF> [--snapshot cold.json]`: verify 128 GiB 64-bit MMIO, ReBAR, driverless `0x0302`
+  device class, ELF64 flasher, signed ROM, and die-ID-matched stock backups before flashing.
+- `cimp a100 flash-vbios --bdf <BDF> [--dry-run]`: re-run preflight + ROM verification, execute `--protectoff`, and
+  flash the signed A100 VBIOS via `nvflashk -6` (TUI equivalent: Stage 7 `[F]` when `10de:20b5` recovery mode is detected).
+- `cimp a100 patch-inforom --bdf <BDF> --enable-ecc` (or offline `--input`/`--output`): pure-Python ROM v1.2 InfoROM
+  parser/patcher synchronizing `IMG` PCI device ID (`0x20C2 -> 0x20B5`) and `EEN`/`ECC` with full readback verification
+  (also run by Stage 7 `[F]`).
+- `cimp a100 oc-payload --payload <bin> [--spi-rom <rom>]`: inspect a `0x55AA` runtime OC payload against the signed SPI
+  ROM and emit the `modprobe` snippet.
+- `cimp a100 verify-live [--bdf <BDF>] [--gib 75] [--patterns 4]`: verify a converted native A100 80GB PCIe under
+  unmodified `nvidia-open` with `128 GiB` BAR1, PCIe Gen4, SM count, Xid checks, and a 300 GiB HBM2e ECC sweep.
+
+## media
+
+`cimp media test` runs in-app GA100 hardware verification for unlocked media engines and HBM2e ECC:
+
+```sh
+./cimp media test --card <label> --groups all --host root@gpu-host
+./cimp media test --card <label> --groups nvdec,nvjpg_ofa,ecc --temp-driver --snapshot postburn.json
+```
+
+- Exercises real hardware NVDEC (up to 5 concurrent decode streams across `h264`/`hevc`/`vp9`), NVJPG JPEG decode, OFA
+  optical flow (`--skip-ofa` optional), and a multi-pattern HBM2e ECC sweep (`--ecc-gib`, `--ecc-patterns`).
+- Writes private (`0600`) card-bound JSON receipts (`--save-receipt`) and supports `--local`, `--host`, `--mock-json`
+  offline replay, and bench `--temp-driver` mode (cold-boot `DSOV=1` / `EN_SW=0` temporary `nvidia`/`nvidia-uvm` load
+  with automatic `pci-stub` restoration).
+- Reachable inside `./cimp start` Stage 7 via `[T]` TestMedia (requiring typed `TEMP DRIVER` on a `pci-stub` bench) and
+  offered immediately after a `rc=7`/`rc=8` verify via `[Y] TestNow` / `[N] Later` before acknowledging with `[K]`
+  (`MEDIA OK <label>`).
+
+## support-bundle
+
+`cimp support-bundle` exports an atomic private (`0600`) redacted `.tar.gz` diagnostic archive with zero MAC addresses,
+IP addresses, GPU serial numbers, hostnames, die IDs, or private keys:
+
+```sh
+./cimp support-bundle [--out ./cimp-support.tar.gz] [--logs DIR] [--max-logs 20] [--json]
+```
+
+Use it to share sanitized profile metadata, burnstate status, and recent scrubbed logs when filing an issue or asking
+for review.
 
 ## start (All-in-One Single-Screen Terminal UI)
 
 `cimp start` (alias `cimp ui`) opens a single-screen 7-stage terminal console (`curses`, standard library Python only)
-built on top of the repo-ext burner core (core arm-checked and partial-burn verified on silicon; opt-in MIG/media
-tier; only a person at an interactive terminal can run burns, and `cimp hunt` never burns, `NO_ON_HOLD=1`).
+built on top of the guarded burner core (verified end-to-end on silicon across Green, Yellow, and Red native A100 tiers;
+only a person at an interactive terminal can run burns, and `cimp hunt` never burns, `NO_ON_HOLD=1`).
 
 ### Launching, flags, terminal size, and navigation
 
@@ -760,32 +930,36 @@ tier; only a person at an interactive terminal can run burns, and `cimp hunt` ne
   cleanly); **`80x24`** is the hard minimum. Below 100 columns the right-hand preview and brief panes are omitted; use
   `--summary` on smaller or non-interactive terminals.
 - **Navigation:** `[Backspace]` steps back one stage; `[1]`..`[7]` jumps directly to a stage (except in Stage 4, where
-  `[1]`..`[5]` pick hunt presets and direct jumps to Stage 6 or 7 are blocked); `[?]` opens the interactive help
+  `[1]`..`[6]` pick hunt presets and direct jumps to Stage 6 or 7 are blocked); `[?]` opens the interactive help
   overlay with keys, typed confirmation words, and file paths; `Up`/`Down` move cursors or scroll briefs; `[Q]` quits.
 - **Typed confirmation words:** type the exact word prompted (typing anything else, pressing Esc, or pressing empty
   Enter cancels without changing bench state, except at `GO <row>` where typos re-prompt cleanly and `STOP` / `ABORT`
   / Ctrl-C aborts cleanly between rows). Inside `vfi_burn`, per-row `GO <row>` accepts case-insensitive spacing (for
   example `go 251` or `GO  251`), while **all other safety prompts** (`BURN`, `ABANDON`, `SUSPECT`, `REBIND`,
   `REPLAN`, `INIT BENCH`, `REANCHOR`, `REPLACE NICS`, `MEDIA OK`, `ACCEPT UNTESTED`, `I RAN THE SWEEP`, `POWERON`, `UPDATE`, `HUNT`,
-  `DISCARD HOLD`, `ARM-CHECK`, `CYCLE`, `QUIT`) are matched
+  `DISCARD HOLD`, `ARM-CHECK`, `BURN ALL`, `TEMP DRIVER`, `A100`, `OVERRIDE`, `CYCLE`, `QUIT`) are matched
   **exact and unstripped uppercase** (no leading or trailing spaces), except Stage 3 `SYNC` / `SKIP` and the `[Q]`
   running-hunt `D` / `S` / `C` choice, which are **case-insensitive**. The interactive `[?]` help overlay lists the
-  active TUI confirmation words (`POWERON`, `SYS_PIPE/...`, `UPDATE`, `SYNC` / `SKIP`, `HUNT`, `DISCARD HOLD`,
-  `ARM-CHECK`, `BURN <n>`, `GO <row>`, `CYCLE`, `ABANDON <label>`, `SUSPECT`, `MEDIA OK <label>`,
-  `QUIT`):
+  active TUI confirmation words (`POWERON`, `SYS_PIPE/...`, `A100`, `OVERRIDE`, `UPDATE`, `SYNC` / `SKIP`, `HUNT`,
+  `DISCARD HOLD`, `ARM-CHECK`, `BURN ALL`, `BURN <n>`, `GO <row>`, `TEMP DRIVER`, `CYCLE`, `ABANDON <label>`,
+  `SUSPECT`, `MEDIA OK <label>`, `QUIT`):
 
 | Confirmation word | Case rule | Where prompted | Plain-English meaning |
 |---|---|---|---|
 | `POWERON` | Exact uppercase | Stage 1 `[P]` | Send IPMI chassis power ON to boot the bench. |
 | `SYS_PIPE` / `NVDEC` / `NVJPG_OFA` | Exact unstripped uppercase | `cimp plan --interactive` only (the TUI Stage 2 `[Space]` / `[Y]` need no typed word) | Confirm opting into an extended group on the CLI planner. |
+| `A100` | Exact unstripped uppercase | Stage 2 `[R]` (when Red is already unlocked) | Select pending items from the Red A100 conversion preset (skipping fuses already at target or ineligible on silicon). |
+| `OVERRIDE` | Exact unstripped uppercase | Stage 2 `[Space]` (on a group already at target) | Override the already-at-target guard if you deliberately need to re-select a fuse group. |
 | `UPDATE` | Exact unstripped uppercase | Stage 2 `[Enter]` | Confirm updating the registered card's profile identity (`gpc` / `smc`) when the loaded snapshot differs (backs up any existing plan file first; not prompted when Stage 7 `[U]` directly loads a verified partial post-burn snapshot). |
 | `SYNC` / `SKIP` | Case-insensitive | Stage 3 `[Enter]` (when unsynced) | `SYNC` locks and copies the plan and cold snapshot to the bench with SHA-256 verification before entering Stage 4; `SKIP` opens Stage 4 view-only without syncing (hunting stays refused until you press `[S]` in Stage 3). |
 | `HUNT` | Exact uppercase | Stage 4 `[G]` | Launch the selected goldilocks hunt (`NO_ON_HOLD=1`, never burns). |
 | `DISCARD HOLD` | Exact uppercase | Stage 1 `[P]`, Stage 4 `[G]`, Stage 7 `[C]` (active hold) | Explicitly drop the currently held goldilocks frame to power on, launch a new hunt, or cold-cycle the bench. |
 | `ARM-CHECK` | Exact uppercase | Stage 5 `[A]` | Run non-destructive volatile arming on the bench (`vfi_burn.py arm-check`); writes no fuses, but uses up the held window and requires a cold cycle afterward. |
-| `BURN <n>` | Exact uppercase | Stage 6 `[B]` / `[X]` or `cimp burn run` | Confirm starting the fuse burn of `<n>` records (where `<n>` is the record count printed on screen). |
+| `BURN ALL` | Exact unstripped uppercase | Stage 6 `[A]` BurnAll (Green Core plans only) | Confirm continuous Green Core burn without per-row `GO <row>` prompts (still requires one `BURN <n>` inside `vfi_burn`; refused for Yellow, Red, or column-write plans). |
+| `BURN <n>` | Exact uppercase | Stage 6 `[B]` / `[A]` / `[X]` or `cimp burn run` | Confirm starting the fuse burn of `<n>` records (where `<n>` is the record count printed on screen). |
 | `GO <row>` | Case-insensitive spacing (`go <row>` / `GO  <row>`) | Stage 6 `[B]` / `[X]` or `cimp burn run --step` | Confirm programming the single fuse row `<row>` printed on screen (the actual fuse row number, for example `GO 251`, not the 1-based list index; typos re-prompt, `STOP`/`ABORT` stops cleanly). |
-| `NO-STEP` | Exact unstripped uppercase | CLI `cimp burn run --no-step` only (owner-only; core Green only; never in TUI) | Confirm skipping per-row `GO <row>` prompts so all remaining rows program back-to-back after `BURN <n>`. Forbidden for extended plans. |
+| `NO-STEP` | Exact unstripped uppercase | CLI `cimp burn run --no-step` (owner-only; Green Core only; TUI uses Stage 6 `[A]` `BURN ALL` instead) | Confirm skipping per-row `GO <row>` prompts so all remaining Green Core rows program back-to-back after `BURN <n>`. Forbidden for Yellow, Red, or column-write plans. |
+| `TEMP DRIVER` | Exact unstripped uppercase | Stage 7 `[T]` TestMedia or Stage 2/7 `[M]` -> `[R]` RunMemtest on bench | Confirm cold-boot (`DSOV=1`, `EN_SW=0`) temporary `nvidia`/`nvidia-uvm` load on a `pci-stub` bench with automatic `pci-stub` restoration on exit. |
 | `COMPLETE-PARTIAL` | Exact unstripped uppercase | CLI `cimp burn run --complete-partial` only (owner-only; never in TUI) | Confirm programming remaining 1 bits into a half-programmed fuse row (unproven on a card; requires locally verified `--partial-journal`). |
 | `CYCLE` | Exact uppercase | Stage 7 `[C]` or `cimp cycle` | Confirm a cold power-off and power-on via `cycle.sh` (`45s` post-burn `offwait` floor), verifying `boot_id` changed before clearing `armed_boot_id` in `bench-burnstate.json` while preserving `verify_required`, `suspect`, `replan_required`, and `media_functional_owed`. Refused when `partial_pending` is active. |
 | `FORCE CYCLE PARTIAL <card>` | Exact unstripped uppercase `FORCE CYCLE PARTIAL ` + card label | Stage 7 `[C]` or `cimp cycle` when `partial_pending` is active (owner-only; interactive TTY; `--yes` refused) | Explicit owner override to cold power-cycle while a half-taken / partial fuse row is pending (cold boot permanently applies the partial record); logs `force_cycle_partial` to `burnstate-journal.jsonl` and clears `partial_pending` only once `boot_id` changes. |
@@ -805,7 +979,8 @@ tier; only a person at an interactive terminal can run burns, and `cimp hunt` ne
 
 1. **Stage 1: Welcome & bench check**
    - Keys: `[T]` run read-only bench checks (`config --test`), `[F]` MAC-pinned DHCP lookup (`bench_mac` +
-     `HostKeyAlias`, always `StrictHostKeyChecking=yes`), `[P]` send IPMI power ON (requires typed `POWERON`, or
+     `HostKeyAlias`, always `StrictHostKeyChecking=yes`), `[U]` open the Pico firmware verify/flash overlay (`cimp pico`),
+     `[W]` check the repo for newer CiMP builds and optionally pull via `git pull --ff-only`, `[P]` send IPMI power ON (requires typed `POWERON`, or
      `DISCARD HOLD` if a hold is active), `[R]` capture a standard cold 512-row snapshot (`vfi_snap.py --rows`, core
      Green default without `--ext`; a fresh post-abandon cold `DSOV=1` capture on a new boot clears `replan_required`
      even if 0 rows changed), `[E]` capture an extended cold 512-row snapshot (`vfi_snap.py --rows --ext` with all 12
@@ -840,9 +1015,13 @@ tier; only a person at an interactive terminal can run burns, and `cimp hunt` ne
        validated like any other sweep file. If a valid record already exists there it is reused (its masks apply).
        Agents never select Yellow groups for the owner.
      - **Red Opt-in (unlocked via `[R]`)**: Speed Selects (`speed_select`), 4-SM RECONFIG (`reconfig`), FP64/ECC/Row-Remap one-shot columns (`col_fp64`, `col_ecc`, `col_row_remap`), NVLink (`nvlink`), OpenGL (`col_opengl`), and final-step A100 PCIe DevID (`a100_devid`). **Red Locked**: A100 `MAGIC_D` (`a100_magic`).
-   - Keys: `[Up/Down]` move cursor, `[Space]` toggle a Green group (or inspect Red details), `[A]` select Core 3 Green
-     groups, `[Y]` turn on all three Yellow groups (Green-complete card, `--ext` read), `[M]` open the interactive HBM Memory Repair & Triage overlay (`cimp mem`), `[Backspace]` back to Stage 1,
-     `[Enter]` save the checked plan locally and advance to Stage 3.
+   - Keys: `[Up/Down]` move cursor, `[Space]` toggle a Green/Yellow/unlocked-Red group (already-at-target groups prompt
+     `OVERRIDE`), `[A]` select Core 3 Green groups, `[Y]` turn on all three Yellow groups (Green-complete card, `--ext`
+     read), `[R]` unlock the Red tier after Green completes (press `[R]` again and type `A100` to select pending Red A100
+     conversion groups), `[X]` open the Advanced Options drawer for CLI overrides (for example `--devid-target`), `[D]` Kit (fetch and SHA-256 verify the A100 kit via `cimp a100 fetch-kit`, shown when Red is unlocked), `[K]` Backup
+     (back up stock CMP VBIOS + InfoROM over SSH via `cimp a100 remote-backup`, shown when Red is unlocked), `[M]` open the interactive HBM
+     Memory Repair & Triage overlay (`cimp mem`), `[Backspace]` back to Stage 1, `[Enter]` save the checked plan locally
+     and advance to Stage 3.
    - Pressing `[Enter]` saves a backup of any existing plan file before updating it, and asks for confirmation before
      changing a registered card's identity.
 3. **Stage 3: Plan lock, required bench sync & pre-hunt brief**
@@ -855,8 +1034,11 @@ tier; only a person at an interactive terminal can run burns, and `cimp hunt` ne
    - Writes mode-0600 `verify-brief-<card>-prehunt.txt` and `.json` (zero die IDs, home paths and IPs scrubbed) for
      review by the person at the bench and/or a second reviewer (human or LLM) before glitching.
 4. **Stage 4: Live Goldilocks auto-hunt dashboard**
-   - Keys: `[1]`..`[5]` select a preset (`1` slow single-dip, `2` community train ladder, `3` init-phase release-edge,
-     `4` push3 overlap edge, `5` read-only attach/watch), `[G]` launch the selected hunt (requires typed `HUNT`, or
+   - Keys: `[1]`..`[6]` select a preset (`1` Adaptive Turbo: Thompson 3D + Slow + Push3, `2` Slow Single-Dip `375 mV`,
+     `3` Community Train `400..350 mV`, `4` Init-Phase Scan `s1 -47..-97`, `5` Push3 Overlap `381 mV`, `6` Watch Active
+     Run read-only dashboard), `[A]` cycle Adaptive Turbo SubMode (`turbo`, `trough`, `fast3d`, `slow`, `overlap`),
+     `[X]` open the Advanced Options drawer (`fast-shot`, `--on-poison continue`, `POISON_RESET`, shot cap), `[U]` open
+     the PicoFW verify/flash overlay (`cimp pico`), `[G]` launch the selected hunt (requires typed `HUNT`, or
      `DISCARD HOLD` if a hold is already active), `[T]` toggle `PROBE-OFF` (default) vs `PROBE-ON / TRACE` (calibration
      only), `[O]` toggle opt-in live temperature (off by default, never polled while shooting, automatically turns OFF
      when entering `HOLD`, and refused while a `HOLD` is up or while the controller is armed because it takes
@@ -882,7 +1064,9 @@ tier; only a person at an interactive terminal can run burns, and `cimp hunt` ne
      controller and **USES UP THE HOLD** (recording `bench-burnstate.json`). Stage 6 stays locked after `[A]` until you
      run a `boot_id`-confirmed cold power cycle (Stage 7 `[C]`) and hunt a new hold.
 6. **Stage 6: Interactive terminal burn**
-   - Keys: `[B]` launch full step-by-step interactive burn (`cimp burn run --step`), `[X]` burn only the next record
+   - Keys: `[B]` launch full step-by-step interactive burn (`cimp burn run --step`), `[A]` BurnAll continuous Green Core
+     burn (Green Core plans only; requires typed `BURN ALL`, then a single `BURN <n>` inside `vfi_burn` without per-row
+     `GO <row>` prompts; explicitly refused for Yellow, Red, or column-write plans), `[X]` burn only the next record
      (`--test-row-only`; burning the remaining rows afterward requires a cold cycle and a new hold), `[Enter]` move to
      Stage 7, `[5]`/`[Backspace]` back to Stage 5.
    - Flushes queued terminal input, suspends curses, and hands the real TTY directly to `cimp burn run --step`
@@ -957,6 +1141,12 @@ tier; only a person at an interactive terminal can run burns, and `cimp hunt` ne
      faulted burn with `rc` other than `0`, `2`, or `6`, including `3`, `255`, signals, `"pending"`, or `"unknown"`, or
      when an owed verify is abandoned via `ABANDON`) by typing exact unstripped `SUSPECT` (logged to
      `burnstate-journal.jsonl`).
+   - `[F]` FlashA100 (shown when `10de:20b5` recovery mode is detected after burning `a100_devid`): runs A100 preflight,
+     flashes the signed A100 VBIOS (`nvflashk -6`), and patches InfoROM (`IMG` PCI device ID + `EEN`/`ECC`) with full
+     readback verification; follow with `[C]` ColdCycle and `[V]` Verify.
+   - `[T]` TestMedia (CLI equivalent `cimp media test`): run in-app GA100 NVDEC / NVJPG / OFA decode and HBM2e ECC sweep
+     tests (saving a `0600` receipt; also offered right after verify via `[Y] TestNow` / `[N] Later`; requires typed
+     `TEMP DRIVER` when temporarily loading `nvidia` on a cold-boot `pci-stub` bench).
    - `[K]` (owner-only; CLI equivalent `cimp burnstate ack-media --card <label>`) acknowledge a persisted
      `media_functional_owed` record (persisted when cold verify returns `rc 7` or `rc 8`) after bench functional NVDEC /
      NVJPG / OFA decode tests pass, by typing exact unstripped `MEDIA OK <label>` (logged to `burnstate-journal.jsonl`).
@@ -970,10 +1160,11 @@ tier; only a person at an interactive terminal can run burns, and `cimp hunt` ne
 
 Ask the bench owner for the card's hunt history or existing hunt plan before choosing a Stage 4 mode:
 
-- **Stock card (`SM now=70`):** try `[2]` (`train`, capped at 100 to 200 shots) first, then follow the search order in
-  [`docs/SWEET_SPOT.md`](SWEET_SPOT.md) (`readmap`, `[3]` `init`, `[1]` `slow`, and `[4]` push3 `overlap`).
-- **Already-burned card (`SM now > 70`, for example remaining rows or GEN23):** use `[1]` (`slow` single-dip) or pass a
-  tuned custom hunt plan via `--hunt-plan`.
+- **Stock card (`SM now=70`):** try `[1]` (`adaptive` Turbo; press `[A]` for submodes `turbo`/`trough`/`fast3d`/`slow`/`overlap`)
+  or `[3]` (`train`, capped at 100 to 200 shots) first, then follow the search order in
+  [`docs/SWEET_SPOT.md`](SWEET_SPOT.md) (`readmap`, `[4]` `init`, `[2]` `slow`, and `[5]` push3 `overlap`).
+- **Already-burned card (`SM now > 70`, for example remaining rows or GEN23):** use `[1]` (`adaptive`) or `[2]` (`slow`
+  single-dip), or pass a tuned custom hunt plan via `--hunt-plan`.
 - **Custom `--hunt-plan` example:**
 
   ```sh
@@ -1012,7 +1203,7 @@ Ask the bench owner for the card's hunt history or existing hunt plan before cho
   pressing Esc, empty Enter, or any other text cancels so stray keypresses cannot abort a hunt.
 - If you detach or exit via Ctrl-C while a hunt is running, the hunt keeps running in the background and holds the
   controller bench lock. Stop it cleanly with `touch <run_dir>/STOP` (never delete the lock file), or monitor it with
-  `./cimp watch` or Stage 4 mode `[5]` Attach.
+  `./cimp watch` or Stage 4 mode `[6]` Watch.
 - During Stage 6 (`cimp burn run --step`), Ctrl-C goes directly to `vfi_burn`'s Guard to stop cleanly between rows.
   During Stage 7 `[C]` (`cycle.sh`), do **not** press Ctrl-C while the bench is power-cycling.
 
@@ -1029,3 +1220,53 @@ export CIMP_BENCH_HOST=bench.example.lan CIMP_WOL_MAC=00:00:5e:dd:ee:ff CIMP_LOG
 
 The stop rules in `docs/AUTONOMOUS_AGENT.md` apply unchanged: stop and report on any hold, latch or outcome you do not
 know, and leave every burn decision to people.
+
+## Reboot observer
+
+Run `./cimp observe --logs ./hunt-logs --model MODEL_ID` (or omit `--logs` when `--profile` or your default profile configures `log_dir`) on the machine holding the logs. The server binds to `127.0.0.1` loopback by default (override with `--host` only if needed; for remote viewing prefer `ssh -N -L 8766:localhost:8766 WORKSTATION` and open `http://localhost:8766`). The server follows completed log lines in one run directory or its immediate children. Use `--run-prefix` to select a campaign. When both exist, the controller's nonempty `boot-NN.out` takes precedence over its runner log. The launcher writes each controller line as it arrives, so a shutdown request appears while the OS is coming back. Older launchers publish this file at the end of each attempt.
+
+A shutdown request, a BMC off confirmation, and a changed OS boot ID are distinct observations. The first attempt establishes a baseline. ID comparisons require consecutive attempts within one run. Request-to-power-on timing ends at the first power-on command in the same open cycle. The observer uses the controller's monotonic samples when present. Legacy logs contain only time of day, so the observer reports forward intervals shorter than 12 hours, including midnight crossings. A missing or reversed monotonic sample leaves the interval unknown. Select a source to see the clock used and the supporting line numbers.
+
+**Why the launcher cycled** counts the reasons recorded at the time of each request. It distinguishes an explicit force option, a caller or plan setting, the launcher's subsequent-boot policy, and a preflight decision. Older attempts show **Reason unrecorded** unless an explicit preflight message precedes the request. Filter by missing reason, missing SSH response, or measured timing to inspect an attempt.
+
+**SSH readiness** means the launcher received its first successful uptime response over SSH. New logs use whole seconds from the controller's monotonic clock to measure shutdown request to SSH response and, where available, power-on to SSH response. A manual power button has no controller-side power-on timestamp. Legacy uptime lines establish that SSH answered. Their numbers are the bench's own uptime, so the observer leaves elapsed time blank. The readiness signal measures OS reachability. Device readiness has its own checks.
+
+**Run model review** sends aggregate measurements to an OpenAI-compatible loopback endpoint (default `http://localhost:8002/v1`). When requests are present, the report opens with recorded causes and SSH coverage. The model then selects additional evidence sentences and the browser displays those edits as they arrive. Completed revisions are written privately under the operator's XDG state directory, or the campaign directory set with `--reports`. An interrupted review leaves the last completed revision available. The observer reads local log files and has no bench connection. `--json` works without a model or a server.
+
+
+## Build Number & Repo Update Checker (`./cimp version`, `./cimp update`)
+
+The CiMP terminal UI (`./cimp start`) displays the local version, build number (git commit count), and short
+commit SHA in the top-right corner of the header bar (for example `v2.2.0 b249 (abc1234)`). On startup, it runs
+a non-blocking background check against the configured git remote (or the public GitHub repository if no remote
+is configured).
+
+- If a newer commit exists on the tracked branch and the working tree is clean, the top-right badge highlights
+  `[UPD->sha]` and Stage 1 prompts once asking if you want to pull via `git pull --ff-only` (never touching
+  `~/.config/cimp/` profiles or burnstate, verifying all 18 frozen core SHA-256 pins on the fetched commit BEFORE advancing HEAD, holding exclusive repo/bench locks, and exiting the TUI cleanly on update so you restart on the new build).
+- Press **`[W]`** from Stage 1 anytime to check for updates or pull on demand.
+- Set `CIMP_NO_UPDATE_CHECK=1` to disable the startup network check completely.
+
+CLI equivalents:
+
+```sh
+./cimp --version                  # print version + build number + short SHA
+./cimp version --check [--json]   # compare local build against remote repo HEAD
+./cimp update [--check] [--yes]   # check and interactively run git pull --ff-only
+```
+
+### Bypassing updates & manual core updates
+
+- **Skipping an update:** Updates are always optional. Press `Esc` or `Enter` on the startup prompt to keep
+  running your current build for the session, or set `CIMP_NO_UPDATE_CHECK=1` to disable startup checks.
+- **Reviewed frozen-core updates:** Because `./cimp update` verifies all 18 frozen core files (`tools/burn/*`,
+  `tools/fuseplan/*`, `tools/cardlock.py`, `tools/vfi_common.py`, `tools/vfi_snap.py`) against your currently
+  installed trusted hashes before advancing `HEAD`, any future release that intentionally changes one of those
+  pinned files will be refused by `./cimp update`. To install a reviewed core update manually, inspect the diff
+  and fast-forward with git:
+  ```sh
+  git fetch origin main
+  REVIEW_SHA=$(git rev-parse FETCH_HEAD)
+  git diff "HEAD..${REVIEW_SHA}" -- tools/burn/ tools/fuseplan/ tools/cardlock.py tools/vfi_common.py tools/vfi_snap.py tools/cimp/cimp_burn.py
+  git merge --ff-only "${REVIEW_SHA}"
+  ```

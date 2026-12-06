@@ -51,12 +51,15 @@ import argparse
 import collections
 import datetime as _dt
 import hashlib
-import json
+import json, math
 import os
 import re
 import shlex
+import shutil
 import subprocess
 import sys
+import tempfile
+import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 TOOLS = os.path.dirname(HERE)
@@ -227,7 +230,100 @@ def new_plan(a, phase, label, columns, on_poison, notes):
 
 def check_plan(plan, floor=None, pw_min=W):
     """[(where, step, reasons)] for every illegal step of a plan (warm-up included)."""
-    fl = plan.get("env", {}).get("FLOOR", 0) if floor is None else floor
+    def _strict_int(val):
+        if isinstance(val, bool):
+            return None
+        if isinstance(val, int):
+            return val
+        if isinstance(val, str) and re.fullmatch(r"[+-]?[0-9]+", val.strip()):
+            return int(val.strip())
+        return None
+
+    if not isinstance(plan, dict):
+        return [("plan", plan, ["plan must be a JSON object"])]
+    if "env" in plan and not isinstance(plan["env"], dict):
+        return [("env", plan["env"], ["plan env must be a JSON object"])]
+    raw_env = plan.get("env")
+    env_top = raw_env if isinstance(raw_env, dict) else {}
+    raw_fl = env_top.get("FLOOR", 0) if floor is None else floor
+    fl = _strict_int(raw_fl)
+    if fl is None:
+        return [("env", env_top, ["FLOOR %r is not an integer" % (raw_fl,)])]
+
+    if plan.get("phase") == "adaptive" and isinstance(plan.get("adaptive"), dict):
+        ac = plan["adaptive"]
+        errs = []
+        has_explicit_fl = (floor is not None) or ("FLOOR" in env_top)
+        if has_explicit_fl and not (280 <= fl <= 825):
+            errs.append("FLOOR %d outside absolute bench bounds [280..825]" % fl)
+        mode = ac.get("mode", "turbo")
+        if mode not in ("turbo", "trough", "fast3d", "slow", "overlap"):
+            errs.append("unknown adaptive mode %r" % (mode,))
+        min_v = _strict_int(ac.get("min_v"))
+        max_v = _strict_int(ac.get("max_v"))
+        budget = _strict_int(ac.get("budget"))
+        if min_v is None:
+            errs.append("min_v %r is not an integer" % (ac.get("min_v"),))
+        else:
+            if min_v < 280:
+                errs.append("min_v %d below absolute bench floor 280" % min_v)
+            if min_v < fl:
+                errs.append("min_v %d below FLOOR %d" % (min_v, fl))
+        if max_v is None:
+            errs.append("max_v %r is not an integer" % (ac.get("max_v"),))
+        elif min_v is not None and (max_v < min_v or max_v > 825):
+            errs.append("max_v %d out of [%d..825]" % (max_v, min_v))
+        if budget is None or not (1 <= budget <= 2000):
+            errs.append("budget %r out of [1..2000]" % (ac.get("budget"),))
+        env_p = plan.get("env", {}) if isinstance(plan.get("env"), dict) else {}
+        for k_lim, lo_lim, hi_lim in (
+            ("POISON_STREAK", 1, 100),
+            ("LOSTRUN", 1, 100),
+            ("STALLRUN", 1, 100),
+            ("SHOTCAP", 1, 2000),
+        ):
+            if k_lim in env_p:
+                val_lim = _strict_int(env_p[k_lim])
+                if val_lim is None:
+                    errs.append("%s %r is not an integer" % (k_lim, env_p[k_lim]))
+                elif not (lo_lim <= val_lim <= hi_lim):
+                    errs.append("%s %d out of [%d..%d]" % (k_lim, val_lim, lo_lim, hi_lim))
+        # Displayed per-boot cap, adaptive budget, and runner SHOTCAP MUST agree when present
+        disp_cap = None
+        if "max_shots_per_boot" in plan and plan["max_shots_per_boot"] is not None:
+            disp_cap = _strict_int(plan["max_shots_per_boot"])
+            if disp_cap is None or not (1 <= disp_cap <= 2000):
+                errs.append("max_shots_per_boot %r out of [1..2000]" % (plan["max_shots_per_boot"],))
+            elif budget is not None and disp_cap != budget:
+                errs.append("max_shots_per_boot %d disagrees with adaptive.budget %d" % (disp_cap, budget))
+        if "SHOTCAP" in env_p:
+            env_cap = _strict_int(env_p["SHOTCAP"])
+            if env_cap is not None and budget is not None and env_cap != budget:
+                errs.append("env.SHOTCAP %d disagrees with adaptive.budget %d" % (env_cap, budget))
+            if env_cap is not None and disp_cap is not None and env_cap != disp_cap:
+                errs.append("env.SHOTCAP %d disagrees with max_shots_per_boot %d" % (env_cap, disp_cap))
+        if "v_closed_mv" in ac and ac["v_closed_mv"] is not None:
+            vc = ac["v_closed_mv"]
+            if isinstance(vc, bool) or not isinstance(vc, (int, float)) or not math.isfinite(vc) or not (250 <= int(vc) <= 825):
+                errs.append("v_closed_mv %r out of [250..825]" % (vc,))
+        ws = ac.get("warm_start")
+        if isinstance(ws, dict):
+            ws_mode = str(ws.get("mode") or "")
+            ws_cls = str(ws.get("planner_class") or "")
+            if ws_cls == "TroughPlanner" and ws_mode and ws_mode != "trough":
+                errs.append("warm_start metadata conflict: mode=%r planner_class=%r" % (ws_mode, ws_cls))
+            elif ws_cls == "TurboPlanner" and ws_mode == "trough":
+                errs.append("warm_start metadata conflict: mode=%r planner_class=%r" % (ws_mode, ws_cls))
+            ws_shot = ws.get("shot") if isinstance(ws.get("shot"), dict) else (ws if ws.get("regime") else None)
+            if isinstance(ws_shot, dict):
+                try:
+                    import adaptive_sampler as _AS
+                    _clean_ws, ws_errs = _AS.validate_warm_shot_dict(ws_shot)
+                    if ws_errs:
+                        errs.extend("warm_start shot: " + e for e in ws_errs)
+                except ImportError:
+                    pass
+        return [("adaptive", ac, errs)] if errs else []
     ov = bool(plan.get("allow_overlap"))
     bad = []
     if plan.get("warmup"):
@@ -420,6 +516,24 @@ def cmd_check(a):
         with open(src) as f:
             src = f.read()
     obj = json.loads(src)
+    if isinstance(obj, dict) and (obj.get("phase") == "adaptive" or "adaptive" in obj):
+        kind, why_kind = plan_kind(obj)
+        if kind != "adaptive":
+            print("ILLEGAL adaptive plan: %s" % (why_kind or "invalid adaptive plan"))
+            return 1
+        bad = check_plan(obj, pw_min=a.pw_min)
+        for where, st, why in bad:
+            print("ILLEGAL %s %s: %s" % (where, st, "; ".join(why)))
+        ac = obj.get("adaptive") or {}
+        floor = a.floor if a.floor is not None else obj.get("env", {}).get("FLOOR", DEFAULT_FLOOR_MV)
+        if bad:
+            print("adaptive plan ILLEGAL (%d issue(s); mode=%s, %s..%s mV, floor %s mV)" % (
+                len(bad), ac.get("mode", "turbo"), ac.get("min_v"), ac.get("max_v"), floor))
+            return 1
+        print("adaptive plan LEGAL (mode=%s, %s..%s mV, floor %s mV, budget %s/boot, %s)" % (
+            ac.get("mode", "turbo"), ac.get("min_v"), ac.get("max_v"), floor, ac.get("budget"),
+            "push3: writes across the release allowed" if ac.get("allow_overlap", True) else "push2 release rule"))
+        return 0
     if isinstance(obj, dict):
         items = []
         if obj.get("warmup"):
@@ -1196,15 +1310,25 @@ def classify_boot(out, rc):
         if rc != 0:
             return "unknown", None, "unconfirmed hold: launcher exit %d, expected 0" % rc
         return "goldilocks", None, ""
+    m_ds0 = re.search(r"^POSSIBLE_DSOV0_HOLD.*$", out, re.M)
+    if m_ds0 or rc == 19 or "dsov0_unconfirmed" in out:
+        return "possible_dsov0_hold", None, (m_ds0.group(0) if m_ds0 else "POSSIBLE_DSOV0_HOLD (rc=%s)" % rc)
     m = re.search(r"^>>> STALL DSOV0 HELD.*$", out, re.M)
     if m:
         if rc != 15:
             return "unknown", None, "unconfirmed stall hold: launcher exit %d, expected 15" % rc
+        if "MISTIMED" in m.group(0):
+            return "partial", None, m.group(0)
         return ("goldilocks" if "goldilocks signature" in m.group(0) else "partial"), None, m.group(0)
     if re.search(r"^>>> PARTIAL HELD", out, re.M):
         if rc != 13:
             return "unknown", None, "unconfirmed partial hold: launcher exit %d, expected 13" % rc
         return "partial", None, ""
+    m_stop = re.search(r"^STOPPED(?::.*)?$", out, re.M)
+    if m_stop or rc == 17:
+        return "stopped", None, (m_stop.group(0) if m_stop else "STOPPED (rc=%s)" % rc)
+    if rc == 18:
+        return "unparked", None, "park skipped or unconfirmed after run (rc=18)"
     if re.search(r"MISTIMED at", out):
         return "mistimed", None, ""
     if re.search(r"CONTROLLER OFF|controller unreadable", out):
@@ -1221,20 +1345,519 @@ def classify_boot(out, rc):
             return "poison", int(m.group(1)), text
         if "lost" in low:
             return "lost", int(m.group(1)), text
-        if low.startswith("booting") or "gfw stalls in a row" in low:
+        if low.startswith(("booting", "gfw stall")) or "gfw stalls in a row" in low:
             return "stall", int(m.group(1)), text
         return "unknown", int(m.group(1)), text
+    if rc == 11:
+        m_st = re.search(
+            r"^STOP: unresolved GFW stall at step (\d+) shot \d+ \([^)]*\): (.*)$",
+            out, re.M,
+        )
+        if m_st:
+            return "stall", int(m_st.group(1)), m_st.group(2)
+    if rc == 3:
+        m_br = re.search(r"^(boot reuse: .*)$", out, re.M)
+        if m_br:
+            return "unknown", None, m_br.group(1)
     return "unknown", None, "bootrun exit %s" % rc
 
 
 # bootrun forwards these to the runner (RUNNER picks the file it copies and runs as root on the bench); they relax a
 # stop or change what runs, so only the plan may set them
-PLAN_ONLY_ENV = ("SHOOT_THROUGH_STALLS", "PARTIAL_CONTINUE", "SENT0_CONTINUE", "POISON_RESET", "CLASSIFY_WRITE", "RUNNER")
+PLAN_ONLY_ENV = ("SHOOT_THROUGH_STALLS", "PARTIAL_CONTINUE", "SENT0_CONTINUE", "POISON_RESET", "CLASSIFY_WRITE", "RUNNER", "FAST_SHOT", "EARLY_CLASSIFY", "RESTORE_POLL_MS", "RUN_SHOTS")
+# Limits the operator reviews (effective_limits): never inherited from the shell, so the plan value or the documented
+# default is what runs. The adaptive hand-off files and the verified die digest are set by this tool and bootrun only.
+LIMIT_ENV = ("FLOOR", "POISON_STREAK", "STALL_RESET_MAX", "VERIFIED_DIE_SHA256", "ADAPT_STATE_IN", "ADAPT_STATE_OUT", "ADAPT_WIN_OUT", "ADAPT_JSONL_OUT")
+DEFAULT_FLOOR_MV = 338        # bootrun.sh FLOOR default
+DEFAULT_ADAPT_MAX_V = 406     # adaptive_shots.py max_v default
+DEFAULT_POISON_STREAK = 4     # bootrun.sh / adaptive_shots.py POISON_STREAK default
+DEFAULT_STALL_RESET_MAX = 0   # in-boot stall PEX_RST disabled; kept for CLI/plan compatibility
+
+
+def plan_kind(plan):
+    """('adaptive' | 'steps', '') for a plan cmd_run executes, else (None, reason). Mixed or unknown formats are
+    refused, so the plan an operator reviews is the plan that runs."""
+    if not isinstance(plan, dict):
+        return None, "plan is not a JSON object"
+    ad = plan.get("adaptive")
+    is_ad_phase = plan.get("phase") == "adaptive"
+    cols = plan.get("columns")
+    has_steps = bool(plan.get("warmup")) or (
+        isinstance(cols, list) and any(isinstance(c, dict) and c.get("steps") for c in cols))
+    if is_ad_phase or ad is not None:
+        if not (is_ad_phase and isinstance(ad, dict) and ad):
+            return None, "ambiguous plan: phase=%r with adaptive block %s" % (
+                plan.get("phase"), "present" if ad is not None else "missing")
+        if has_steps:
+            return None, "ambiguous plan: an adaptive plan that also carries warm-up or column steps"
+        return "adaptive", ""
+    if not isinstance(cols, list):
+        return None, "unknown plan format (no adaptive block and no columns list)"
+    for ci, c in enumerate(cols):
+        if not isinstance(c, dict) or not isinstance(c.get("steps"), list):
+            return None, "column %d has no steps list" % ci
+    return "steps", ""
+
+
+def effective_limits(plan):
+    """The limits cmd_run and the runners will apply for this plan, defaults included. Shared by the TUI review and
+    the launcher. Keys: kind, error, min_v, max_v, allow_overlap, poison_streak, unverified."""
+    kind, why = plan_kind(plan)
+    out = {"kind": kind, "error": why, "min_v": None, "max_v": None, "allow_overlap": None,
+           "poison_streak": None, "unverified": []}
+    if kind is None:
+        return out
+    env = plan.get("env") if isinstance(plan.get("env"), dict) else {}
+    try:
+        floor = int(env.get("FLOOR", DEFAULT_FLOOR_MV))
+    except (TypeError, ValueError):
+        out["unverified"].append("env FLOOR")
+        return out
+    if kind == "adaptive":
+        ac = plan["adaptive"]
+        try:
+            out["min_v"] = max(floor, int(ac.get("min_v", floor)))
+            out["max_v"] = min(825, max(out["min_v"], int(ac.get("max_v", DEFAULT_ADAPT_MAX_V))))
+        except (TypeError, ValueError):
+            out["min_v"] = out["max_v"] = None
+            out["unverified"].append("adaptive voltage range")
+        out["allow_overlap"] = bool(ac.get("allow_overlap", True)) or ac.get("mode") == "overlap"
+        try:
+            out["poison_streak"] = int(env.get("POISON_STREAK", DEFAULT_POISON_STREAK))
+        except (TypeError, ValueError):
+            out["unverified"].append("env POISON_STREAK")
+        try:
+            out["stall_reset_max"] = int(env.get("STALL_RESET_MAX", DEFAULT_STALL_RESET_MAX))
+        except (TypeError, ValueError):
+            out["unverified"].append("env STALL_RESET_MAX")
+        caps = {}
+        for cname, raw_c in (
+            ("adaptive.budget", ac.get("budget")),
+            ("max_shots_per_boot", plan.get("max_shots_per_boot")),
+            ("env.SHOTCAP", env.get("SHOTCAP")),
+        ):
+            if raw_c is None:
+                continue
+            if isinstance(raw_c, bool):
+                out["error"] = "invalid %s %r" % (cname, raw_c)
+                return out
+            try:
+                ci = int(raw_c)
+            except (TypeError, ValueError):
+                out["error"] = "invalid %s %r" % (cname, raw_c)
+                return out
+            caps[cname] = ci
+        if caps and len(set(caps.values())) > 1:
+            out["error"] = "conflicting shot caps (%s)" % ", ".join("%s=%d" % kv for kv in caps.items())
+        elif caps:
+            out["shot_cap"] = next(iter(caps.values()))
+        return out
+    steps = ([plan["warmup"]] if plan.get("warmup") else []) + [st for c in plan["columns"] for st in c["steps"]]
+    vs = []
+    for st in steps:
+        try:
+            vs.append(int(st[0]))
+        except (TypeError, ValueError, IndexError, KeyError):
+            out["unverified"].append("step without a numeric dip voltage")
+            break
+    if vs and len(vs) == len(steps):
+        out["min_v"], out["max_v"] = min(vs), max(vs)
+    else:
+        out["unverified"].append("step voltages")
+    out["allow_overlap"] = bool(plan.get("allow_overlap", False))
+    out["unverified"].append("poison streak (the step runner has no recovered-poison limit)")
+    return out
+
+
+def cmd_adaptive(a):
+    if not (280 <= int(a.floor) <= 825):
+        raise SystemExit("goldilocks_hunt adaptive: --floor %d outside absolute bench bounds [280..825]" % int(a.floor))
+    min_v = max(int(a.floor), int(a.min_v))
+    max_v = min(825, max(min_v, int(a.max_v)))
+    want_die = (getattr(a, "die_id_sha256", "") or "").strip().lower()
+    warm_start = None
+    if a.warm_start and os.path.isfile(a.warm_start):
+        try:
+            with open(a.warm_start, encoding="utf-8") as fh:
+                wd = json.load(fh)
+            if isinstance(wd, dict):
+                saved_die = str(wd.get("die_id_sha256") or "").strip().lower()
+                if not want_die:
+                    print(
+                        "warning: ignoring warm-start %s (--die-id-sha256 required to verify die identity)"
+                        % a.warm_start,
+                        file=sys.stderr,
+                    )
+                elif saved_die != want_die:
+                    print(
+                        "warning: ignoring warm-start %s (die_id_sha256 mismatch: saved=%r want=%r)"
+                        % (a.warm_start, saved_die, want_die),
+                        file=sys.stderr,
+                    )
+                else:
+                    ws_shot = wd.get("shot") if isinstance(wd.get("shot"), dict) else dict(wd)
+                    warm_start = dict(ws_shot)
+                    for extra_k in ("d_card_mv", "trough_mv", "base_mv", "boot_temp_raw", "v_closed_mv"):
+                        if extra_k in wd and extra_k not in warm_start:
+                            warm_start[extra_k] = wd[extra_k]
+        except Exception as e:
+            print("warning: could not load warm-start %s: %s" % (a.warm_start, e), file=sys.stderr)
+    v_closed_mv = getattr(a, "v_closed", None)
+    if v_closed_mv is None and isinstance(warm_start, dict):
+        raw_vc = warm_start.get("v_closed_mv")
+        if isinstance(raw_vc, (int, float)) and not isinstance(raw_vc, bool) and math.isfinite(raw_vc):
+            v_closed_mv = int(raw_vc)
+    ac = {
+        "adaptive": True,
+        "mode": a.mode,
+        "min_v": min_v,
+        "max_v": max_v,
+        "seed_delay": int(a.seed_delay),
+        "seed_pw": int(a.seed_pw),
+        "budget": int(a.budget),
+        "allow_overlap": not bool(a.no_overlap),
+        "warm_start": warm_start,
+    }
+    if v_closed_mv is not None:
+        ac["v_closed_mv"] = int(v_closed_mv)
+    if want_die:
+        ac["die_id_sha256"] = want_die
+    if a.save_win:
+        ac["save_win"] = os.path.abspath(os.path.expanduser(a.save_win))
+    is_trough = (a.mode == "trough")
+    no_trace = bool(getattr(a, "no_trace", False))
+    trace_val = 0 if no_trace else (1 if a.trace else ("auto" if is_trough else 0))
+    restore_wait = float(a.restore_wait) if a.restore_wait is not None else (4.5 if is_trough else 3.5)
+    gfw_wait = float(a.gfw_wait) if a.gfw_wait is not None else 4.0
+    env = {
+        "FLOOR": int(a.floor),
+        "SHOTCAP": int(a.budget),
+        "POISON_RESET": 1,
+        "POISON_STREAK": int(a.poison_streak),
+        "STALL_RESET_MAX": min(8, max(0, int(getattr(a, "stall_reset_max", DEFAULT_STALL_RESET_MAX)))),
+        "RESTORE_WAIT": restore_wait,
+        "GFW_WAIT": gfw_wait,
+        "LOSTRUN": int(a.lostrun),
+        "SENT0_CONTINUE": 1,
+        "PARTIAL_CONTINUE": 1,
+        "TRACE": trace_val,
+    }
+    if a.shoot_through:
+        env["SHOOT_THROUGH_STALLS"] = 1
+        env["STALLRUN"] = int(a.stallrun)
+    if getattr(a, "fast_shot", False):
+        early_on = not bool(getattr(a, "no_early_classify", False))
+        poll_ms = max(5, min(100, int(getattr(a, "restore_poll_ms", 20))))
+        ac["fast_shot"] = True
+        ac["early_classify"] = early_on
+        env["FAST_SHOT"] = 1
+        env["EARLY_CLASSIFY"] = 1 if early_on else 0
+        env["RESTORE_POLL_MS"] = poll_ms
+    ws_tag = ""
+    if warm_start and isinstance(warm_start, dict) and warm_start.get("regime"):
+        ws_tag = ", warm=%s@%smV" % (warm_start.get("regime"), warm_start.get("v_dip_mv", "?"))
+    plan = {
+        "tool": "goldilocks_hunt",
+        "version": 1,
+        "phase": "adaptive",
+        "label": "adaptive %s (%d..%d mV, %d/boot%s)" % (a.mode, min_v, max_v, a.budget, ws_tag),
+        "created": _dt.datetime.now().isoformat(timespec="seconds"),
+        "max_shots_per_boot": int(a.budget),
+        "on_poison": "continue",
+        "allow_overlap": not bool(a.no_overlap),
+        "adaptive": ac,
+        "env": env,
+        "columns": [],
+        "notes": [
+            "Closed-loop Thompson sampling runs in-boot via tools/runner/adaptive_shots.py with "
+            "POISON_RESET=1 and cross-boot posterior state persistence.",
+        ],
+    }
+    bad = check_plan(plan, pw_min=a.pw_min)
+    if bad:
+        for where, st, why in bad:
+            print("ILLEGAL %s %s: %s" % (where, st, "; ".join(why)), file=sys.stderr)
+        return 2
+    text = json.dumps(plan, indent=1)
+    if a.out:
+        with open(a.out, "w", encoding="utf-8") as fh:
+            fh.write(text + "\n")
+    if a.json:
+        print(text)
+        return 0
+    print("PLAN adaptive: %s" % plan["label"])
+    print("  runner env: %s" % " ".join("%s=%s" % kv for kv in env.items()))
+    print("  modes: %s (overlap=%s%s)" % (a.mode, "auto on push3" if not a.no_overlap else "off", ws_tag))
+    return 0
+
+
+def _capture_boot(command, env, path):
+    """Publish complete controller lines as they arrive, then classify the finished output."""
+    with open(path, "w+", encoding="utf-8", buffering=1) as log:
+        with subprocess.Popen(command, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True) as proc:
+            for line in proc.stdout:
+                log.write(line)
+        log.seek(0)
+        return proc.returncode, log.read()
+
+
+def _parse_bootrun_staged_python(bootrun_path: str) -> tuple[list[tuple[str, str]], str]:
+    """Extract static staged Python transfers targeting $STAGE_DIR from a launcher script."""
+    try:
+        with open(bootrun_path, encoding="utf-8", errors="replace") as bfh:
+            raw = bfh.read()
+    except OSError as e:
+        return [], "cannot read bootrun script %s: %s" % (bootrun_path, e)
+    joined = re.sub(r"\\\n[ \t]*", " ", raw)
+    br_dir = os.path.dirname(os.path.abspath(bootrun_path))
+    var_map = {
+        "$HERE": br_dir,
+        "${HERE}": br_dir,
+        "$TOOLS": TOOLS,
+        "${TOOLS}": TOOLS,
+        "$RUNNER": os.path.join(TOOLS, "runner", "adaptive_shots.py"),
+        "${RUNNER}": os.path.join(TOOLS, "runner", "adaptive_shots.py"),
+    }
+
+    def _expand(tok: str) -> str:
+        out = tok
+        for k, v in var_map.items():
+            out = out.replace(k, v)
+        return out
+
+    staged: list[tuple[str, str]] = []
+    seen_dst: set[str] = set()
+    for line in joined.splitlines():
+        s = line.strip()
+        if not s or s.startswith("#") or "scp" not in s or "$STAGE_DIR" not in s:
+            continue
+        # Split compound shell commands on &&, ||, ;
+        for seg in re.split(r"&&|\|\||;", s):
+            seg = seg.strip()
+            if not seg or "scp" not in seg or "$STAGE_DIR" not in seg:
+                continue
+            try:
+                toks = shlex.split(seg)
+            except ValueError:
+                continue
+            if "scp" not in toks:
+                continue
+            idx = toks.index("scp")
+            args_scp = [t for t in toks[idx + 1:] if not t.startswith("-")]
+            if len(args_scp) < 2:
+                continue
+            dst_tok = args_scp[-1]
+            if "$STAGE_DIR" not in dst_tok or ":" not in dst_tok:
+                continue
+            remote_part = dst_tok.split(":", 1)[1]
+            dst_base = "" if remote_part.endswith("/") else os.path.basename(remote_part)
+            for src_tok in args_scp[:-1]:
+                if src_tok in ("$ADAPT_STATE_IN", "${ADAPT_STATE_IN}"):
+                    continue
+                exp_src = _expand(src_tok)
+                if "$" in exp_src:
+                    continue
+                dst_name = dst_base if (dst_base and len(args_scp) == 2) else os.path.basename(exp_src)
+                if not dst_name.endswith(".py"):
+                    continue
+                if dst_name not in seen_dst:
+                    seen_dst.add(dst_name)
+                    staged.append((exp_src, dst_name))
+    if not staged:
+        return [], "cannot establish staged Python runner inventory in %s" % bootrun_path
+    return staged, ""
+
+
+def _verify_trough_staged_inventory(bootrun_path: str) -> tuple[bool, str]:
+    """Device-free isolated staging check restricted to the exact canonical repo bootrun.sh (no symlinks/aliases)."""
+    canon_br = os.path.realpath(os.path.join(TOOLS, "runner", "bootrun.sh"))
+    try:
+        abs_br = os.path.abspath(bootrun_path)
+        got_br = os.path.realpath(bootrun_path)
+    except OSError as e:
+        return False, "cannot resolve bootrun script %s: %s" % (bootrun_path, e)
+    if os.path.islink(bootrun_path) or abs_br != canon_br or got_br != canon_br:
+        return False, "unknown or aliased launcher %s: staging inventory can only be verified for exact %s" % (bootrun_path, canon_br)
+    staged_files, err = _parse_bootrun_staged_python(canon_br)
+    if err:
+        return False, err
+    staged_names = {dst_name for _, dst_name in staged_files}
+    if "bisect_shots.py" not in staged_names and "adaptive_shots.py" not in staged_names:
+        return False, "staged inventory in %s lacks runner entrypoint" % bootrun_path
+    with tempfile.TemporaryDirectory(prefix="cimp-trough-stage-check-") as td:
+        for src_p, dst_name in staged_files:
+            if not os.path.isfile(src_p):
+                return False, "missing staged runner dependency %s" % src_p
+            shutil.copy2(src_p, os.path.join(td, dst_name))
+        p = subprocess.run(
+            [
+                sys.executable, "-I", "-c",
+                "import os, py_compile, sys; td = sys.argv[1]; sys.path.insert(0, td); "
+                "req = ('bisect_shots.py', 'adaptive_sampler.py', 'trough_hunter.py', 'fast_shot.py', 'park.py', 'preflight.py', 'vfi_snap.py', 'vfi_common.py', 'cardlock.py'); "
+                "missing = [f for f in req if not os.path.isfile(os.path.join(td, f))]; "
+                "assert not missing, f'missing staged files: {missing}'; "
+                "[py_compile.compile(os.path.join(td, f), doraise=True) for f in req]; "
+                "import adaptive_sampler, trough_hunter, cardlock; "
+                "p = adaptive_sampler.make_planner(mode='trough', min_v=338, max_v=450); "
+                "assert isinstance(p, trough_hunter.TroughPlanner)",
+                td,
+            ],
+            capture_output=True, text=True, timeout=10,
+        )
+        if p.returncode != 0:
+            return False, "isolated import check failed: %s" % (p.stderr or p.stdout).strip()[:160]
+    return True, "ok"
+
+
+def _run_adaptive(a, plan, bootrun, logdir, stop_file, env):
+    ac = dict(plan["adaptive"])
+    save_win = ac.pop("save_win", None)
+    runner_path = os.path.join(TOOLS, "runner", "adaptive_shots.py")
+    env["RUNNER"] = runner_path
+    state_file = os.path.join(logdir, "adaptive-state.json")
+    win_file = os.path.join(logdir, "adaptive-win.json")
+    jsonl_file = os.path.join(logdir, "adaptive.jsonl")
+    env["ADAPT_STATE_IN"] = state_file
+    env["ADAPT_STATE_OUT"] = state_file
+    env["ADAPT_WIN_OUT"] = win_file
+    env["ADAPT_JSONL_OUT"] = jsonl_file
+    env["SHOTCAP"] = str(int(ac["budget"]))
+    cfg_arg = json.dumps(ac, separators=(",", ":"), allow_nan=False)
+    print("RUN adaptive: %s, card %s, bootrun %s, logs %s%s" % (
+        plan.get("label"), a.card, bootrun, logdir, "" if a.execute else " (DRY RUN)"))
+    print("  runner env: %s RUNNER=%s NO_ON_HOLD=1" % (
+        " ".join("%s=%s" % kv for kv in plan.get("env", {}).items()), runner_path))
+    if not a.execute:
+        print("  boot 1: %s %s %s" % (shlex.quote(bootrun), a.card, shlex.quote(cfg_arg)))
+        print("DRY RUN: nothing was run. Add --execute to power-cycle the bench and run adaptive search.")
+        return 0
+    if str(ac.get("mode", "turbo")) == "trough":
+        ok_st, why_st = _verify_trough_staged_inventory(bootrun)
+        if not ok_st:
+            print("RUN: trough mode unavailable (staged inventory preflight failed: %s); nothing run" % why_st)
+            return 2
+        bootrun = os.path.realpath(os.path.join(TOOLS, "runner", "bootrun.sh"))
+    os.makedirs(logdir, exist_ok=True)
+    runlog = open(os.path.join(logdir, "run.log"), "a", encoding="utf-8")
+
+    def rl(line):
+        runlog.write(line + "\n")
+        runlog.flush()
+
+    rl("######## RUN adaptive: %s, card %s %s" % (
+        plan.get("label"), a.card, _dt.datetime.now().strftime("%Y-%m-%dT%H:%M:%S")))
+    explicit_force_cycle = (
+        bool(getattr(a, "force_cycle", False))
+        or str(env.get("NOCYCLE", "")).strip() == "0"
+    )
+    stop = None
+    boots = 0
+    while boots < a.max_boots:
+        if os.path.exists(stop_file):
+            stop = "STOP file %s present (left in place)" % stop_file
+            break
+        boots += 1
+        log = os.path.join(logdir, "boot-%02d.log" % boots)
+        env["BOOTRUN_LOG"] = log
+        # Reuse a clean GPU only on boot 1 unless forced to cycle; boot 2+ (including after budget exhaustion)
+        # MUST always power-cycle with NOCYCLE=0.
+        env["NOCYCLE"] = "auto" if (boots == 1 and not explicit_force_cycle) else "0"
+        if boots > 1:
+            env["CIMP_CYCLE_CAUSE"] = "followup_policy"
+        print("######## adaptive boot %d/%d (%s) %s" % (
+            boots, a.max_boots, ac.get("mode", "turbo"), _dt.datetime.now().strftime("%H:%M:%S")), flush=True)
+        rl("######## adaptive boot %d/%d (%s) %s" % (
+            boots, a.max_boots, ac.get("mode", "turbo"), _dt.datetime.now().strftime("%H:%M:%S")))
+        if os.path.exists(win_file):
+            try:
+                os.unlink(win_file)
+            except OSError:
+                pass
+        rc, out = _capture_boot(["bash", bootrun, a.card, cfg_arg], env, os.path.join(logdir, "boot-%02d.out" % boots))
+        for ln in out.splitlines():
+            if re.match(r"^(SHOT .*kind=(?!under)|ADAPT |ADAPTIVE |TIMING SUMMARY|TIPPED|RESULT|>>> |POSSIBLE_DSOV0_HOLD|HOLD|STOP|.*FAILED)", ln):
+                print("  " + ln[:220])
+            if re.match(r"^(ADAPTIVE |TIMING SUMMARY|TIPPED|RESULT|>>> |POSSIBLE_DSOV0_HOLD|HOLD|STOP|.*FAILED)", ln):
+                rl(ln[:300])
+        what, _idx, text = classify_boot(out, rc)
+        if what == "unknown" and rc == 0 and re.search(r"^sequence exhausted", out, re.M):
+            what = "done"
+        if what == "goldilocks":
+            want_die_save = str(ac.get("die_id_sha256") or "").strip().lower()
+            if save_win and want_die_save and os.path.isfile(win_file):
+                try:
+                    with open(win_file, encoding="utf-8") as src:
+                        win_obj = json.load(src)
+                    got_die = str((win_obj or {}).get("die_id_sha256") or "").strip().lower() if isinstance(win_obj, dict) else ""
+                    if isinstance(win_obj, dict) and win_obj.get("die_verified") is True and got_die == want_die_save:
+                        os.makedirs(os.path.dirname(save_win), mode=0o700, exist_ok=True)
+                        tmp = save_win + ".tmp.%d.%d" % (os.getpid(), int(time.time() * 1e6))
+                        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                        try:
+                            encoded_win = json.dumps(win_obj, sort_keys=True, allow_nan=False) + "\n"
+                            with os.fdopen(fd, "w", encoding="utf-8") as dst:
+                                dst.write(encoded_win)
+                            os.replace(tmp, save_win)
+                        except Exception:
+                            try:
+                                os.unlink(tmp)
+                            except OSError:
+                                pass
+                            raise
+                    else:
+                        print(
+                            "warning: not saving warm-start receipt (die_id_sha256 mismatch: got=%r want=%r)"
+                            % (got_die, want_die_save),
+                            file=sys.stderr,
+                        )
+                except (OSError, ValueError):
+                    pass
+            stop = "GOLDILOCKS HELD"
+            break
+        if what in ("done", "lost", "stall", "latch"):
+            print("RUN: adaptive boot %d ended (%s); continuing with saved Thompson state in next boot" % (boots, what), flush=True)
+            continue
+        if what == "poison":
+            if a.on_poison != "continue":
+                hint = "; pass --on-poison continue to cold-cycle into next boot" if plan.get("on_poison") == "continue" else ""
+                stop = "poison (%s%s)" % (text, hint)
+                break
+            print("RUN: adaptive boot %d ended on poison streak; power-cycling with saved Thompson state" % boots, flush=True)
+            continue
+        stop = {
+            "possible_dsov0_hold": "POSSIBLE_DSOV0_HOLD (%s): operator review required" % (text or "dsov0_unconfirmed"),
+            "partial": "a DSOV-0 frame is held",
+            "stopped": "runner stopped (%s)" % (text or "signal"),
+            "unparked": "runner ended without confirmed park (%s)" % (text or "rc=18"),
+            "mistimed": "a mistimed shot",
+            "nodip": "a shot that did not run (NO DIP)",
+        }.get(what, "unknown outcome: %s" % (text or what))
+        break
+    else:
+        stop = "--max-boots %d reached" % a.max_boots
+
+    print("RUN: %s after %d boots. Logs: %s" % ("stopped: " + stop if stop else "plan done", boots, logdir))
+    rl("######## RUN %s after %d boots %s" % (
+        "stopped: " + stop if stop else "done", boots, _dt.datetime.now().strftime("%H:%M:%S")))
+    runlog.close()
+    if stop and stop.startswith("GOLDILOCKS"):
+        print("RUN: the card is held in the goldilocks state. Leave it as it is. Run your own active sense and "
+              "write-window check, then your own reviewed burn tool, if you choose to. This tool never burns.")
+    elif stop and stop.startswith("POSSIBLE_DSOV0_HOLD"):
+        print("RUN: POSSIBLE_DSOV0_HOLD observed (DSOV=0 with incomplete follow-up). Not power-cycling; operator review required.")
+    print("next: %s tally %s" % (os.path.relpath(__file__), logdir))
+    if stop is None:
+        return 0
+    return 4 if (stop.startswith("GOLDILOCKS") or stop.startswith("a DSOV-0") or stop.startswith("POSSIBLE_DSOV0_HOLD")) else 3
 
 
 def cmd_run(a):
     with open(a.plan) as f:
         plan = json.load(f)
+    kind, why_kind = plan_kind(plan)
+    if kind is None:
+        print("RUN: %s; nothing run" % why_kind)
+        return 2
     bad = check_plan(plan, pw_min=a.pw_min)
     if bad:
         for where, st, why in bad:
@@ -1242,21 +1865,43 @@ def cmd_run(a):
         print("RUN: the plan has illegal steps; nothing run")
         return 2
     bootrun = a.bootrun or os.path.join(TOOLS, "runner", "bootrun.sh")
-    flat = flatten(plan)
-    max_shots = int(plan.get("max_shots_per_boot", 120))
     logdir = a.log_dir or os.path.join("hunt-logs", "%s-%s-%s" % (plan.get("phase", "plan"), a.card,
                                                                   _dt.datetime.now().strftime("%Y%m%dT%H%M%S")))
     stop_file = a.stop_file or os.path.join(logdir, "STOP")
+    caller_force_cycle = (str(os.environ.get("NOCYCLE", "")).strip() == "0")
+    plan_force_cycle = (str(plan.get("env", {}).get("NOCYCLE", "")).strip() == "0")
     env = dict(os.environ)
-    for k in PLAN_ONLY_ENV:   # never from a leftover shell value: the plan sets them, or bootrun's defaults apply
+    for k in PLAN_ONLY_ENV + LIMIT_ENV:   # never from a leftover shell value: the plan sets them, or bootrun's defaults apply
         env.pop(k, None)
     env.update({k: str(v) for k, v in plan.get("env", {}).items()})
+    if getattr(a, "stall_reset_max", None) is not None:
+        env["STALL_RESET_MAX"] = str(min(8, max(0, int(a.stall_reset_max))))
+    if getattr(a, "fast_shot", False):
+        env["FAST_SHOT"] = "1"
+        env["EARLY_CLASSIFY"] = "0" if getattr(a, "no_early_classify", False) else "1"
+        if getattr(a, "restore_poll_ms", None) is not None:
+            env["RESTORE_POLL_MS"] = str(max(5, min(100, int(a.restore_poll_ms))))
+    elif getattr(a, "no_early_classify", False) and str(env.get("FAST_SHOT", "0")) == "1":
+        env["EARLY_CLASSIFY"] = "0"
     env["NO_ON_HOLD"] = "1"
     env.pop("NOCYCLE", None)
+    env["CIMP_CYCLE_CAUSE"] = "launcher_default"
+    if getattr(a, "force_cycle", False):
+        env["CIMP_CYCLE_CAUSE"] = "force_option"
+    elif caller_force_cycle:
+        env["CIMP_CYCLE_CAUSE"] = "caller_setting"
+    elif plan_force_cycle:
+        env["CIMP_CYCLE_CAUSE"] = "plan_setting"
+    if caller_force_cycle or plan_force_cycle or getattr(a, "force_cycle", False):
+        env["NOCYCLE"] = "0"
     if str(env.get("SHOOT_THROUGH_STALLS", 0)) == "1" and not a.owner_ok_shoot_through:   # what bootrun will get
         print("RUN: this plan sets SHOOT_THROUGH_STALLS=1, which breaks upstream's rule 2 (no g, r/j or FLR while GFW "
               "is 0x01) and can wedge the GFW sequencer. Get the card owner's OK, then add --owner-ok-shoot-through.")
         return 2
+    if kind == "adaptive":
+        return _run_adaptive(a, plan, bootrun, logdir, stop_file, env)
+    flat = flatten(plan)
+    max_shots = int(plan.get("max_shots_per_boot", 120))
     print("RUN %s: %s, %d steps, card %s, bootrun %s, logs %s%s" % (plan.get("phase"), plan.get("label"), len(flat), a.card,
                                                                   bootrun, logdir, "" if a.execute else " (DRY RUN)"))
     print("  runner env: %s NO_ON_HOLD=1" % " ".join("%s=%s" % kv for kv in plan.get("env", {}).items()))
@@ -1293,17 +1938,14 @@ def cmd_run(a):
         print("######## boot %d: plan steps %d..%d %s" % (boots, pos, pos + n - 1, _dt.datetime.now().strftime("%H:%M:%S")), flush=True)
         rl("######## boot %d: plan steps %d..%d of %d %s" % (boots, pos, pos + n - 1, len(flat),
                                                           _dt.datetime.now().strftime("%H:%M:%S")))
-        p = subprocess.run(["bash", bootrun, a.card, json.dumps(seq, separators=(",", ":"))], env=env,
-                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
-        out = p.stdout
-        with open(os.path.join(logdir, "boot-%02d.out" % boots), "w") as f:
-            f.write(out)
+        rc, out = _capture_boot(["bash", bootrun, a.card, json.dumps(seq, separators=(",", ":"))],
+                                env, os.path.join(logdir, "boot-%02d.out" % boots))
         for ln in out.splitlines():
             if re.match(r"^(SHOT .*kind=(?!under)|TIPPED|RESULT|>>> |HOLD|STOP|cell |.*FAILED)", ln):
                 print("  " + ln[:220])
             if re.match(r"^(TIPPED|RESULT|>>> |HOLD|STOP|.*FAILED)", ln):
                 rl(ln[:300])
-        what, idx, text = classify_boot(out, p.returncode)
+        what, idx, text = classify_boot(out, rc)
         if what == "done":
             pos += n
             continue
@@ -1333,8 +1975,14 @@ def cmd_run(a):
                 print("RUN: %s at plan step %d: the next boot starts at step %d (the rest of a tipped cell is not retried)" % (what, j, j + 1))
                 pos = j + 1
             continue
-        stop = {"goldilocks": "GOLDILOCKS HELD", "partial": "a DSOV-0 frame is held", "mistimed": "a mistimed shot",
-                "latch": "a controller latch (power cycle needed)", "nodip": "a shot that did not run (NO DIP)"}.get(
+        stop = {"goldilocks": "GOLDILOCKS HELD",
+                "possible_dsov0_hold": "POSSIBLE_DSOV0_HOLD (%s): operator review required" % (text or "dsov0_unconfirmed"),
+                "partial": "a DSOV-0 frame is held",
+                "stopped": "runner stopped (%s)" % (text or "signal"),
+                "unparked": "runner ended without confirmed park (%s)" % (text or "rc=18"),
+                "mistimed": "a mistimed shot",
+                "latch": "a controller latch (power cycle needed)",
+                "nodip": "a shot that did not run (NO DIP)"}.get(
             what, "unknown outcome: %s" % (text or what))
         break
     print("RUN: %s after %d boots. Logs: %s" % ("stopped: " + stop if stop else "plan done", boots, logdir))
@@ -1386,6 +2034,40 @@ def main(argv=None):
         sp.add_argument("--trace", action="store_true", help="TRACE=1: NVVDD trace per shot (debug firmware)")
         sp.add_argument("--out", help="write the plan JSON to this file (for `run`)")
         sp.add_argument("--json", action="store_true", help="print the plan JSON instead of the summary")
+
+    sp = sub.add_parser("adaptive", help="closed-loop Thompson sampling (turbo: 3D + train + slow + push3 overlap)", allow_abbrev=False)
+    sp.add_argument("--mode", choices=("turbo", "trough", "fast3d", "slow", "overlap"), default="turbo",
+                    help="adaptive regime mode (default turbo; trough = analytical VRM trough finder)")
+    sp.add_argument("--min-v", type=int, default=338, help="deepest voltage allowed, mV (default 338)")
+    sp.add_argument("--max-v", type=int, default=406, help="shallowest voltage searched, mV (default 406)")
+    sp.add_argument("--floor", type=int, default=338, help="hard runner FLOOR, mV (default 338)")
+    sp.add_argument("--budget", type=int, default=350, help="adaptive shots per boot (default 350)")
+    sp.add_argument("--seed-delay", type=int, default=117, help="initial seed delay, us (default 117)")
+    sp.add_argument("--seed-pw", type=int, default=198, help="initial seed pulse width, us (default 198)")
+    sp.add_argument("--no-overlap", action="store_true", help="disable push3 release-edge overlap escalation")
+    sp.add_argument("--warm-start", help="optional prior adaptive-win.json for same-card Shot-2 warm-start")
+    sp.add_argument("--save-win", help="optional path to persist winning adaptive-win.json on Goldilocks hold")
+    sp.add_argument("--die-id-sha256", default="", help="canonical SHA-256 of snapshot die rows 8..15 for warm-start identity binding")
+    sp.add_argument("--poison-streak", type=int, default=4, help="consecutive recovered poisons before reboot (default 4)")
+    sp.add_argument("--stall-reset-max", type=int, default=DEFAULT_STALL_RESET_MAX, help="compatibility knob (default 0; in-boot stall PEX_RST is disabled)")
+    sp.add_argument("--restore-wait", type=float, default=None, help="PCIe link restore timeout, s (default 3.5; 4.5 for trough)")
+    sp.add_argument("--gfw-wait", type=float, default=None, help="GFW boot poll timeout, s (default 4.0)")
+    sp.add_argument("--lostrun", type=int, default=8, help="consecutive lost shots ending a boot (default 8)")
+    sp.add_argument("--shoot-through", action="store_true", help="SHOOT_THROUGH_STALLS=1 (requires --owner-ok-shoot-through)")
+    sp.add_argument("--stallrun", type=int, default=8)
+    sp.add_argument("--pw-min", type=int, default=W)
+    sp.add_argument("--trace", action="store_true", help="TRACE=1: NVVDD trace per shot (debug firmware)")
+    sp.add_argument("--no-trace", action="store_true", help="TRACE=0: disable auto ADC trace readout in trough mode")
+    sp.add_argument("--v-closed", type=int, default=None, help="soft floor from prior rc=4 closed window (step shallower than this mV)")
+    sp.add_argument("--fast-shot", action="store_true",
+                    help="opt-in fast shot mode: newline-terminated PMBus reads, tight BAR0 poll, and early passive DSOV=1 classify")
+    sp.add_argument("--no-early-classify", action="store_true",
+                    help="with --fast-shot, keep newline PMBus + tight BAR0 poll but wait full GFW_WAIT instead of early DSOV=1 classify")
+    sp.add_argument("--restore-poll-ms", type=int, default=20,
+                    help="with --fast-shot, PCIe/BAR0 ready poll interval in ms (default 20, range 5..100)")
+    sp.add_argument("--out", help="write adaptive plan JSON to this file")
+    sp.add_argument("--json", action="store_true", help="print plan JSON instead of summary")
+    sp.set_defaults(func=cmd_adaptive)
 
     sp = sub.add_parser("train", help="phase 2: community train ladder", allow_abbrev=False)
     sp.add_argument("--depths", help="comma-separated mV list, shallow first (default: --from to --to in VID steps)")
@@ -1468,14 +2150,31 @@ def main(argv=None):
     sp.add_argument("--max-cont", type=int, default=3, help="tips in a warm-up step before giving up (default 3)")
     sp.add_argument("--on-poison", choices=("stop", "continue"), default="stop",
                     help="stop (default) or go on in a fresh boot as the plan says (each poison costs a power cycle)")
+    sp.add_argument("--force-cycle", action="store_true", help="force IPMI/WoL power cycle on boot 1 (disable NOCYCLE=auto reuse)")
+    sp.add_argument("--stall-reset-max", type=int, default=None, help="compatibility knob (in-boot stall PEX_RST is disabled)")
     sp.add_argument("--owner-ok-shoot-through", action="store_true", help="required to run a plan with SHOOT_THROUGH_STALLS=1")
+    sp.add_argument("--fast-shot", action="store_true",
+                    help="opt-in fast shot mode for this run (newline PMBus, tight BAR0 poll, early passive DSOV=1 classify)")
+    sp.add_argument("--no-early-classify", action="store_true",
+                    help="with --fast-shot, wait full GFW_WAIT instead of early passive DSOV=1 classify")
+    sp.add_argument("--restore-poll-ms", type=int, default=None,
+                    help="with --fast-shot, PCIe/BAR0 ready poll interval in ms (5..100)")
     sp.add_argument("--pw-min", type=int, default=W)
     sp.set_defaults(func=cmd_run)
+
+    sub.add_parser("bench-speed", help="head-to-head A/B speed bench: default vs --fast-shot (always NO_ON_HOLD=1)", add_help=False)
 
     sp = sub.add_parser("strategy", help="print the strategy, the agent loop and the stop rules", allow_abbrev=False)
     sp.set_defaults(func=cmd_strategy)
 
-    a = p.parse_args(argv)
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    if raw_argv and raw_argv[0] == "bench-speed":
+        runner_dir = os.path.join(TOOLS, "runner")
+        if runner_dir not in sys.path:
+            sys.path.insert(0, runner_dir)
+        import ab_speed_bench  # noqa: E402
+        return ab_speed_bench.main(raw_argv[1:])
+    a = p.parse_args(raw_argv)
     if hasattr(a, "pw_min") and a.pw_min < 36:
         p.error("--pw-min below 36 us: the firmware clamps pulses to 36 us")
     return a.func(a) or 0

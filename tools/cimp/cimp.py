@@ -8,8 +8,15 @@
   cimp hunt <args>       the goldilocks hunter (tools/hunter/goldilocks_hunt.py) with this profile's bench settings
   cimp plan <args>       inspect a cold snapshot, select unlock groups, compute and cross-check a fuse plan
   cimp burn <args>       safe burner CLI wrapping tools/burn/vfi_burn.py (interactive TTY confirmation required)
+  cimp burnstate <args>  inspect or manage persisted bench burnstate (status, clear-verify, ack-suspect, ack-media)
   cimp cycle [--yes]     cold power-cycle the bench (cycle.sh), verify boot_id changed, record cold-cycle receipt
-  cimp mem <args>        read-only HBM bad-block triage and page-retirement planner
+  cimp mem <args>        HBM bad-block triage, pinned memtest_vulkan runner (mem run), and stack topology (mem topo)
+  cimp a100 <args>       A100 80GB rebrand preflight, backup, VBIOS flash, InfoROM patch, and OC payload
+  cimp media <args>      in-app GA100 NVDEC/NVJPG/OFA media decode and HBM2e ECC verification tests
+  cimp observe <args>    read-only web console watching bench evidence and local model reports
+  cimp pico <args>       fresh-Pico firmware verify, flash, build, and host setup
+  cimp support-bundle    export a private (0600) redacted .tar.gz support bundle
+  cimp version / update  show build badge or check/pull newer verified CiMP commits
   cimp ladder            the outcome ladder: what each frame means
   cimp classify          name the outcome of frames read from runner logs (stdin or files)
 
@@ -2089,11 +2096,12 @@ R_STEP = re.compile(r"^step (\d+)(?: shot \d+)? v=\d+ .*?f=\d+: (.*)$")
 R_PRESET = re.compile(r"^\s+poison reset \(100 ms PEX_RST\): (.*)$")
 R_CELL = re.compile(r"^cell (\d+)(?: \([^)]*\))? v=(\d+) td=-?\d+ np=(\d+) pw=(\d+) vr=(\d+): \{(.*)\}")
 R_SHOT = re.compile(r"^SHOT (.*?) \| (.*)$")
+R_ADAPT = re.compile(r"^ADAPT\s+(.*)$")
 R_TMAX = re.compile(r"\bTMAX=(\d+)")
 R_QHDR = re.compile(r"^######## (\S+) boot (\d+) \[(.*)\] cont \d+ n=(\d+) (\d\d:\d\d:\d\d)")
 R_QDONE = re.compile(r"^######## (\S+) done (\d\d:\d\d:\d\d)")
-R_HRUN = re.compile(r"^######## RUN (\S+): (.*), (\d+) steps, card (\S+)")
-R_HBOOT = re.compile(r"^######## boot (\d+): plan steps \d+\.\.\d+(?: of \d+)? (\d\d:\d\d:\d\d)")
+R_HRUN = re.compile(r"^######## RUN (\S+): (.*?)(?:, (\d+) steps)?, card (\S+)")
+R_HBOOT = re.compile(r"^######## (?:adaptive )?boot (\d+)(?:/\d+)?(?:[: ]\s*.*?)\s+(\d\d:\d\d:\d\d)")
 R_HEND = re.compile(r"^######## RUN (done|stopped: .*) after (\d+) boots")
 
 LADDER = [
@@ -2280,7 +2288,7 @@ def parse_boot(lines):
         m = R_SHOT.match(ln)
         if m:
             f = dict(x.split("=", 1) for x in m.group(1).split() if "=" in x)
-            if cur is None:
+            if cur is None or cur.get("kind") is not None:
                 cur = {
                     "v": _safe_int(f.get("v") or f.get("vd"), 0),
                     "vr": _safe_int(f.get("vr"), 0),
@@ -2300,6 +2308,13 @@ def parse_boot(lines):
                 cur["frame"] = fm.groups()
             if f.get("SENTINEL", "").lower() in ("0x0", "0x00000000"):
                 cur["sent0"] = True
+        m = R_ADAPT.match(ln)
+        if m:
+            af = dict(x.split("=", 1) for x in m.group(1).split() if "=" in x)
+            b["adapt"] = af
+            if cur is not None and af.get("regime"):
+                cur["regime"] = af["regime"]
+            continue
         m = R_STEP.match(ln)
         if m and cur is not None:
             cur["step"] = m.group(2)
@@ -2553,14 +2568,14 @@ class Watch:
             if bn == "run.log" or re.fullmatch(r"boot-\d+\.log", bn) or bn.startswith("cimp-ui-launcher"):
                 continue
             cands.append(("queue", p))
-        for p in glob.glob(os.path.join(d, "*", "run.log")) + glob.glob(os.path.join(d, "*", "boot-[0-9][0-9].log")):
+        for p in glob.glob(os.path.join(d, "*", "run.log")) + [x for x in glob.glob(os.path.join(d, "*", "boot-*.log")) if re.fullmatch(r"boot-\d+\.log", os.path.basename(x))]:
             cands.append(("hunter", os.path.dirname(p) + "/"))
-        for p in glob.glob(os.path.join(d, "run.log")) + glob.glob(os.path.join(d, "boot-[0-9][0-9].log")):
+        for p in glob.glob(os.path.join(d, "run.log")) + [x for x in glob.glob(os.path.join(d, "boot-*.log")) if re.fullmatch(r"boot-\d+\.log", os.path.basename(x))]:
             cands.append(("hunter", d.rstrip("/") + "/"))
         best, bt = None, -1
         for kind, p in cands:
             if kind == "hunter":
-                files = glob.glob(os.path.join(p, "run.log")) + glob.glob(os.path.join(p, "boot-[0-9][0-9].log"))
+                files = glob.glob(os.path.join(p, "run.log")) + [x for x in glob.glob(os.path.join(p, "boot-*.log")) if re.fullmatch(r"boot-\d+\.log", os.path.basename(x))]
                 t = max([mtime(f) or 0 for f in files] or [0])
             else:
                 t = mtime(p) or 0
@@ -2602,10 +2617,16 @@ class Watch:
             hr = next((R_HRUN.match(x) for x in log if R_HRUN.match(x)), None)
             hb = [h for h in (R_HBOOT.match(x) for x in log) if h]
             done = any(R_HEND.match(x) for x in log)
-            raws = sorted(glob.glob(os.path.join(p, "boot-[0-9][0-9].log")))
-            boot_no = int(hb[-1].group(1)) if hb else (int(raws[-1][-6:-4]) if raws else 1)
+            raws = sorted(
+                (os.path.join(p, fn) for fn in os.listdir(p) if re.fullmatch(r"boot-\d+\.log", fn))
+                if os.path.isdir(p) else (),
+                key=lambda fn: int(re.search(r"boot-(\d+)\.log$", fn).group(1)),
+            )
+            boot_no = int(hb[-1].group(1)) if hb else (
+                int(re.search(r"boot-(\d+)\.log$", raws[-1]).group(1)) if raws else 1
+            )
             S["label"] = ("%s: %s (card %s)" % (hr.group(1), hr.group(2), hr.group(4))) if hr else ""
-            S["total"] = int(hr.group(3)) if hr else None
+            S["total"] = int(hr.group(3)) if (hr and hr.group(3)) else None
             cur_path = os.path.join(p, "boot-%02d.log" % boot_no)
             stopfile = os.path.exists(os.path.join(p, "STOP"))
             files = [logp] + raws
@@ -2613,7 +2634,8 @@ class Watch:
         boots = []
         for f in raws:
             b = parse_boot(lines_of(f))
-            b["n"], b["path"] = int(f[-6:-4]), f
+            m_bn = re.search(r"(?:boot-|-b)(\d+)\.(?:log|raw)$", f)
+            b["n"], b["path"] = (int(m_bn.group(1)) if m_bn else int(f[-6:-4])), f
             boots.append(b)
         S["boots"] = boots
         cur = next((b for b in boots if b["path"] == cur_path), None)
@@ -2683,6 +2705,7 @@ class Watch:
         S["tally"] = tally
         S["trips"] = [b["trip"] for b in boots if b["trip"]]
         S["resets"] = sum(b.get("resets", 0) for b in boots)
+        S["adapt"] = next((b["adapt"] for b in reversed(boots) if b.get("adapt")), None)
         hold = next((b["hold"] for b in boots if b["hold"]), None)
         lm = max([mtime(f) or 0 for f in files] or [0])
         S["log_age"] = now - lm if lm else None
@@ -2853,6 +2876,19 @@ def panel(S, tick, color):
     L.append("RUN    %d shots fired%s   boots %d   trips %d%s" % (len(shots), (" of %d" % tot) if tot else "",
                                                                  len(S.get("boots", [])), len(S.get("trips", [])),
                                                                  ("   poison resets %d" % S["resets"]) if S.get("resets") else ""))
+    ad = S.get("adapt")
+    if ad:
+        extra_ad = []
+        if ad.get("trough"):
+            extra_ad.append("trough=%s" % ad["trough"])
+        if ad.get("d_card"):
+            extra_ad.append("d_card=%s" % ad["d_card"])
+        if ad.get("reason"):
+            extra_ad.append("reason=%s" % ad["reason"])
+        tail_ad = (" " + " ".join(extra_ad)) if extra_ad else ""
+        L.append("ADAPT  regime=%s phase=%s arm=%s v_hint=%s arms=%s tier=%s%s" % (
+            ad.get("regime", "-"), ad.get("phase", "-"), ad.get("arm", "-"),
+            ad.get("v_hint", "-"), ad.get("arms", "-"), ad.get("tier", "-"), tail_ad))
     L.append(c("2", "-" * min(W, 78)))
     L.append(c("2", "last shots (newest last)            v / restore / delay   temp   outcome"))
     for s in shots[-8:]:
@@ -3136,11 +3172,14 @@ def cmd_hunt(a, rest):
     _check_hunt_execute_flags(args)
     sys.path.insert(0, os.path.join(TOOLS, "hunter"))
     import goldilocks_hunt as gh  # noqa: E402
-    is_execute = bool(args and args[0] == "run" and "--execute" in _hunt_args_before_dd(args))
+    before_dd = _hunt_args_before_dd(args)
+    is_bench_offline = bool(args and args[0] == "bench-speed" and "--parse-logs" in before_dd)
+    is_profiled_subcmd = bool(args and args[0] in ("run", "bench-speed") and not is_bench_offline)
+    is_execute = bool(is_profiled_subcmd and "--execute" in before_dd)
     eff = {}
     cards = {}
     hunt_card = ""
-    if args and args[0] == "run":
+    if is_profiled_subcmd and not any(x in ("-h", "--help") for x in before_dd):
         eff, src, cards = resolve(a.profile)
         hunt_card = _hunt_selected_card(args, eff.get("card", ""))
         if is_execute:
@@ -3177,8 +3216,9 @@ def cmd_hunt(a, rest):
         if not any(x == "--log-dir" or x.startswith("--log-dir=") for x in args) and eff["runner_host"] == "local":
             stamp = time.strftime("%Y%m%dT%H%M%S")
             args += ["--log-dir", os.path.join(abs_log_dir(eff), "run-%s" % stamp)]
-        print("cimp: bench.conf %s, ssh via %s, gate %s..%s raw" % (gen["bench_conf"], gen["bin"], os.environ["TMIN"],
-                                                                     os.environ.get("TSTART", "open")))
+        if not (args and args[0] == "bench-speed" and "--json" in before_dd):
+            print("cimp: bench.conf %s, ssh via %s, gate %s..%s raw" % (gen["bench_conf"], gen["bin"], os.environ["TMIN"],
+                                                                         os.environ.get("TSTART", "open")))
     lock_fd = None
     if is_execute:
         if HERE not in sys.path:
@@ -3827,11 +3867,10 @@ def cmd_burnstate(a, rest):
 
 
 def cmd_mem(a, rest):
-    mem_dir = os.path.join(TOOLS, "mem")
-    if mem_dir not in sys.path:
-        sys.path.insert(0, mem_dir)
-    import badblk_plan  # noqa: E402
-    return badblk_plan.main(rest)
+    if HERE not in sys.path:
+        sys.path.insert(0, HERE)
+    import cimp_mem  # noqa: E402
+    return cimp_mem.main(sys.modules[__name__], a.profile, rest)
 
 
 def cmd_cycle(a):
@@ -4154,6 +4193,27 @@ def cmd_a100(a, rest):
     return cimp_a100.main(sys.modules[__name__], a.profile, rest)
 
 
+def cmd_media(a, rest):
+    if HERE not in sys.path:
+        sys.path.insert(0, HERE)
+    import cimp_media  # noqa: E402
+    return cimp_media.main(sys.modules[__name__], a.profile, rest)
+
+
+def cmd_pico(a, rest):
+    if HERE not in sys.path:
+        sys.path.insert(0, HERE)
+    import cimp_pico  # noqa: E402
+    return cimp_pico.main(sys.modules[__name__], a.profile, rest)
+
+
+def cmd_support_bundle(a, rest):
+    if HERE not in sys.path:
+        sys.path.insert(0, HERE)
+    import cimp_support  # noqa: E402
+    return cimp_support.main(sys.modules[__name__], a.profile, rest)
+
+
 # ------------------------------------------------------------------ ladder / classify
 def cmd_ladder(a):
     print("The outcome ladder, light to heavy (docs/OVERLAP_EDGE.md, docs/SWEET_SPOT.md):")
@@ -4188,6 +4248,7 @@ def build_parser():
     p = argparse.ArgumentParser(prog="cimp", description=__doc__.split("\n\n")[0],
                                 formatter_class=argparse.RawDescriptionHelpFormatter, epilog=__doc__.split("\n\n", 1)[1])
     p.add_argument("--profile", default=None, help="profile name (default: CIMP_PROFILE, the config's default, 'default')")
+    p.add_argument("-V", "--version", action="store_true", help="print CiMP version and build number and exit")
     sub = p.add_subparsers(dest="cmd", required=True)
     sp = sub.add_parser("config", help="set up or show this machine's bench profile")
     # --profile is also accepted after `config`; SUPPRESS keeps the global --profile when this one is absent.
@@ -4222,8 +4283,14 @@ def build_parser():
     sub.add_parser("burnstate", help="inspect or manage persisted bench burnstate (cimp burnstate --help)", add_help=False)
     sp = sub.add_parser("cycle", help="cold power-cycle the bench (cycle.sh), verify boot_id changed, record cold-cycle receipt")
     sp.add_argument("--yes", action="store_true", help="skip interactive confirmation prompt")
-    sub.add_parser("mem", help="HBM bad-block triage and page-retirement planner (cimp mem --help)", add_help=False)
+    sub.add_parser("mem", help="HBM bad-block triage, memtest_vulkan runner (`mem run`), and stack topology (`mem topo`)", add_help=False)
     sub.add_parser("a100", help="A100 80GB rebrand preflight, backup, VBIOS flash, InfoROM patch and OC payload (cimp a100 --help)", add_help=False)
+    sub.add_parser("observe", help="watch boot evidence and local model report edits", add_help=False)
+    sub.add_parser("media", help="in-app GA100 NVDEC/NVJPG/OFA media decode and HBM2e ECC tests (cimp media --help)", add_help=False)
+    sub.add_parser("pico", help="fresh-Pico firmware verify, flash, build, and host setup (cimp pico --help)", add_help=False)
+    sub.add_parser("support-bundle", help="export a private (0600) redacted .tar.gz support bundle (cimp support-bundle --help)", add_help=False)
+    sub.add_parser("version", help="show CiMP version, build number, and optional repo check (cimp version --help)", add_help=False)
+    sub.add_parser("update", help="check repo for newer CiMP builds and optionally pull via git pull --ff-only (cimp update --help)", add_help=False)
     sub.add_parser("start", help="unified single-screen AIO terminal UI (cimp start --help)", add_help=False)
     sub.add_parser("ui", help="alias for `cimp start`", add_help=False)
     sub.add_parser("ladder", help="the outcome ladder")
@@ -4239,8 +4306,29 @@ def main(argv=None):
     i = 0   # the subcommand is the first word after the global --profile option, not any 'hunt' in the arguments
     while i < len(argv) and (argv[i] == "--profile" or argv[i].startswith("--profile=")):
         i += 2 if argv[i] == "--profile" else 1
-    if i < len(argv) and argv[i] in ("hunt", "plan", "burn", "burnstate", "mem", "a100", "start", "ui"):
+    if i < len(argv) and argv[i] in ("-V", "--version"):
+        if HERE not in sys.path:
+            sys.path.insert(0, HERE)
+        import cimp_update  # noqa: E402
+        return cimp_update.main_version(argv[i + 1:])
+    if i < len(argv) and argv[i] in ("hunt", "plan", "burn", "burnstate", "mem", "a100", "media", "pico", "support-bundle", "version", "update", "observe", "start", "ui"):
         subcmd = argv[i]
+        if subcmd == "observe":
+            if HERE not in sys.path:
+                sys.path.insert(0, HERE)
+            import cimp_observer
+            obs_prof = p.parse_args(argv[:i + 1]).profile if i > 0 else None
+            return cimp_observer.main(argv[i + 1:], default_profile=obs_prof)
+        if subcmd == "version":
+            if HERE not in sys.path:
+                sys.path.insert(0, HERE)
+            import cimp_update  # noqa: E402
+            return cimp_update.main_version(argv[i + 1:])
+        if subcmd == "update":
+            if HERE not in sys.path:
+                sys.path.insert(0, HERE)
+            import cimp_update  # noqa: E402
+            return cimp_update.main_update(argv[i + 1:])
         a = p.parse_args(argv[:i + 1])
         a.profile = pick_profile(a.profile)
         if subcmd == "hunt":
@@ -4256,6 +4344,12 @@ def main(argv=None):
             return cmd_start(a, argv[i + 1:])
         if subcmd == "a100":
             return cmd_a100(a, argv[i + 1:])
+        if subcmd == "media":
+            return cmd_media(a, argv[i + 1:])
+        if subcmd == "pico":
+            return cmd_pico(a, argv[i + 1:])
+        if subcmd == "support-bundle":
+            return cmd_support_bundle(a, argv[i + 1:])
         return cmd_mem(a, argv[i + 1:])
     a = p.parse_args(argv)
     a.profile = pick_profile(a.profile)
@@ -4287,7 +4381,16 @@ def pick_profile(name):
         data = load_file()
     except SystemExit:
         data = None
-    return (data or {}).get("default_profile") or "default"
+    if isinstance(data, dict):
+        profs = data.get("profiles") if isinstance(data.get("profiles"), dict) else {}
+        dp = (data.get("default_profile") or "").strip()
+        if dp and (not profs or dp in profs):
+            return dp
+        if len(profs) == 1:
+            return next(iter(profs.keys()))
+        if dp:
+            return dp
+    return "default"
 
 
 def first_use(a):

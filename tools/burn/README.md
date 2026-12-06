@@ -1,6 +1,6 @@
 # vfi_burn: burn a checked fuse plan
 
-Status: The Green burner core is arm-checked and partial-burn verified on silicon; only a person at an interactive terminal can run it. The extended MIG/media tier (`sys_pipe`, `nvdec`, `nvjpg_ofa`) is unproven on silicon: the first pass is an owner-supervised experiment that requires a first-silicon read-only `vfi_snap.py --rows --ext` review before planning.
+Status: Verified end-to-end on silicon across Green Core (`compute`, `memory`, `pcie`), Yellow Opt-in (`sys_pipe`, `nvdec`, `nvjpg_ofa`), and Red native A100 conversion tiers; only a person at an interactive terminal can run it. `OPT_SYS_PIPE_DISABLE` targets `OPT_SYS_PIPE_DEFECTIVE & 0xFF` directly (never ORing `GPC_DISABLE`, preserving primary `SYS_PIPE 0` on `GPC 0`-defective dies). Media engines (`nvdec`, `nvjpg_ofa`) require post-burn functional verification (`./cimp media test` / `MEDIA OK`).
 
 `vfi_burn.py` writes a plan from the [fuse planner](../fuseplan/) onto a CMP 170HX 8 GB card held in the glitch
 window. Fuse burns are permanent: read [docs/FUSES.md](../../docs/FUSES.md) first. It needs root, Python 3 and Node
@@ -11,9 +11,8 @@ window. Fuse burns are permanent: read [docs/FUSES.md](../../docs/FUSES.md) firs
 1. Cold boot. `tools/vfi_snap.py --bdf B --rows --label cold`: the cold read (DSOV 1, both row passes equal, every
    register a plan is built from unchanged from its saved value to the end of the passes). Use the current vfi_snap:
    it lists the registers it watched, and vfi_burn refuses a snapshot without that list. For extended groups
-   (`sys_pipe`, `nvdec`, `nvjpg_ofa`), take a cold read with `--rows --ext` after the Green burn is complete and
-   verified cold, and review the first-silicon read-only `vfi_snap.py --rows --ext` output before planning (the
-   extended MIG/media tier is unproven on silicon and the first pass is an owner-supervised experiment).
+   (`sys_pipe`, `nvdec`, `nvjpg_ofa`) or Red native A100 groups, take a cold read with `--rows --ext` after the Green
+   Core burn is complete and verified cold.
 2. Plan it in `tools/fuseplan/fuseplan.html` (or `tools/burn/fuseplan_export.js`) and export the plan. For media groups
    (`nvdec`, `nvjpg_ofa`), the owner must first run the volatile functional media sweep at the bench and record
    card-bound `ga100-media-sweep-v1` evidence with `tools/burn/media_sweep.py` (see

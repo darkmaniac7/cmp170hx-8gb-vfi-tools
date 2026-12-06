@@ -1,0 +1,87 @@
+{
+  "images": {
+    "pico2:normal": {
+      "adc_pin": "GP26 (ADC0, debug only)",
+      "blocks": 389,
+      "board": "pico2",
+      "board_id": "pico2-rp2350a",
+      "build_id": "p3-r1",
+      "chip_family": "RP2350A",
+      "cmake_args": [
+        "-DPICO_BOARD=pico2",
+        "-DBOARD_RP2350A=ON",
+        "-DFW_BOARD_ID=pico2-rp2350a",
+        "-DFW_BUILD_ID=p3-r1",
+        "-DDEBUG=OFF"
+      ],
+      "debug": false,
+      "family_ids": [
+        "0xe48bff57",
+        "0xe48bff59"
+      ],
+      "filename": "pico2-rp2350a-push3.uf2",
+      "fw_marker": "fw=lab-psr1-push3",
+      "program": "pwmvid",
+      "sha256": "13589504d96ac41a40b7711aebd93cc7104a6dd3f5f35842b18877943dd79ae9",
+      "size_bytes": 199168,
+      "variant": "normal"
+    },
+    "pico2_w:normal": {
+      "adc_pin": "GP26 (ADC0, debug only)",
+      "blocks": 389,
+      "board": "pico2_w",
+      "board_id": "pico2_w-rp2350a",
+      "build_id": "p3-r1",
+      "chip_family": "RP2350A",
+      "cmake_args": [
+        "-DPICO_BOARD=pico2_w",
+        "-DBOARD_RP2350A=ON",
+        "-DFW_BOARD_ID=pico2_w-rp2350a",
+        "-DFW_BUILD_ID=p3-r1",
+        "-DDEBUG=OFF"
+      ],
+      "debug": false,
+      "family_ids": [
+        "0xe48bff57",
+        "0xe48bff59"
+      ],
+      "filename": "pico2w-rp2350a-push3.uf2",
+      "fw_marker": "fw=lab-psr1-push3",
+      "program": "pwmvid",
+      "sha256": "1b280c9565cf2d84cfbe04838060162026635e48529138b66a0db8b375073c3d",
+      "size_bytes": 199168,
+      "variant": "normal"
+    },
+    "rp2350b:normal": {
+      "adc_pin": "GP42 (ADC2, debug only)",
+      "blocks": 389,
+      "board": "rp2350b",
+      "board_id": "rp2350b",
+      "build_id": "p3-r1",
+      "chip_family": "RP2350B",
+      "cmake_args": [
+        "-DPICO_BOARD=pico2_w",
+        "-DBOARD_RP2350B=ON",
+        "-DFW_BOARD_ID=rp2350b",
+        "-DFW_BUILD_ID=p3-r1",
+        "-DDEBUG=OFF"
+      ],
+      "debug": false,
+      "family_ids": [
+        "0xe48bff57",
+        "0xe48bff59"
+      ],
+      "filename": "rp2350b-push3.uf2",
+      "fw_marker": "fw=lab-psr1-push3",
+      "program": "pwmvid",
+      "sha256": "2d2f8481ac5d29f8af78fa3497043c59c1b225532f5fb63dbe5c716b182cb286",
+      "size_bytes": 199168,
+      "variant": "normal"
+    }
+  },
+  "patch_count": 13,
+  "patch_series_sha256": "5e9db07941ee1cf1c0006b5ce19f308f2aed3f7ac5c560052969726a58392b2d",
+  "schema_version": 1,
+  "upstream_commit": "e1ebd97",
+  "upstream_repo": "https://github.com/dalzyu/pico-ga100vfi"
+}
