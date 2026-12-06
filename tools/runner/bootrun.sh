@@ -146,9 +146,23 @@ if len(cfg) < 8:
 if cfg[:4] == b"\xff\xff\xff\xff":
     print("CYCLE:linkdown"); sys.exit(0)
 if not (cfg[4] & 2):
-    # Cold-booted pci-stub benches leave PCI Memory Space Enable (COMMAND bit 1) off.
-    # Enable decode on this verified GA100 pci-stub device so we can inspect EN_SW/DSOV/FUSECTRL
+    # Cold-booted pci-stub/unbound benches leave PCI Memory Space Enable (COMMAND bit 1) off.
+    # Wake runtime PM and enable decode on this verified GA100 device so we can inspect EN_SW/DSOV/FUSECTRL
     # instead of forcing a redundant power cycle or missing a held DSOV=0 window.
+    try:
+        pc_p = os.path.join(dp, "power/control")
+        if os.path.exists(pc_p):
+            with open(pc_p, "w", encoding="utf-8") as _wf:
+                _wf.write("on\n")
+    except OSError:
+        pass
+    try:
+        en_p = os.path.join(dp, "enable")
+        if os.path.exists(en_p) and open(en_p, encoding="utf-8").read().strip() == "0":
+            with open(en_p, "w", encoding="utf-8") as _wf:
+                _wf.write("1\n")
+    except OSError:
+        pass
     try:
         subprocess.run(
             ["setpci", "-s", b, "COMMAND=0x0002:0x0002"],

@@ -1892,12 +1892,32 @@ def _scan_plan_and_burn(root: Path, profile_dir: Path | None, active_card: str |
         pass
     burn_journals.sort(key=lambda p: p.stat().st_mtime_ns if p.is_file() else 0, reverse=True)
 
+    active_id = active_card if isinstance(active_card, dict) else {"card": str(active_card or "")}
+    active_card_norm = _norm_card_label(active_id.get("card"))
+    active_die_norm = safe_die_short(active_id.get("die"))
+    active_uuid_norm = _norm_gpu_uuid(active_id.get("gpu_uuid"))
+
     burn_run = None
     programmed_iff_rows = set()
     programmed_col_rows = set()
-    if burn_journals:
-        bj = burn_journals[0]
-        jrows = _read_jsonl_safe(bj, max_lines=300)
+    sel_bj = None
+    sel_jrows = None
+    for cand_bj in burn_journals[:12]:
+        cand_rows = _read_jsonl_safe(cand_bj, max_lines=300)
+        start_rec = next((r for r in cand_rows if str(r.get("event") or "") == "start"), None)
+        if isinstance(start_rec, dict):
+            j_die = safe_die_short(start_rec.get("die_id_sha256") or start_rec.get("die_id"))
+            j_card = _norm_card_label(start_rec.get("card") or "")
+            if active_die_norm and j_die and not _dies_match(active_die_norm, j_die):
+                continue
+            if active_card_norm and j_card and j_card != active_card_norm:
+                continue
+        sel_bj = cand_bj
+        sel_jrows = cand_rows
+        break
+    if sel_bj is not None and sel_jrows is not None:
+        bj = sel_bj
+        jrows = sel_jrows
         bj_iso, bj_ms = _mtime_iso(bj)
         mode = ""
         started_at = ""
@@ -1976,11 +1996,6 @@ def _scan_plan_and_burn(root: Path, profile_dir: Path | None, active_card: str |
                     plan_files.append(p)
         except OSError:
             pass
-
-    active_id = active_card if isinstance(active_card, dict) else {"card": str(active_card or "")}
-    active_card_norm = _norm_card_label(active_id.get("card"))
-    active_die_norm = safe_die_short(active_id.get("die"))
-    active_uuid_norm = _norm_gpu_uuid(active_id.get("gpu_uuid"))
 
     def _plan_key(p: Path):
         m = _PLAN_RE.match(p.name)
@@ -2072,7 +2087,9 @@ def _scan_plan_and_burn(root: Path, profile_dir: Path | None, active_card: str |
 
     snap_files.sort(key=_snap_key, reverse=True)
     latest_snap = None
+    latest_snap_raw = None
     postburn_snap = None
+    postburn_snap_raw = None
     for sp in snap_files[:20]:
         sdata = _read_json_safe(sp)
         if not isinstance(sdata, dict) or not isinstance(sdata.get("regs"), dict):
@@ -2086,10 +2103,61 @@ def _scan_plan_and_burn(root: Path, profile_dir: Path | None, active_card: str |
             continue
         if latest_snap is None:
             latest_snap = ss
+            latest_snap_raw = sdata
         if ss["label"] in ("post-burn", "postburn") and postburn_snap is None:
             postburn_snap = ss
+            postburn_snap_raw = sdata
         if latest_snap and postburn_snap:
             break
+
+    def _parse_u32(val):
+        if val is None or isinstance(val, bool):
+            return None
+        try:
+            return (int(str(val).strip(), 0) if isinstance(val, str) else int(val)) & 0xFFFFFFFF
+        except (ValueError, TypeError):
+            return None
+
+    ref_raw = postburn_snap_raw or latest_snap_raw
+    ref_ss = postburn_snap or latest_snap
+    if plan_summary and plan_summary.get("burned_ops", 0) == 0 and isinstance(ref_raw, dict) and isinstance(ref_raw.get("rows"), list):
+        ref_rows = ref_raw.get("rows") or []
+        plan_die = safe_die_short(pdata.get("die_id_sha256")) if isinstance(locals().get("pdata"), dict) else ""
+        ref_die = (ref_ss or {}).get("die_id_short") or ""
+        if len(ref_rows) >= 488 and (not plan_die or not ref_die or _dies_match(plan_die, ref_die)):
+            _plan_burn = pdata.get("burn") if isinstance(pdata.get("burn"), list) else []
+            _plan_col = pdata.get("column_writes") if isinstance(pdata.get("column_writes"), list) else []
+            _iff_word = {}
+            for _br in _plan_burn:
+                if isinstance(_br, dict):
+                    _rr = _safe_int(_br.get("row"))
+                    _ww = _parse_u32(_br.get("record") if _br.get("record") is not None else _br.get("word"))
+                    if _rr is not None and _ww:
+                        _iff_word[_rr] = _ww
+            _col_mask = {}
+            for _cw in _plan_col:
+                if isinstance(_cw, dict):
+                    _rr = _safe_int(_cw.get("row"))
+                    _bb = _safe_int(_cw.get("bit"))
+                    _dm = _parse_u32(_cw.get("delta_mask") if _cw.get("delta_mask") is not None else _cw.get("wdata"))
+                    if _rr is not None and _bb is not None:
+                        _col_mask[(_rr, _bb)] = _dm if _dm else (1 << _bb)
+            for _rd in plan_summary.get("rows") or []:
+                _r = _rd.get("row")
+                if not isinstance(_r, int) or _r < 0 or _r >= len(ref_rows):
+                    continue
+                _live_w = _parse_u32(ref_rows[_r])
+                if _live_w is None:
+                    continue
+                if _rd.get("kind") == "iff":
+                    _want_w = _iff_word.get(_r)
+                    if _want_w and _live_w == _want_w:
+                        _rd["status"] = "burned"
+                elif _rd.get("kind") == "column":
+                    _want_m = _col_mask.get((_r, _rd.get("bit")))
+                    if _want_m and (_live_w & _want_m) == _want_m:
+                        _rd["status"] = "burned"
+            plan_summary["burned_ops"] = sum(1 for _x in (plan_summary.get("rows") or []) if _x.get("status") == "burned")
 
     briefs = []
     for d in dirs:
@@ -3362,6 +3430,8 @@ def scan(root, run_prefix="", profile_dir=None, profile_name=""):
     pci_did = snap_obj.get("pci_did") or (media.get("pci_did") if media.get("present") else "") or ""
     product = (media.get("gpu_name") if media.get("present") else "") or _PCI_DID_NAMES.get(pci_did.lower(), "") or (f"PCI {pci_did}" if pci_did else "")
     driver = hunt_meta["driver"] or snap_obj.get("driver") or ""
+    if str(driver).strip().lower() in ("none", "null"):
+        driver = "unbound"
     sm_active = hunt_meta["sm_active"] if hunt_meta["sm_active"] is not None else plan_geom.get("sm_count")
     sm_ceiling = hunt_meta["sm_ceiling"] if hunt_meta["sm_ceiling"] is not None else plan_geom.get("sm_count")
     snap_newer_than_hunt = (snap_obj.get("sort_ms") or 0) > (hunt_meta.get("latest_run_ms") or 0)
@@ -3667,6 +3737,12 @@ class Handler(BaseHTTPRequestHandler):
             return self.send(200, {"ok": True, "readonly": True})
         if self.path == "/":
             return self.send(200, Path(__file__).with_name("observer.html").read_bytes(), "text/html; charset=utf-8")
+        if self.path == "/favicon.ico":
+            self.send_response(204)
+            self.send_header("Content-Length", "0")
+            self.send_header("Cache-Control", "public, max-age=86400")
+            self.end_headers()
+            return
         return self.send(404, {"error": "Unknown path"})
 
     def do_POST(self):

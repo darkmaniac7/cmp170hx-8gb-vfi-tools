@@ -297,13 +297,13 @@ RED_FUSE_CATALOG = (
     },
     {
         "key": "nvlink",
-        "label": "NVLink Enable (No HW Fingers)",
+        "label": "NVLink Enable",
         "tier": "red",
         "burnable": True,
         "opt_in": True,
         "default_on": False,
         "coords": "chain 1 blk 23 bits 0-2 (OPT_NVLINK_DISABLE 0x820684)",
-        "detail": "Red FF opt-in: clears OPT_NVLINK_DISABLE (CMP boards lack physical NVLink fingers; opt-in for full A100 parity/testing).",
+        "detail": "Red FF opt-in: clears OPT_NVLINK_DISABLE (requires NVLink bridge + U11 mod on 8 GB cards; skip for standalone PCIe).",
         "lock_reason": "",
     },
     {
@@ -8509,8 +8509,26 @@ case "$ID" in
   0x10de:0x20c2|0x10de:0x20b5) ;;
   *) echo "REFUSED: $BDF is $ID, not 10de:20c2 or 10de:20b5"; exit 3 ;;
 esac
+_TAINT_F="${CIMP_TEMP_DRIVER_TAINT_FILE:-/run/cimp-temp-driver-tainted.boot_id}"
+if [ -L "$_TAINT_F" ]; then
+  echo "REFUSED: press [7] then [C] to cold-cycle first (bench boot taint marker is a symlink)."
+  exit 3
+elif [ -e "$_TAINT_F" ]; then
+  _CUR_BID="$(cat /proc/sys/kernel/random/boot_id 2>/dev/null | tr -d "\r\n" || true)"
+  _T_BID="$(cat "$_TAINT_F" 2>/dev/null | tr -d "\r\n" || true)"
+  if [ -n "$_CUR_BID" ] && [ "$_T_BID" = "$_CUR_BID" ]; then
+    echo "REFUSED: press [7] then [C] to cold-cycle first (bench boot tainted by prior --temp-driver nvidia load)."
+    exit 3
+  fi
+fi
 DRV=$(basename "$(readlink "/sys/bus/pci/devices/$BDF/driver" 2>/dev/null)" 2>/dev/null || true)
 [ -z "$DRV" ] || [ "$DRV" = pci-stub ] || { echo "REFUSED: driver $DRV bound to $BDF"; exit 3; }
+if [ -w "/sys/bus/pci/devices/$BDF/power/control" ]; then
+  echo on > "/sys/bus/pci/devices/$BDF/power/control" 2>/dev/null || true
+fi
+if [ -w "/sys/bus/pci/devices/$BDF/enable" ] && [ "$(cat "/sys/bus/pci/devices/$BDF/enable" 2>/dev/null || echo 0)" = "0" ]; then
+  echo 1 > "/sys/bus/pci/devices/$BDF/enable" 2>/dev/null || true
+fi
 if [ $(( 0x$(setpci -s "$BDF" COMMAND) & 2 )) -eq 0 ]; then
   setpci -s "$BDF" COMMAND=0x0002:0x0002
 fi
@@ -8571,6 +8589,24 @@ echo "CIMP_SNAP_REMOTE=$SAVED"
         if rc.returncode != 0:
             raise SystemExit("cimp: scp of snapshot failed: %s" % (rc.stderr or rc.stdout).strip())
         os.chmod(tmp_path, 0o600)
+        try:
+            with open(tmp_path, "r", encoding="utf-8") as _sf:
+                _snap_chk = json.load(_sf)
+            _pg = _snap_chk.get("per_gpc") if isinstance(_snap_chk, dict) else None
+            _ro = _pg.get("reconfig_override") if isinstance(_pg, dict) else None
+            if isinstance(_ro, list):
+                _dirty_ro = [str(v) for v in _ro if int(str(v), 0) != 0]
+                if _dirty_ro:
+                    try:
+                        os.replace(tmp_path, target + ".dirty-post-driver")
+                    except OSError:
+                        pass
+                    raise SystemExit(
+                        "REFUSED: press [7] then [C] to cold-cycle first (post-nvidia RECONFIG_OVERRIDE=%s shifts SM count)."
+                        % _dirty_ro[0]
+                    )
+        except (OSError, ValueError, TypeError):
+            pass
         if out_path:
             try:
                 os.link(tmp_path, target)
@@ -8828,7 +8864,7 @@ def inspect_red_fuses(info: dict) -> list[dict]:
     # nvlink (C1/O23[2:0])
     nvl_ok, _nvl_miss = _snapshot_extended_regs_ok(info, "sys_pipe")
     if bit5_row is not None:
-        nvl_live = _trunc("NVLINK_DIS -> 0x0 (no HW fingers)", "bit5@%d" % bit5_row)
+        nvl_live = _trunc("NVLINK_DIS -> 0x0 (bridge+U11)", "bit5@%d" % bit5_row)
     elif b23 is None:
         nvl_live = {"current": "missing C1/O23 block", "target": "NVLINK_DIS -> 0x0",
                     "has_change": None, "raw_replay": "missing c1 b23",
@@ -8836,7 +8872,7 @@ def inspect_red_fuses(info: dict) -> list[dict]:
     else:
         nvl_dis = b23 & 0x7
         nvl_live = {
-            "current": "NVLINK_DIS=%#x (%d/3 disabled; no HW fingers)" % (nvl_dis, bin(nvl_dis).count("1")),
+            "current": "NVLINK_DIS=%#x (%d/3 disabled)" % (nvl_dis, bin(nvl_dis).count("1")),
             "target": "0x0 (preserves SYS_PIPE/OFA in blk 23)",
             "has_change": nvl_dis != 0,
             "raw_replay": "c1 b23=%#06x (bits 0-2)" % b23,
@@ -10256,7 +10292,7 @@ def build_parser():
     sp.add_argument("--reconfig", dest="reconfig", action="store_true", default=False,
                     help="Red FF opt-in: clear non-zero RECONFIG blocks (C1/O24..O28)")
     sp.add_argument("--nvlink", dest="nvlink", action="store_true", default=False,
-                    help="Red FF opt-in: clear OPT_NVLINK_DISABLE (CMP boards lack physical NVLink fingers)")
+                    help="Red FF opt-in: clear OPT_NVLINK_DISABLE (needs NVLink bridge + U11 mod on 8 GB cards)")
     sp.add_argument("--a100-devid", dest="a100_devid", action="store_true", default=False,
                     help="Red FF opt-in: rebrand DEVIDA/DEVIDB to A100 0x20B5/0x20F5 (or --devid-target 0x20c2)")
     sp.add_argument("--devid-target", dest="devid_target", default=None,

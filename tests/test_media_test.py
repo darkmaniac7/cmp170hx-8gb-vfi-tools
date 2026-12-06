@@ -2277,6 +2277,16 @@ class TestAdaptiveAndHunterHardening(unittest.TestCase):
         self.assertIn("COMMAND=0x0006:0x0006", cm.DRIVER_STATE_PY)
         self.assertIn("power/control", cm.TEMP_DRIVER_WRAPPER_SH)
         self.assertIn("COMMAND=0x0006:0x0006", cm.TEMP_DRIVER_WRAPPER_SH)
+        # Guard sysfs enable write so repeated probes do not leak kernel PCI enable_cnt
+        self.assertIn('read().strip() == "0"', cm.DRIVER_STATE_PY)
+        self.assertIn('bound_driver", "") in ("", "pci-stub")', cm.DRIVER_STATE_PY)
+        self.assertIn('= "0"', cm.TEMP_DRIVER_WRAPPER_SH)
+        # Pre-load REFUSED errors display MEDIA / ECC TEST: REFUSED (not DRIVER NOT LOADED)
+        ref_lines = cm.format_media_summary_lines({
+            "pass": False, "driver_not_loaded": True,
+            "errors": ["REFUSED: live bench die-ID check failed (rc=5)"], "report": {},
+        })
+        self.assertEqual(ref_lines[0], "MEDIA / ECC TEST: REFUSED")
 
 if __name__ == "__main__":
     unittest.main()

@@ -354,6 +354,8 @@
     }
 
     .kpi {
+      min-width: 0;
+      overflow: hidden;
       background: var(--bg-well);
       border: 1px solid var(--border-rule);
       border-radius: 5px;
@@ -370,10 +372,12 @@
     }
 
     .kpi-val {
-      font: 650 20px/1.25 var(--mono);
+      font: 650 clamp(12px, 1.05vw, 17px)/1.25 var(--mono);
       margin-top: 3px;
       color: var(--ink-primary);
       white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
     }
 
     .kpi-sub {
@@ -1151,12 +1155,26 @@
       return h + 'h ' + String(m % 60).padStart(2, '0') + 'm';
     }
 
-    function shortTs(ts) {
-      if (!ts) return '-';
-      const s = String(ts);
-      const tIdx = s.indexOf('T');
-      if (tIdx !== -1 && s.length >= tIdx + 9) return s.slice(tIdx + 1, tIdx + 9);
-      return s.length > 16 ? s.slice(0, 16) : s;
+    function shortTs(ts, sortMs) {
+      const fmtLocal = (d) =>
+        String(d.getHours()).padStart(2, '0') + ':' +
+        String(d.getMinutes()).padStart(2, '0') + ':' +
+        String(d.getSeconds()).padStart(2, '0');
+      if (ts) {
+        const s = String(ts).trim();
+        if (/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})$/.test(s)) {
+          const dt = new Date(s);
+          if (!isNaN(dt.getTime())) return fmtLocal(dt);
+        }
+        const tIdx = s.indexOf('T');
+        if (tIdx !== -1 && s.length >= tIdx + 9) return s.slice(tIdx + 1, tIdx + 9);
+        return s.length > 16 ? s.slice(0, 16) : s;
+      }
+      if (typeof sortMs === 'number' && isFinite(sortMs) && sortMs > 1e11) {
+        const dt = new Date(sortMs);
+        if (!isNaN(dt.getTime())) return fmtLocal(dt);
+      }
+      return '-';
     }
 
     function makeNode(tag, cls, text) {
@@ -1641,7 +1659,7 @@
       list.replaceChildren(
         ...shown.slice(0, 120).map((e) => {
           const li = makeNode('li', 'tl-item');
-          li.append(makeNode('span', 'tl-time', shortTs(e.ts)));
+          li.append(makeNode('span', 'tl-time', shortTs(e.ts, e.sort_ms)));
           const bWrap = document.createElement('span');
           bWrap.append(makeNode('span', 'tag ' + (e.tone || ''), e.badge || e.category || 'EVENT'));
           li.append(bWrap);

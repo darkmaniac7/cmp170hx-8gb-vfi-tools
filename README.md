@@ -1,3 +1,5 @@
+![CMP 170HX to A100 - CiMP v2.2 Overview](docs/walkthrough/img/10-v22-features/cimp-social-preview-1280x640.png)
+
 # CMP 170HX 8 GB: voltage-glitch bench tools
 
 End-to-end bench toolkit, guarded OTP fuse burner (`./cimp start`, `./cimp burn`, `tools/burn/`), A100 VBIOS/InfoROM conversion automation, and Pico firmware fixes for the voltage-glitch ("goldilocks") method on NVIDIA CMP 170HX 8 GB cards

@@ -5506,7 +5506,7 @@ class TestVerifyOwedSuspectAndStage7Gates(_EnvIsolatedTestCase):
         self.assertTrue(os.path.basename(renamed).startswith("die_" + die_new[:8] + "-"))
         self.assertTrue(os.path.isfile(renamed))
         self.assertFalse(st.plan_already_completed)
-        self.assertEqual(st.verify_after_path, "")
+        self.assertEqual(st.after_snap_path, "")
         self.assertIsNone(st.hbm_topo_report)
 
         # 2b-ii. hbm_load_topo prefers verified postburn 80 GiB snapshot and updates hbm_vram_gib
@@ -5520,7 +5520,7 @@ class TestVerifyOwedSuspectAndStage7Gates(_EnvIsolatedTestCase):
         st_pb = ui.UIState(cimp_mod, "default", card_label="a1", snap_path=str(snap_a1))
         self.assertEqual(st_pb.hbm_vram_gib, 64.0)
         st_pb.verify_rc = 0
-        st_pb.verify_after_path = snap80_pb
+        st_pb.after_snap_path = snap80_pb
         self.assertTrue(st_pb.hbm_load_topo())
         self.assertEqual(st_pb.hbm_vram_gib, 80.0)
         self.assertEqual(st_pb.hbm_topo_report["summary"]["active_gib"], 80)
@@ -9171,6 +9171,100 @@ class TestNoviceWalkthroughUx(_EnvIsolatedTestCase):
         self.assertEqual(colr, "green")
         self.assertLessEqual(len(" NEXT:   " + after), 120, after)
         self.assertIn("MEDIA ACKNOWLEDGED", self._text(scr))
+
+    def test_b275_hbm_autoswitch_preserves_report_and_stage4_completed_hunt_unblocked(self):
+        """Regression b275:
+        1) Zero-flag HBM [R] Die-ID auto-switch preserves hbm_report/hbm_report_lines and renames receipt.
+        2) Stage 4 NO_ON_HOLD=1 hunt on a completed card after fresh Stage 1 [E] skips stale remote-plan SHA check.
+        3) Stage 7 hides [F]FlashA100 on working native 0x20B5 (GFW=0x3ff).
+        4) NVLink label no longer claims '(No HW Fingers)'.
+        5) _prompt_line allow_empty uses '(Esc cancels)' and Stage 6 BurnAll uses explain modal box.
+        """
+        from pathlib import Path
+        import mem_runner as mr
+
+        with tempfile.TemporaryDirectory() as td:
+            plans_dir = Path(td) / "plans"
+            plans_dir.mkdir(mode=0o700)
+            snap_src = json.loads(Path(SNAP_FIXTURE).read_text(encoding="utf-8"))
+            snap_a1 = json.loads(json.dumps(snap_src))
+            snap_a1["rows"][8] = "0xdeadbeef"
+            snap_a1_p = plans_dir / "a1-cold.json"
+            snap_a1_p.write_text(json.dumps(snap_a1), encoding="utf-8")
+
+            snap_a10_old = json.loads(json.dumps(snap_src))
+            snap_a10_old["regs"]["DEVIDA"] = "0x000020b5"
+            snap_a10_old["regs"]["GFW_BOOT_118234"] = "0x000003ff"
+            snap_a10_old["regs"]["FBP_DISABLE"] = snap_a10_old["regs"]["FBP_DEFECTIVE"]
+            snap_a10_old_p = plans_dir / "a10-cold-old.json"
+            snap_a10_old_p.write_text(json.dumps(snap_a10_old), encoding="utf-8")
+
+            snap_a10_new = json.loads(json.dumps(snap_a10_old))
+            snap_a10_new["utc"] = "2026-12-06T20:00:00Z"
+            snap_a10_new_p = plans_dir / "a10-cold-new.json"
+            snap_a10_new_p.write_text(json.dumps(snap_a10_new), encoding="utf-8")
+
+            die_a10 = ui._snapshot_die_id_sha256(str(snap_a10_old_p))
+            old_sha = cp.fc.sha256_file(str(snap_a10_old_p))
+
+            # 1. HBM [R] Die-ID auto-switch preserves report and renames receipt
+            st = ui.UIState(cimp_mod, "default", card_label="")
+            st.cards = {
+                "a1": {"bdf": "0000:05:00.0", "plan_local": str(plans_dir), "die_dump": "a1-cold.json", "snapshot_local": str(snap_a1_p)},
+                "a10": {"bdf": "0000:05:00.0", "plan_local": str(plans_dir), "die_dump": "a10-cold-old.json", "snapshot_local": str(snap_a10_old_p),
+                        "die_id_sha256": die_a10, "plan_files": "a10-plan.json a10-cold-old.json", "plan_remote": "/opt/vfi/plans/a10",
+                        "snapshot_sha256": old_sha},
+            }
+            st.card_label = "a1"
+            st.card_cfg = dict(st.cards["a1"])
+            fake_rec = plans_dir / "a1-memtest-20261206T000000Z.receipt.json"
+            fake_rep = ui.bp.run_triage(
+                log_lines=["Standard 5-minute test PASSed", "100 iteration. Passed 10.0 seconds"],
+                vram_gib=80.0,
+            )
+            fake_rep["card_identity"] = {"card_label": "a1", "die_id_sha256": die_a10, "bdf": "0000:05:00.0"}
+            ui.bp.save_receipt(fake_rep, str(fake_rec))
+            fake_res = {"ok": True, "receipt_path": str(fake_rec), "report": fake_rep,
+                        "ifttt": {"code": "VERIFIED_CLEAN_80GB", "headline": "Clean", "steps": []}}
+            with mock.patch.object(mr, "run_mem_e2e", return_value=fake_res):
+                ok, _msg = st.hbm_run_memtest(target_mode="bench")
+            self.assertTrue(ok)
+            self.assertEqual(st.card_label, "a10")
+            self.assertIsNotNone(st.hbm_report)
+            self.assertTrue(len(st.hbm_report_lines) > 0)
+            self.assertTrue(os.path.basename(st.hbm_last_receipt_path).startswith("a10-memtest-"))
+
+            # 2. Completed card fresh snapshot supersedes old plan_files -> check_remote_plan_shas NOT called
+            st.load_snapshot(str(snap_a10_new_p), _from_live_capture=True)
+            st.preview = {"state": "empty", "detail": "Select at least one unlock group"}
+            st.eff["bench_host"] = "192.0.2.10"
+            st.eff["log_dir"] = str(Path(td) / "logs")
+            with mock.patch.object(st, "_check_local_bench_preflight", return_value=(True, "")), \
+                 mock.patch.object(st, "_controller_lock_busy", return_value=False), \
+                 mock.patch.object(st, "_enforce_bench_gate", return_value=(True, "", {})), \
+                 mock.patch.object(ui, "probe_bench_locks_free", return_value=(True, "")), \
+                 mock.patch.object(ui, "check_remote_plan_shas", side_effect=AssertionError("stale remote plan must not block completed card hunt")), \
+                 mock.patch.object(ui.subprocess, "run", return_value=mock.Mock(returncode=0, stdout="", stderr="")), \
+                 mock.patch.object(ui.subprocess, "Popen", return_value=mock.Mock(pid=4242, poll=lambda: None)):
+                self.assertTrue(st.start_hunt(), st.status_msg)
+
+            # 3. Working native A100 snapshot hides [F]FlashA100 on Stage 7
+            self.assertTrue(ui._snapshot_shows_working_a100(st))
+
+            # 4. NVLink label factual (no '(No HW Fingers)')
+            for row in (list(cp.FUSE_CATALOG) + list(cp.RED_FUSE_CATALOG)):
+                if row.get("key") == "nvlink":
+                    self.assertNotIn("no hw fingers", row.get("label", "").lower())
+                    self.assertNotIn("fingers", row.get("detail", "").lower())
+
+            # 5. Stage 6 BurnAll source passes explain= modal box and concise prompt, and HBM [R] box matches default
+            ui_src = Path(ui.__file__).read_text(encoding="utf-8")
+            self.assertIn('title="CONFIRM BURN ALL (%d Green Core row(s))"', ui_src)
+            self.assertIn("Press Enter to run on default [%s], or press Esc to cancel safely.", ui_src)
+            self.assertIn('hint = " (Esc cancels)"', ui_src)
+            cp_src = Path(cp.__file__).read_text(encoding="utf-8")
+            self.assertIn("cimp-temp-driver-tainted.boot_id", cp_src)
+            self.assertIn(".dirty-post-driver", cp_src)
 
 
 if __name__ == "__main__":

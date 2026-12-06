@@ -1474,6 +1474,139 @@ class Plan(_HermeticTestCase):
                 else:
                     os.environ[k] = v
 
+    def test_b275_capture_cold_snapshot_refuses_taint_and_dirty_reconfig_override(self):
+        from pathlib import Path as _P
+        sys.path.insert(0, os.path.join(REPO, "tools", "cimp"))
+        import cimp as cimp_mod
+        import cimp_burn as cb
+        import cimp_plan as cp
+
+        fbin = os.path.join(self.home, "fbin-taint")
+        bdir = os.path.join(self.home, "bench-taint")
+        fake_sys = os.path.join(self.home, "fake-sys-taint", "bus", "pci", "devices", "0000:05:00.0")
+        os.makedirs(fbin, exist_ok=True)
+        os.makedirs(bdir, exist_ok=True)
+        os.makedirs(fake_sys, exist_ok=True)
+        _P(fake_sys, "vendor").write_text("0x10de\n", encoding="utf-8")
+        _P(fake_sys, "device").write_text("0x20b5\n", encoding="utf-8")
+        _P(fake_sys, "enable").write_text("0\n", encoding="utf-8")
+
+        dirty_snap = os.path.join(self.home, "dirty-src.json")
+        sdata = json.loads(_P(self.SNAP).read_text(encoding="utf-8"))
+        sdata["per_gpc"] = {"reconfig_override": ["0x00000001", "0x00000000"]}
+        _P(dirty_snap).write_text(json.dumps(sdata), encoding="utf-8")
+
+        inv_log = os.path.join(self.home, "vfi-taint-inv.log")
+        fake_py = os.path.join(self.home, "fake-taint-py")
+        _P(fake_py).write_text(
+            "#!/bin/sh\n"
+            "echo \"$@\" >> %s\n"
+            "outdir=%s/snaps\n"
+            "mkdir -p \"$outdir\"\n"
+            "has_rows=0\n"
+            "for a in \"$@\"; do [ \"$a\" = \"--rows\" ] && has_rows=1; done\n"
+            "printf '  DSOV=0x00000001 CRC=0x55 PLM=0xffffffff\\n'\n"
+            "if [ \"$has_rows\" -eq 1 ]; then\n"
+            "  outf=\"$outdir/snap-rows.json\"\n"
+            "  cp %s \"$outf\"\n"
+            "  echo \"saved $outf (0600)\"\n"
+            "else\n"
+            "  outf=\"$outdir/snap-pre.json\"\n"
+            "  echo '{}' > \"$outf\"\n"
+            "  echo \"saved $outf (0600)\"\n"
+            "fi\n"
+            "exit 0\n" % (inv_log, bdir, dirty_snap),
+            encoding="utf-8",
+        )
+        os.chmod(fake_py, 0o755)
+        fake_proc_mods = os.path.join(self.home, "fake-proc-mods-taint")
+        _P(fake_proc_mods).write_text("", encoding="utf-8")
+        fake_taint = os.path.join(self.home, "fake-taint-boot-id")
+        fake_boot_id_file = os.path.join(self.home, "fake-kernel-boot-id")
+        _P(fake_boot_id_file).write_text("boot-taint-77\n", encoding="utf-8")
+        fake_sys_root = os.path.join(self.home, "fake-sys-taint", "bus", "pci", "devices")
+        ssh_sh = (
+            "#!/bin/sh\n"
+            "cmd=\"\"\n"
+            "for arg in \"$@\"; do cmd=\"$arg\"; done\n"
+            "case \"$cmd\" in\n"
+            "  *boot_id*) echo \"boot-taint-77\"; exit 0 ;;\n"
+            "  *CIMP_ANCHOR_BEGIN*|*bench_id*) n=$(expr \"$cmd\" : 'CIMP_N=\\([0-9a-f]*\\)'); printf -- '---CIMP_ANCHOR_BEGIN-'\"$n\"'---\\nCIMP_ANCHOR_STATE=missing\\n---CIMP_ANCHOR_END-'\"$n\"'---\\n---CIMP_MACS_BEGIN-'\"$n\"'---\\nphys eth0 00:00:5e:00:00:01\\n---CIMP_MACS_END-'\"$n\"'---\\n'; exit 0 ;;\n"
+            "  mkdir\\ -p*) sh -c \"$cmd\"; exit $? ;;\n"
+            "  sha256sum*) sh -c \"$cmd\"; exit $? ;;\n"
+            "  bash\\ -s)\n"
+            "    sed -e \"s|/sys/bus/pci/devices|%s|g\" -e \"s|/proc/modules|%s|g\" -e \"s|/run/cimp-temp-driver-tainted.boot_id|%s|g\" -e \"s|/proc/sys/kernel/random/boot_id|%s|g\" | PATH=\"%s:$PATH\" bash -s\n"
+            "    exit $? ;;\n"
+            "esac\n"
+            "exit 0\n"
+        ) % (fake_sys_root, fake_proc_mods, fake_taint, fake_boot_id_file, fbin)
+        scp_sh = (
+            "#!/bin/sh\n"
+            "while [ $# -gt 0 ]; do\n"
+            "  case \"$1\" in -F|-o) shift 2 ;; -*) shift ;; *) break ;; esac\n"
+            "done\n"
+            "case \"$1\" in\n"
+            "  cimp-bench:*)\n"
+            "    cp \"${1#cimp-bench:}\" \"$2\"\n"
+            "    exit $?\n"
+            "    ;;\n"
+            "esac\n"
+            "dst=\"\"\n"
+            "for arg in \"$@\"; do\n"
+            "  case \"$arg\" in cimp-bench:*) dst=\"${arg#cimp-bench:}\";; esac\n"
+            "done\n"
+            "mkdir -p \"$dst\"\n"
+            "for arg in \"$@\"; do\n"
+            "  case \"$arg\" in cimp-bench:*) ;; *) [ -f \"$arg\" ] && cp \"$arg\" \"$dst\";; esac\n"
+            "done\n"
+            "exit 0\n"
+        )
+        for name, body in (("ssh", ssh_sh), ("scp", scp_sh), ("lsmod", "#!/bin/sh\nexit 0\n"), ("setpci", "#!/bin/sh\necho 0002\nexit 0\n")):
+            fp = os.path.join(fbin, name)
+            _P(fp).write_text(body, encoding="utf-8")
+            os.chmod(fp, 0o755)
+        lock_p = os.path.join(self.home, "vfi-taint.lock")
+        saved = {k: os.environ.get(k) for k in ("HOME", "CIMP_CONFIG", "PATH", "VFI_PICO_LOCK")}
+        try:
+            os.environ["HOME"] = self.home
+            os.environ["CIMP_CONFIG"] = self.cfg
+            os.environ["PATH"] = fbin + os.pathsep + os.environ["PATH"]
+            os.environ["VFI_PICO_LOCK"] = lock_p
+            cimp_mod.save_file({
+                "version": 1, "default_profile": "default",
+                "profiles": {"default": {
+                    "bench_host": "bench.example.lan", "power": "manual",
+                    "bench_mac": "00:00:5e:00:00:01", "bench_dir": bdir, "bench_py": fake_py,
+                }},
+            })
+            eff, _s, cards = cimp_mod.resolve("default")
+
+            # 1. Tainted boot file refuses before vfi_snap runs
+            _P(fake_taint).write_text("boot-taint-77\n", encoding="utf-8")
+            out1 = os.path.join(self.home, "tainted-snap.json")
+            with self.assertRaises(SystemExit) as cm1:
+                cp.capture_cold_snapshot(cimp_mod, "default", eff, cards, card_label="x", bdf="0000:05:00.0", label="cold", out_path=out1)
+            self.assertIn("bench boot tainted", str(cm1.exception))
+            self.assertFalse(os.path.exists(inv_log))
+            self.assertFalse(os.path.exists(out1))
+            self.assertEqual(cb.load_burnstate(cimp_mod, "default").get("fresh_cold_captures", {}), {})
+
+            # 2. Untainted boot with dirty RECONFIG_OVERRIDE refuses, quarantines, and records NO fresh_cold_capture
+            os.unlink(fake_taint)
+            out2 = os.path.join(self.home, "dirty-ro-snap.json")
+            with self.assertRaises(SystemExit) as cm2:
+                cp.capture_cold_snapshot(cimp_mod, "default", eff, cards, card_label="x", bdf="0000:05:00.0", label="cold", out_path=out2)
+            self.assertIn("RECONFIG_OVERRIDE=0x00000001", str(cm2.exception))
+            self.assertFalse(os.path.exists(out2))
+            self.assertTrue(os.path.exists(out2 + ".dirty-post-driver"))
+            self.assertEqual(cb.load_burnstate(cimp_mod, "default").get("fresh_cold_captures", {}), {})
+        finally:
+            for k, v in saved.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+
     def test_capture_cold_snapshot_large_lsmod_with_nvidia_refuses_exit_3_no_sigpipe(self):
         sys.path.insert(0, os.path.join(REPO, "tools", "cimp"))
         import cimp as cimp_mod

@@ -474,15 +474,21 @@ else:
     out["bdf"] = m["bdf"]
     out["pci_did"] = m["pci_did"]
     out["bound_driver"] = m["bound_driver"]
-    # Wake PCI runtime PM + enable memory decode on unbound/cold-booted 0x20b5/0x20c2 GPUs
+    # Wake PCI runtime PM + enable memory decode on unbound/pci-stub cold-booted 0x20b5/0x20c2 GPUs
     # (otherwise mmap(resource0) reads 0xffffffff on fresh cold boots before any driver binds).
-    if str(m.get("dev_path") or "").startswith("/sys/bus/pci/"):
-        for _rel, _val in (("power/control", "on\n"), ("enable", "1\n")):
-            try:
-                with open(os.path.join(m["dev_path"], _rel), "w", encoding="utf-8") as _wf:
-                    _wf.write(_val)
-            except OSError:
-                pass
+    if str(m.get("dev_path") or "").startswith("/sys/bus/pci/") and m.get("bound_driver", "") in ("", "pci-stub"):
+        try:
+            with open(os.path.join(m["dev_path"], "power/control"), "w", encoding="utf-8") as _wf:
+                _wf.write("on\n")
+        except OSError:
+            pass
+        try:
+            _en_p = os.path.join(m["dev_path"], "enable")
+            if os.path.exists(_en_p) and open(_en_p, encoding="utf-8").read().strip() == "0":
+                with open(_en_p, "w", encoding="utf-8") as _wf:
+                    _wf.write("1\n")
+        except OSError:
+            pass
         try:
             subprocess.run(["setpci", "-s", m["bdf"], "COMMAND=0x0006:0x0006"],
                            capture_output=True, text=True, timeout=5)
@@ -2043,7 +2049,9 @@ restore_stub() {
     # Re-wake PCI runtime PM + memory decode after rmmod nvidia so BAR0 stays readable on unbound 0x20b5
     if [ "$SYSFS_PCI" = "/sys/bus/pci" ]; then
       echo on > "${SYSFS_PCI}/devices/${BDF}/power/control" 2>/dev/null || true
-      echo 1 > "${SYSFS_PCI}/devices/${BDF}/enable" 2>/dev/null || true
+      if [ "$(cat "${SYSFS_PCI}/devices/${BDF}/enable" 2>/dev/null || echo 0)" = "0" ]; then
+        echo 1 > "${SYSFS_PCI}/devices/${BDF}/enable" 2>/dev/null || true
+      fi
       setpci -s "${BDF}" COMMAND=0x0006:0x0006 2>/dev/null || true
     fi
   fi
@@ -2201,12 +2209,18 @@ if ven != "0x10de" or did not in ("0x20c2", "0x20b5", "0x20f1", "0x20f5"):
     sys.exit(1)
 dev_path = os.path.join(sysfs_pci, "devices", bdf)
 if sysfs_pci == "/sys/bus/pci":
-    for _rel, _val in (("power/control", "on\n"), ("enable", "1\n")):
-        try:
-            with open(os.path.join(dev_path, _rel), "w", encoding="utf-8") as _wf:
-                _wf.write(_val)
-        except OSError:
-            pass
+    try:
+        with open(os.path.join(dev_path, "power/control"), "w", encoding="utf-8") as _wf:
+            _wf.write("on\n")
+    except OSError:
+        pass
+    try:
+        _en_p = os.path.join(dev_path, "enable")
+        if os.path.exists(_en_p) and open(_en_p, encoding="utf-8").read().strip() == "0":
+            with open(_en_p, "w", encoding="utf-8") as _wf:
+                _wf.write("1\n")
+    except OSError:
+        pass
     try:
         subprocess.run(["setpci", "-s", bdf, "COMMAND=0x0006:0x0006"],
                        capture_output=True, text=True, timeout=5)
@@ -3441,10 +3455,11 @@ def run_media_test(
                                             transport_err = "guarded bench wrapper SSH failed: %s" % e
                                             data = {"ok": False, "errors": [transport_err], "driver_state": ds}
                                         else:
-                                            if p.returncode != 0:
-                                                transport_err = "guarded bench wrapper exited rc=%d: %s" % (p.returncode, (p.stderr or p.stdout).strip()[:200])
                                             data = _extract_sentinel_json(p.stdout, PROBE_SENTINEL)
                                             rest = _extract_sentinel_json(p.stdout, RESTORE_SENTINEL) or {}
+                                            if p.returncode != 0:
+                                                if not (isinstance(data, dict) and data.get("errors")):
+                                                    transport_err = "guarded bench wrapper exited rc=%d: %s" % (p.returncode, (p.stderr or p.stdout).strip()[:200])
                                             if data is None:
                                                 data = {"ok": False, "errors": [transport_err or "guarded bench test produced no report"]}
                                             data["driver_restored"] = rest.get("driver_restored")
@@ -3541,7 +3556,8 @@ def format_media_summary_lines(res: dict) -> list[str]:
     rep = res.get("report") or {}
     gpu = rep.get("gpu") or {}
     if res.get("driver_not_loaded"):
-        lines.append("MEDIA / ECC TEST: DRIVER NOT LOADED")
+        _is_refusal = any(str(e or "").lstrip().upper().startswith("REFUSED:") for e in (res.get("errors") or []))
+        lines.append("MEDIA / ECC TEST: REFUSED" if _is_refusal else "MEDIA / ECC TEST: DRIVER NOT LOADED")
         ds = rep.get("driver_state") or {}
         if ds.get("bdf"):
             lines.append(

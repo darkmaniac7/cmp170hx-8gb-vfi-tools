@@ -22,3 +22,5 @@ ssh_config
 *-plan.json
 !tests/burn_fixtures/*-plan.json
 verify-brief-*
+# generated Node fuseplan test fixtures
+tools/fuseplan/tests/cases/
