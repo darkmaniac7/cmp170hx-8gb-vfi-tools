@@ -2445,9 +2445,47 @@ global.fetch = () => Promise.resolve({ ok: true, async json() { return payload; 
             self.assertEqual(p.returncode, 0, p.stderr)
             out = json.loads(p.stdout)
             pl = out["burn"]["plan"]
-            self.assertEqual(pl["burned_ops"], 2)
+            self.assertEqual(pl["burned_ops"], 0)
+            self.assertEqual(pl["matched_ops"], 2)
+            self.assertEqual(pl["progress_source"], "snapshot")
             self.assertEqual(pl["total_ops"], 2)
-            self.assertTrue(all(r["status"] == "burned" for r in pl["rows"]))
+            self.assertEqual(pl["rows_truncated"], 0)
+            self.assertTrue(all(r["status"] == "matched" for r in pl["rows"]))
+
+            # 41-row plan counts all 41 snapshot matches BEFORE 40-row display truncation
+            big_rows = list(die_rows)
+            big_burn = []
+            for idx in range(41):
+                rnum = 300 + idx
+                word = 0x41000001 + idx
+                big_rows[rnum] = hex(word)
+                big_burn.append({"row": rnum, "record": hex(word), "fields": [f"f{idx}"]})
+            (plans / "a10-plan.json").write_text(json.dumps({
+                "card": "a10", "sku": "8gb", "devid_target": "0x20b5",
+                "die_id_sha256": die_hex, "groups": ["compute"],
+                "burn": big_burn, "column_writes": [],
+            }), encoding="utf-8")
+            (plans / "a10-cold-ext-20261206T200000.json").write_text(json.dumps({
+                "label": "cold-ext", "utc": "2026-12-06T20:00:00Z", "bdf": "0000:01:00.0",
+                "identity": {"driver": "None", "device": "0x20b5", "die_id_sha256": die_hex},
+                "regs": {"DEVIDA": "0x000020b5", "DSOV": "0x1", "EN_SW_OVERRIDE": "0x0",
+                         "GFW_BOOT_118234": "0x000003ff", "GPC_DISABLE": "0x2", "FBP_DISABLE": "0x24"},
+                "rows": big_rows, "sm_status_now": 110, "sm_ceiling_nondefective": 110,
+            }), encoding="utf-8")
+            p41 = subprocess.run(
+                [sys.executable, "-I", str(cimp_py), "observe",
+                 "--logs", str(logs), "--profile-dir", str(pdir), "--json"],
+                capture_output=True, text=True, timeout=20,
+            )
+            self.assertEqual(p41.returncode, 0, p41.stderr)
+            big_pl = json.loads(p41.stdout)["burn"]["plan"]
+            self.assertEqual(big_pl["total_ops"], 41)
+            self.assertEqual(big_pl["burned_ops"], 0)
+            self.assertEqual(big_pl["matched_ops"], 41)
+            self.assertEqual(big_pl["progress_source"], "snapshot")
+            self.assertEqual(big_pl["rows_truncated"], 1)
+            self.assertEqual(len(big_pl["rows"]), 40)
+            self.assertTrue(all(r["status"] == "matched" for r in big_pl["rows"]))
             self.assertEqual(out["bench"]["driver"], "unbound")
             obs_html = (Path(__file__).resolve().parent.parent / "tools" / "cimp" / "observer.html").read_text(encoding="utf-8")
             self.assertIn("function shortTs(ts, sortMs)", obs_html)

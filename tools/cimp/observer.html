@@ -1435,9 +1435,14 @@
         set('plan-file', plan.file + (plan.sku ? ' (' + plan.sku + ')' : ''));
         set('plan-devid', plan.devid_target || 'target');
         const total = plan.total_ops || 0;
-        const done = plan.burned_ops || (bState.present && bState.last_verify_rc === 0 && !bState.verify_owed && (d.pipeline || {}).cold_verified ? total : 0);
+        const burned = plan.burned_ops || 0;
+        const matched = plan.matched_ops || 0;
+        const coldFallback = (burned === 0 && matched === 0 && bState.present && bState.last_verify_rc === 0 && !bState.verify_owed && (d.pipeline || {}).cold_verified);
+        const done = burned > 0 ? burned : (matched > 0 ? matched : (coldFallback ? total : 0));
         const pct = total ? Math.round((done / total) * 100) : 0;
-        set('plan-ops-label', done + ' / ' + total + ' fuse ops (' + (plan.burn_rows_total || 0) + ' IFF + ' + (plan.column_writes_total || 0) + ' col)');
+        const modeTag = burned > 0 ? ' burned' : (matched > 0 ? ' matched in snapshot' : (coldFallback && total > 0 ? ' verified' : ''));
+        const truncNote = (plan.rows_truncated || 0) > 0 ? '; showing ' + (Array.isArray(plan.rows) ? plan.rows.length : 40) : '';
+        set('plan-ops-label', done + ' / ' + total + ' fuse ops' + modeTag + ' (' + (plan.burn_rows_total || 0) + ' IFF + ' + (plan.column_writes_total || 0) + ' col' + truncNote + ')');
         set('plan-pct', pct + '%');
         const bar = el('plan-bar');
         if (bar && bar.style) bar.style.width = pct + '%';
@@ -1460,14 +1465,18 @@
           rbody.replaceChildren(
             ...rows.map((r) => {
               const tr = document.createElement('tr');
-              const isBurned = r.status === 'burned' || (done === total && total > 0);
+              const isBurned = r.status === 'burned' || (burned === total && total > 0);
+              const isMatched = !isBurned && (r.status === 'matched' || (matched === total && total > 0));
+              const isVerified = !isBurned && !isMatched && coldFallback && total > 0;
               tr.append(
                 makeNode('td', 'mono', r.kind === 'column' ? 'R' + r.row + ' b' + r.bit : 'R' + r.row),
                 makeNode('td', 'mono', r.kind),
                 makeNode('td', 'mono', (r.fields || []).join(', ')),
               );
               const stTd = document.createElement('td');
-              stTd.append(makeNode('span', 'tag ' + (isBurned ? 'ok' : ''), isBurned ? 'BURNED' : 'PLANNED'));
+              const stClass = isBurned ? 'ok' : ((isMatched || isVerified) ? 'info' : '');
+              const stText = isBurned ? 'BURNED' : (isMatched ? 'MATCHED IN SNAPSHOT' : (isVerified ? 'VERIFIED' : 'PLANNED'));
+              stTd.append(makeNode('span', 'tag ' + stClass, stText));
               tr.append(stTd);
               return tr;
             }),

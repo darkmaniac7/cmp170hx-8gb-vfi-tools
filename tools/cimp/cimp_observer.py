@@ -2045,6 +2045,7 @@ def _scan_plan_and_burn(root: Path, profile_dir: Path | None, active_card: str |
                     "status": "burned" if r in programmed_iff_rows else "planned",
                 })
             burned_ops = sum(1 for x in rows_detail if x["status"] == "burned")
+            plan_all_rows = rows_detail
             plan_summary = {
                 "file": pp.name,
                 "card": redact_text(p_card),
@@ -2057,6 +2058,9 @@ def _scan_plan_and_burn(root: Path, profile_dir: Path | None, active_card: str |
                 "column_writes_total": len(col_list),
                 "total_ops": len(rows_detail),
                 "burned_ops": burned_ops,
+                "matched_ops": 0,
+                "progress_source": "journal" if burned_ops else "none",
+                "rows_truncated": max(0, len(rows_detail) - 40),
                 "warnings_count": len(pdata.get("warnings") or []),
                 "rows": rows_detail[:40],
                 "target_geometry": {
@@ -2142,7 +2146,8 @@ def _scan_plan_and_burn(root: Path, profile_dir: Path | None, active_card: str |
                     _dm = _parse_u32(_cw.get("delta_mask") if _cw.get("delta_mask") is not None else _cw.get("wdata"))
                     if _rr is not None and _bb is not None:
                         _col_mask[(_rr, _bb)] = _dm if _dm else (1 << _bb)
-            for _rd in plan_summary.get("rows") or []:
+            _all_ops = locals().get("plan_all_rows") or plan_summary.get("rows") or []
+            for _rd in _all_ops:
                 _r = _rd.get("row")
                 if not isinstance(_r, int) or _r < 0 or _r >= len(ref_rows):
                     continue
@@ -2152,12 +2157,16 @@ def _scan_plan_and_burn(root: Path, profile_dir: Path | None, active_card: str |
                 if _rd.get("kind") == "iff":
                     _want_w = _iff_word.get(_r)
                     if _want_w and _live_w == _want_w:
-                        _rd["status"] = "burned"
+                        _rd["status"] = "matched"
                 elif _rd.get("kind") == "column":
                     _want_m = _col_mask.get((_r, _rd.get("bit")))
                     if _want_m and (_live_w & _want_m) == _want_m:
-                        _rd["status"] = "burned"
-            plan_summary["burned_ops"] = sum(1 for _x in (plan_summary.get("rows") or []) if _x.get("status") == "burned")
+                        _rd["status"] = "matched"
+            _matched_cnt = sum(1 for _x in _all_ops if _x.get("status") == "matched")
+            plan_summary["matched_ops"] = _matched_cnt
+            if _matched_cnt > 0:
+                plan_summary["progress_source"] = "snapshot"
+            plan_summary["rows"] = _all_ops[:40]
 
     briefs = []
     for d in dirs:
