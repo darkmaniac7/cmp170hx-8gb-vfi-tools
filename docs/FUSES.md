@@ -318,8 +318,7 @@ hardware decode; OFA API 5.0. The two single bits map onto NVJPG and OFA as a pa
   `fuseplan` target `OPT_SYS_PIPE_DEFECTIVE & 0xFF` directly and refuse any plan that disables `SYS_PIPE 0` when bit 0
   is not defective. For NVDEC, NVJPG and OFA, there is no pre-burn hardware defect
   register: on stock cards `OPT_*_DISABLE` is all ones, so `OPT_*_STATUS == OPT_*_DISABLE` is a consistency check only
-  and does not prove the engines are defect-free. Determine the keep-off mask for NVDEC (`0..0x1F`) and the NVJPG/OFA
-  pair (`0` or `1`) with a volatile functional sweep before burning, and verify engine output functionally afterwards.
+  and does not prove the engines are defect-free. On 10 GB cards, determine the keep-off mask for NVDEC (`0..0x1F`) and the NVJPG/OFA pair (`0` or `1`) with a volatile functional sweep before burning. On 8 GB cards, a pre-burn volatile driver sweep is not possible (opening `DSOV=0` requires VFI glitching under `pci-stub`, and `nvidia` must never be loaded onto a glitched card); use `tools/burn/media_sweep.py --owner-attest` (Mode B) to enable the engines, cold-boot, verify with `./cimp media test` (which checks NVDEC, NVJPG, OFA, per-engine `NVDEC0..4` BAR0 activity, and dmesg Xids), and burn a follow-up override row with `--media-keep-off-nvdec` / `--media-keep-off-nvjpg-ofa` only if a bad engine appears.
 - **MIG mode toggles reset the memory layout.** `nvidia-smi -mig 1` (or 0) runs an in-driver reset that drops the 64
   GiB geometry back to 8 GiB until a reboot; reboot right after toggling MIG mode.
 - Chain 1 bits 78 to 82 (display and display heads) are left alone: GA100 has no display hardware.

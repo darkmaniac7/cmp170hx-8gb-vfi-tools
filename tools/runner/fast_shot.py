@@ -113,6 +113,83 @@ def fast_pmbus_read(card, addr: int, reg: int, n: int, *, timeout_s: float = 0.2
     return bytes(card.read(addr, reg, n))
 
 
+def fast_trace(
+    card,
+    *,
+    fast_shot: bool = False,
+    timeout_s: float = 0.08,
+    total_s: float = 4.0,
+) -> list[int]:
+    """Read NVVDD ADC trace (`y`) returning as soon as the header sample count arrives.
+
+    Avoids the fixed 300 ms silence tail in upstream ga100vfi.glitch.Card.trace().
+    Falls back to card.trace() when fast_shot is False or serial.read_until is unavailable.
+    """
+    ser = getattr(card, "s", None)
+    if not fast_shot or ser is None or not hasattr(ser, "read_until"):
+        return list(card.trace())
+
+    orig_to = getattr(ser, "timeout", None)
+    deadline = time.monotonic() + max(0.2, float(total_s))
+    chunk_to = max(0.01, min(float(timeout_s), float(total_s)))
+    try:
+        if hasattr(ser, "timeout"):
+            ser.timeout = chunk_to
+        if hasattr(ser, "reset_input_buffer"):
+            ser.reset_input_buffer()
+        ser.write(b"y\n")
+        if hasattr(ser, "flush"):
+            ser.flush()
+
+        expected_n: int | None = None
+        vals: list[int] = []
+        idle_reads = 0
+        while time.monotonic() < deadline:
+            raw_line = ser.read_until(b"\n")
+            if not raw_line:
+                idle_reads += 1
+                if expected_n is not None and len(vals) >= expected_n:
+                    break
+                if expected_n is None and idle_reads >= 3:
+                    break
+                if expected_n is not None and idle_reads >= 2 and vals:
+                    break
+                continue
+            idle_reads = 0
+            line = raw_line.decode("utf-8", errors="replace").strip()
+            if not line:
+                if expected_n is not None and len(vals) >= expected_n:
+                    break
+                continue
+            if line.startswith("trace"):
+                if "built without DEBUG" in line:
+                    return []
+                for tok in line.split():
+                    if tok.startswith("n="):
+                        try:
+                            expected_n = max(0, int(tok[2:]))
+                        except ValueError:
+                            expected_n = None
+                        break
+                if expected_n == 0:
+                    return []
+                continue
+            for tok in line.split():
+                try:
+                    vals.append(int(tok, 16))
+                except ValueError:
+                    pass
+            if expected_n is not None and len(vals) >= expected_n:
+                break
+        return vals[:expected_n] if (expected_n is not None and expected_n > 0) else vals
+    finally:
+        if orig_to is not None and hasattr(ser, "timeout"):
+            try:
+                ser.timeout = orig_to
+            except Exception:
+                pass
+
+
 def fast_vrm_status(card, *, fast_shot: bool = False, timeout_s: float = 0.25) -> tuple[int, int]:
     """Read MP2888B STATUS_WORD (0x79) and READ_VOUT (0x8B).
 

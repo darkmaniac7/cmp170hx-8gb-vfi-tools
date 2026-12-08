@@ -639,27 +639,28 @@ class TestUIAdaptiveOnPoisonFastShotAndBurnAll(unittest.TestCase):
                     return real_popen(cmd, **kw)
 
                 with mock.patch.object(ui.subprocess, "Popen", side_effect=fake_popen):
-                    # 1. Adaptive default: --on-poison continue ON, --fast-shot OFF
+                    # 1. Adaptive default: --on-poison continue ON, --fast-shot ON (default fast mode)
                     st.hunt_mode_idx = idx_adapt
-                    self.assertFalse(st.adaptive_fast_shot)
+                    self.assertTrue(st.adaptive_fast_shot)
                     self.assertTrue(st.adaptive_on_poison_continue)
+                    self.assertEqual(st.advanced_options_summary(), "")
                     self.assertTrue(st.start_hunt(check_locks=False, check_remote_plan=False))
                     cmd1 = seen[-1]
                     self.assertIn("--on-poison", cmd1)
                     self.assertEqual(cmd1[cmd1.index("--on-poison") + 1], "continue")
                     p1 = json.loads(Path(cmd1[5]).read_text(encoding="utf-8"))
-                    self.assertNotIn("FAST_SHOT", p1.get("env") or {})
+                    self.assertEqual((p1.get("env") or {}).get("FAST_SHOT"), 1)
+                    self.assertEqual((p1.get("env") or {}).get("EARLY_CLASSIFY"), 1)
 
-                    # 2. Adaptive with [X] Fast Shot toggled ON -> plan carries FAST_SHOT=1 & EARLY_CLASSIFY=1
+                    # 2. Adaptive with [X] Fast Shot toggled OFF -> legacy timing, omits FAST_SHOT, shows --no-fast-shot
                     st.hunt_proc = None
                     st.toggle_adaptive_fast_shot()
-                    self.assertTrue(st.adaptive_fast_shot)
-                    self.assertIn("--fast-shot", st.advanced_options_summary())
+                    self.assertFalse(st.adaptive_fast_shot)
+                    self.assertIn("--no-fast-shot", st.advanced_options_summary())
                     self.assertTrue(st.start_hunt(check_locks=False, check_remote_plan=False))
                     cmd2 = seen[-1]
                     p2 = json.loads(Path(cmd2[5]).read_text(encoding="utf-8"))
-                    self.assertEqual((p2.get("env") or {}).get("FAST_SHOT"), 1)
-                    self.assertEqual((p2.get("env") or {}).get("EARLY_CLASSIFY"), 1)
+                    self.assertNotIn("FAST_SHOT", p2.get("env") or {})
 
                     # 3. Adaptive with [X] Adaptive On-Poison toggled to STOP -> omits --on-poison continue
                     st.hunt_proc = None
@@ -1504,6 +1505,130 @@ class TestAstra00c70faControllerModeAndDuplicateShotIds(unittest.TestCase):
             self.assertEqual(j_rep["arms"][0]["status"], "OK")
             self.assertEqual(j_rep["arms"][1]["status"], "WRONG_ARM_MODE")
             self.assertIn("early_classify=1", j_rep["reason"])
+
+
+class TestB279FastTraceAndSmartAutoTrace(unittest.TestCase):
+    def test_fast_trace_stops_at_header_count_and_handles_non_debug(self):
+        class _FakeSer:
+            def __init__(self, lines):
+                self._lines = list(lines)
+                self.timeout = 0.5
+                self.written = []
+                self.reads = 0
+
+            def reset_input_buffer(self):
+                pass
+
+            def write(self, data):
+                self.written.append(data)
+
+            def flush(self):
+                pass
+
+            def read_until(self, _eol=b"\n"):
+                self.reads += 1
+                if self._lines:
+                    return self._lines.pop(0)
+                return b""
+
+        class _FakeCard:
+            def __init__(self, lines):
+                self.s = _FakeSer(lines)
+
+            def trace(self):
+                raise AssertionError("fast_trace must not fall back when serial.read_until works")
+
+        c1 = _FakeCard([
+            b"trace n=4 sample_ns=240.0\n",
+            b"03a0 03b0 03c0 03d0\n",
+            b"\n",
+        ])
+        vals = fs.fast_trace(c1, fast_shot=True)
+        self.assertEqual(vals, [0x03A0, 0x03B0, 0x03C0, 0x03D0])
+        self.assertEqual(c1.s.written, [b"y\n"])
+        self.assertEqual(c1.s.reads, 2)
+
+        c2 = _FakeCard([b"trace: built without DEBUG\n"])
+        self.assertEqual(fs.fast_trace(c2, fast_shot=True), [])
+        self.assertEqual(c2.s.reads, 1)
+
+    def test_smart_auto_trace_skips_repeat_unders_and_feeds_partial_poison_to_trough(self):
+        td_ctx = tempfile.TemporaryDirectory()
+        self.addCleanup(td_ctx.cleanup)
+        td_p = Path(td_ctx.name)
+        drive = os.path.join(ROOT, "tests", "fake", "drive.py")
+        runner = os.path.join(ROOT, "tools", "runner", "adaptive_shots.py")
+
+        def _run_trough(shots_csv: str, trace_env: str, budget: int):
+            sub = td_p / ("run_" + (trace_env or "auto") + "_" + str(len(shots_csv)))
+            sub.mkdir(exist_ok=True)
+            log_p = sub / "fake.log"
+            env = {
+                "PATH": os.environ.get("PATH", ""),
+                "PYTHONPATH": os.path.join(ROOT, "tests", "fake"),
+                "FAKE_LOG": str(log_p),
+                "FAKE_SHOTS": shots_csv,
+                "FAKE_V": "clk=400 MHz  nvvdd=0.7500 V  sample_ns=240.0  last reset: power-on  fw=lab-psr1-push3-debug",
+                "FAKE_TRACE_DELTA": "-50",
+                "FAKE_TRACE_BASE": "756",
+                "VFI_BDF": "0000:05:00.0",
+                "VFI_PORT": "/dev/null",
+                "FLOOR": "338",
+                "ADAPT_STATE": str(sub / "state.json"),
+                "ADAPT_WIN": str(sub / "win.json"),
+                "ADAPT_JSONL": str(sub / "adaptive.jsonl"),
+                "CIMP_BOOT_BUDGET_PATH": str(sub / "budget.json"),
+                "SENTINEL": "0x820410",
+                "GFW_WAIT": "0.2",
+                "RESTORE_WAIT": "0.5",
+                "FAST_SHOT": "1",
+                "EARLY_CLASSIFY": "1",
+                "POISON_RESET": "1",
+                "PARTIAL_CONTINUE": "1",
+                "TRACE": trace_env,
+            }
+            cfg = json.dumps({
+                "mode": "trough",
+                "min_v": 338,
+                "max_v": 406,
+                "allow_overlap": True,
+                "budget": budget,
+            })
+            p = subprocess.run(
+                [sys.executable, drive, runner, "b279", cfg],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=20,
+            )
+            return p.returncode, p.stdout + p.stderr
+
+        # Smart auto trace: cond shot 0 skipped, calibration + first shot of each cell + partial/poison/goldilocks traced,
+        # repeat clean unders at already-traced cells skipped!
+        rc, out = _run_trough("u,u,u,u,u,u,u,u,p,R,g", "", budget=15)
+        self.assertEqual(rc, 0, out)
+        self.assertIn(">>> GOLDILOCKS HELD", out)
+        self.assertNotIn("trace step 0 ", out)
+        self.assertIn("outcome=partial ", out)
+        self.assertIn("outcome=poison ", out)
+        tr_lines = [ln for ln in out.splitlines() if ln.startswith("trace step ")]
+        sh_lines = [ln for ln in out.splitlines() if ln.startswith("SHOT ")]
+        self.assertGreaterEqual(len(tr_lines), 4)
+        self.assertLess(len(tr_lines), len(sh_lines))
+
+        # Explicit TRACE=1 still traces every single shot
+        rc1, out1 = _run_trough("u,u,u,u,g", "1", budget=10)
+        self.assertEqual(rc1, 0, out1)
+        tr1 = [ln for ln in out1.splitlines() if ln.startswith("trace step ")]
+        sh1 = [ln for ln in out1.splitlines() if ln.startswith("SHOT ")]
+        self.assertEqual(len(tr1), len(sh1))
+
+        # Early-closed shots (code b: GFW=0x301, DSOV=1, CRC=0x55, PLM=0xffffffff) MUST NOT trigger stall_01!
+        rc_b, out_b = _run_trough("b,b,b,b,b,b,b,b,g", "", budget=12)
+        self.assertEqual(rc_b, 0, out_b)
+        self.assertIn(">>> GOLDILOCKS HELD", out_b)
+        self.assertNotIn("stall_01", out_b)
+        self.assertIn("early_closed=1", out_b)
 
 if __name__ == "__main__":
     unittest.main()

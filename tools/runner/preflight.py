@@ -8,6 +8,7 @@ Records this card's values. Fails on: wrong firmware, VRM left under PMBus contr
 holding its fast value (an interrupted shot: power the card fully off), or read errors."""
 import os
 import sys
+import time
 _HERE = os.path.dirname(os.path.abspath(__file__))
 for _d in (_HERE, os.path.dirname(_HERE)):
     if _d not in sys.path:
@@ -26,25 +27,38 @@ except OSError as _e:
     print("PREFLIGHT FAILED (1 problem(s)): do not glitch until reviewed")
     sys.exit(1)
 bad = 0
+fail_notes = []
 try:
     with Card(port) as c:
         st = c.status()
         print("pico v:", st.replace("\n", " | ")[:300])
         if "fw=lab-psr1" not in st:
-            print("FAIL: the Pico is not running the lab firmware (fw=lab-psr1). The stock firmware would write its author's VRM profile onto this card."); bad += 1
+            print("FAIL: the Pico is not running the lab firmware (fw=lab-psr1). The stock firmware would write its author's VRM profile onto this card."); bad += 1; fail_notes.append("Pico firmware is not lab-psr1")
         pwd, e1 = c.lock_status()
         print(f"pico z: pwd_unlocked={pwd} e1={e1:#06x} ({'GPU PWM-VID control (stock)' if e1 == 0xC2EA else 'PMBus control!' if e1 == 0xC2FA else 'unexpected'})")
         if e1 != 0xC2EA:
-            print("FAIL: VRM is not under GPU PWM-VID control: hand it back (firmware command 'w', or park.py) and review"); bad += 1
+            print("FAIL: VRM is not under GPU PWM-VID control: hand it back (firmware command 'w', or park.py) and review"); bad += 1; fail_notes.append(f"VRM left in PMBus control (e1={e1:#06x} != 0xc2ea)")
+        def _read_word_once_retry(reg_addr: int) -> int:
+            try:
+                d = c.read(0x25, reg_addr, 2)
+                return d[0] | d[1] << 8
+            except Exception as ex1:
+                if "I2C ERR -1" not in str(ex1):
+                    raise
+                time.sleep(0.10)
+                d = c.read(0x25, reg_addr, 2)
+                return d[0] | d[1] << 8
+
         vals = {}
         for reg in AUTHOR:
             try:
-                d = c.read(0x25, reg, 2); v = d[0] | d[1] << 8
+                v = _read_word_once_retry(reg)
             except Exception as ex:
-                print(f"  MP2888B reg {reg:#04x}: read failed ({ex})"); bad += 1; continue
+                print(f"  MP2888B reg {reg:#04x}: read failed ({ex})"); bad += 1; fail_notes.append(f"MP2888B reg {reg:#04x}: read failed ({ex})"); continue
             vals[reg] = v
             if v == FAST[reg]:
-                note = "HOLDS ITS FAST VALUE: interrupted shot? power the card fully off before glitching"; bad += 1
+                note = "HOLDS ITS FAST VALUE: interrupted shot? power the card fully off before glitching"
+                fail_notes.append(f"MP2888B reg {reg:#04x} HOLDS ITS FAST VALUE"); bad += 1
             elif v == AUTHOR[reg]:
                 note = "same as the firmware author's card"
             else:
@@ -53,14 +67,16 @@ try:
         print("card profile:", " ".join(f"{r:02x}={v:04x}" for r, v in vals.items()))
         for name, reg in (("VOUT_MIN 0x1F", 0x1F), ("VOUT_COMMAND 0x21", 0x21), ("READ_VOUT 0x8B", 0x8B), ("READ_TEMP1 0x8D", 0x8D), ("STATUS_WORD 0x79", 0x79)):
             try:
-                d = c.read(0x25, reg, 2); v = d[0] | d[1] << 8
+                v = _read_word_once_retry(reg)
                 extra = ""
                 if reg in (0x21, 0x1F): extra = f" (~{v * 6.25:.1f} mV at 6.25 mV/LSB)"
                 if reg == 0x8D: extra = f" (raw {v}: {v * 0.125:.2f} C if 0.125 C/LSB, {v * 0.1:.1f} C if 0.1 C/LSB; format unconfirmed, watch the trend)"
                 print(f"  {name} = {v:#06x}{extra}")
             except Exception as ex:
-                print(f"  {name}: read failed ({ex})"); bad += 1
+                print(f"  {name}: read failed ({ex})"); bad += 1; fail_notes.append(f"{name}: read failed ({ex})")
 finally:
     os.close(_pico_lock)
+if bad > 0 and fail_notes:
+    print("FAIL SUMMARY:", "; ".join(fail_notes[:3]))
 print("PREFLIGHT", "OK" if bad == 0 else f"FAILED ({bad} problem(s)): do not glitch until reviewed")
 sys.exit(0 if bad == 0 else 1)

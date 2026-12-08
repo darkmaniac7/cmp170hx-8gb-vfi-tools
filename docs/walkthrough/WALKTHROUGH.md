@@ -3324,7 +3324,9 @@ pointing at the extended snapshot from Step 3. It has two modes.
 
 #### Mode B: owner attestation
 
-Use this when you ran the sweep by hand and have no structured log:
+**8 GB CMP 170HX cards:** Pre-burn volatile driver testing only works on 10 GB cards (`cmpunlocker`). On an 8 GB card you cannot load `nvidia` onto a glitched hold, so use Mode B (`--owner-attest`, typing `ACCEPT UNTESTED <card>`) with `--nvdec-mask 0 --nvjpg-ofa 0` to enable the engines, cold-boot, and verify functionally afterwards with `./cimp media test` (or Stage 7 `[T]` -> `[K] MEDIA OK`). If an engine fails post-burn, burn a single follow-up override row to keep that engine off.
+
+Use Mode B on 8 GB cards (or on 10 GB cards when you ran the sweep by hand with no structured log):
 
 ```
 python3 tools/burn/media_sweep.py --snap ~/.config/cimp/profiles/default/plans/card1-cold-ext-<time>.json \

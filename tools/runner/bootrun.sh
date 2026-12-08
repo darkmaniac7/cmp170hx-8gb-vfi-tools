@@ -51,7 +51,7 @@ if [ "${NOCYCLE:-0}" = "auto" ]; then
   # independent bench safety budget ledger is clean and under SHOTCAP.
   # Never power-cycle on HOLD:*, STOP:*, AMBIGUOUS:*, unexpected output, or SSH failure.
   # shellcheck disable=SC2046
-  _hchk=$(ssh -o ConnectTimeout=3 $(ssh_batch) "$H" "python3 -I - $(printf '%q ' "${CARD_BDF:-}" "${SENTINEL:-0x820410}" "${SENTINEL_EXPECT:-}" "${GLITCH_CMDLINE:-}" "${SHOTCAP:-450}" "${CIMP_BOOT_BUDGET_PATH:-/run/cimp-boot-budget.json}" "${CIMP_TEMP_DRIVER_TAINT_FILE:-/run/cimp-temp-driver-tainted.boot_id}")" <<'HPY' 2>/dev/null
+  _hchk=$(ssh -o ConnectTimeout=3 $(ssh_batch) "$H" "python3 -I - $(printf '%q ' "${CARD_BDF:-}" "${SENTINEL:-0x820410}" "${SENTINEL_EXPECT:-}" "${GLITCH_CMDLINE:-}" "${SHOTCAP:-450}" "${CIMP_BOOT_BUDGET_PATH:-/run/cimp-boot-budget.json}" "${CIMP_TEMP_DRIVER_TAINT_FILE:-/run/cimp-temp-driver-tainted.boot_id}" "${BENCH_PY:-}" "${PORT:-}" "${BENCH_DIR:-}")" <<'HPY' 2>/dev/null
 import glob, json, mmap, os, re, struct, subprocess, sys
 
 ALLOWED_DIDS = {"0x20c2", "0x20b5"}
@@ -70,6 +70,9 @@ if shotcap < 0:
     print("STOP:invalid_shotcap"); sys.exit(0)
 budget_path = (sys.argv[6] if len(sys.argv) > 6 and sys.argv[6] else "/run/cimp-boot-budget.json").strip()
 taint_path = (sys.argv[7] if len(sys.argv) > 7 and sys.argv[7] else "/run/cimp-temp-driver-tainted.boot_id").strip()
+pyv_path = (sys.argv[8] if len(sys.argv) > 8 else "").strip()
+pico_port = (sys.argv[9] if len(sys.argv) > 9 else "").strip()
+bench_dir = (sys.argv[10] if len(sys.argv) > 10 else "").strip()
 
 if cmdw:
     try:
@@ -276,6 +279,36 @@ if budget_path and os.path.lexists(budget_path):
             print("STOP:BUDGET_CORRUPT"); sys.exit(0)
         if rshots >= shotcap:
             print("CYCLE:BUDGET_EXHAUSTED"); sys.exit(0)
+
+# 6. Only after BAR0 proved cold-clean (EN_SW=0, DSOV=1, GFW=0xff, CRC=0x55), check VRM e1 via Pico z:
+# if a prior interrupted/failed shot left the VRM in PMBus control (e1 != 0xc2ea), cycle cleanly instead of dead-ending in preflight.
+if pyv_path and pico_port and os.path.exists(pico_port) and os.path.exists(pyv_path):
+    try:
+        _vrm_code = (
+            "import fcntl, os, sys, time\n"
+            "from ga100vfi.glitch import Card\n"
+            "lp = os.environ.get('VFI_PICO_LOCK', '/run/lock/vfi-pico.lock')\n"
+            "fd = os.open(lp, os.O_CREAT | os.O_RDWR, 0o600)\n"
+            "try:\n"
+            "    dl = time.monotonic() + 2.0\n"
+            "    while True:\n"
+            "        try:\n"
+            "            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB); break\n"
+            "        except BlockingIOError:\n"
+            "            if time.monotonic() >= dl: raise\n"
+            "            time.sleep(0.05)\n"
+            "    with Card(sys.argv[1]) as c:\n"
+            "        _p, e1 = c.lock_status()\n"
+            "    print('E1=0x%04x' % e1)\n"
+            "finally:\n"
+            "    os.close(fd)\n"
+        )
+        _vr = subprocess.run([pyv_path, "-I", "-c", _vrm_code, pico_port, bench_dir], capture_output=True, text=True, timeout=6)
+        _m_e1 = re.search(r"E1=(0x[0-9a-fA-F]+)", _vr.stdout or "")
+        if _m_e1 and int(_m_e1.group(1), 16) != 0xC2EA:
+            print("CYCLE:VRM_E1=%s" % _m_e1.group(1).lower()); sys.exit(0)
+    except Exception:
+        pass
 
 print("OK:%s:%s" % (b, bid))
 HPY

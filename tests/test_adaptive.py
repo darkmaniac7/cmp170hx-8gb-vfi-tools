@@ -76,6 +76,51 @@ class TestAdaptiveSampler(unittest.TestCase):
         self.assertGreaterEqual(s2.v_dip_mv, 280)
         self.assertLessEqual(s2.v_dip_mv, 380)
 
+
+    def test_turbo_shallow_first_nvvdd_calibration_cliff_escape_and_rc3_rc11_parsing(self):
+        """Regressions:
+        1) TurboPlanner starts shallow (~381 mV) instead of random deep 350 mV on Shot 0.
+        2) Online nvvdd trace_summary calibrates d_card_mv and seeds uncalibrated regimes.
+        3) 1-VID-step fast_single cliff (369 under / 362 poison) escapes the 12-shot fast_single lock.
+        4) goldilocks_hunt classify_boot reports real PREFLIGHT FAILED / STOP reasons instead of benign 'boot reuse:' or 'bootrun exit 11'.
+        """
+        tp = AS.TurboPlanner(mode="turbo", min_v=338, max_v=406, allow_overlap=True, rng=random.Random(123))
+        s0 = tp.next_shot()
+        self.assertEqual(s0.regime, "fast_single")
+        self.assertGreaterEqual(s0.v_dip_mv, 375)
+
+        # Feed valid first=0 nvvdd trace -> calibrates d_card_mv = -47.0 and seeds slow_edge/push3_overlap v_hint = 381
+        tp.record(s0, "under", trace_summary={"n": 200, "base_mv": 754, "trough_mv": s0.v_dip_mv - 47}, is_first=False)
+        self.assertEqual(tp.d_card_mv, -47.0)
+        self.assertAlmostEqual(tp.planners["slow_edge"].seed_arm.vmodel.v_hint, 381.0, places=1)
+
+        # Simulate tight 1-step cliff (369 under, 362 poison/over) -> escapes fast_single lock before 12 shots
+        rs_u = AS.RegimeShot("fast_single", 369, -60, 1, 198, 650, 1, 117, 150, 0, False, (117, 198))
+        rs_o = AS.RegimeShot("fast_single", 362, -60, 1, 198, 650, 1, 117, 150, 0, False, (117, 198))
+        tp.record(rs_u, "under")
+        tp.record(rs_o, "over")
+        self.assertTrue(tp._fast_cliff_escaped)
+        regimes_seen = {tp.next_shot().regime for _ in range(15)}
+        self.assertTrue(bool(regimes_seen - {"fast_single"}), f"did not escape fast_single: {regimes_seen}")
+
+        # rc=3 with benign boot reuse + PREFLIGHT FAILED must report PREFLIGHT FAILED + I2C cause, not 'boot reuse:'
+        out_pf = (
+            "boot reuse: bench GPU 0000:01:00.0 is already healthy (boot_id abc); skipping power cycle\n"
+            "PREFLIGHT FAILED (1 problem(s)): do not glitch until reviewed\n"
+            "  STATUS_WORD 0x79: read failed (I2C ERR -1)\n"
+        )
+        kind3, _st3, txt3 = GH.classify_boot(out_pf, 3)
+        self.assertEqual(kind3, "unknown")
+        self.assertIn("PREFLIGHT FAILED", txt3)
+        self.assertIn("STATUS_WORD 0x79: read failed (I2C ERR -1)", txt3)
+        self.assertNotIn("boot reuse:", txt3)
+
+        # rc=11 with non-stall STOP line must report STOP reason, not 'bootrun exit 11'
+        out_wf = "STOP: PMBus/setup writes failed or unreported (3). Power cycle\n"
+        kind11, _st11, txt11 = GH.classify_boot(out_wf, 11)
+        self.assertEqual(kind11, "unknown")
+        self.assertIn("PMBus/setup writes failed", txt11)
+
     def test_turbo_planner_push2_legality_strict(self):
         """With allow_overlap=False, every emitted shot across 150 steps must be push2-legal."""
         tp = AS.TurboPlanner(mode="turbo", min_v=338, max_v=406, allow_overlap=False, rng=random.Random(7))
@@ -293,7 +338,7 @@ class TestStage4UXAndVerifyLive(unittest.TestCase):
         st = ui.UIState(cimp_mod, "default", card_label="t1", snap_path=self.snap_p, start_stage=4)
         self.assertEqual(ui.HUNT_MODES[0]["key"], "adaptive")
         self.assertEqual(st.hunt_mode_idx, 0)
-        self.assertEqual(st.adaptive_submode, "turbo")
+        self.assertEqual(st.adaptive_submode, "trough")
         die_sha = st._warm_start_die_id_sha256()
         self.assertTrue(die_sha)
         ws_p = st.warm_start_path()

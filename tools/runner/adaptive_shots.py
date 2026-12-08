@@ -149,13 +149,17 @@ STOP_FLAG = [False]
 def tr_summary(mv: list[float], ns: float = 240.0) -> dict:
     """Summarize an NVVDD ADC waveform trace (matches bisect_shots.tr_summary)."""
     import statistics as stx
-    if len(mv) < 50:
-        return {"n": len(mv)}
-    sm = [stx.median(mv[max(0, k - 4):k + 5]) for k in range(len(mv))]
+    n = len(mv)
+    if n < 50:
+        return {"n": n}
+    sm = [
+        sorted(mv[k - 4:k + 5])[4] if (4 <= k < n - 4) else stx.median(mv[max(0, k - 4):k + 5])
+        for k in range(n)
+    ]
     base = stx.median(sm[:40])
     lo = min(sm)
     return {
-        "n": len(mv),
+        "n": n,
         "base_mv": round(base),
         "trough_mv": round(lo),
         "us_below_base_minus_100": round(sum(1 for x in sm if x < base - 100) * ns / 1000.0, 1),
@@ -626,18 +630,31 @@ def release_check(raw: str, allow_overlap: bool = False) -> str | None:
 def recovery_reset(card: Card) -> str:
     """Issue one 100 ms PEX_RST pulse ('r') and verify healthy_locked readback."""
     try:
-        rr = card.cmd("r", wait=0.5, total=3.0)
+        rr = card.cmd("r", wait=0.5, total=3.0, until="released" if FAST_SHOT else None)
     except Exception as e:
         return "reset failed: %s" % e
     if "released" not in (rr or ""):
         return "no 'released' reply to r"
-    if not restore(BDF, wait_s=min(RESTORE_WAIT, 3.5)):
+    ok_rest = (
+        FS.fast_restore_bar0(
+            BDF,
+            wait_s=min(RESTORE_WAIT, 3.5),
+            poll_s=RESTORE_POLL_MS / 1000.0,
+            restore_fn=restore,
+            bar0_cls=Bar0,
+            fast_shot=FAST_SHOT,
+        )
+        if FS is not None
+        else bool(restore(BDF, wait_s=min(RESTORE_WAIT, 3.5)))
+    )
+    if not ok_rest:
         return "link not restored"
     with Bar0(BDF) as bar:
         o2 = look(bar)
         deadline = time.monotonic() + GFW_WAIT
+        gfw_poll_s = 0.02 if FAST_SHOT else 0.15
         while o2["state"] == "booting" and time.monotonic() < deadline:
-            time.sleep(0.15)
+            time.sleep(gfw_poll_s)
             o2 = look(bar)
     return o2["state"]
 
@@ -646,6 +663,7 @@ def poison_reset(card: Card) -> str | None:
     """Poll GFW readiness passively (read-only), then issue one 100 ms PEX_RST."""
     deadline = time.monotonic() + GFW_WAIT
     gfw_ok = False
+    gfw_poll_s = 0.02 if FAST_SHOT else 0.15
     while True:
         try:
             with Bar0(BDF) as bar:
@@ -659,7 +677,7 @@ def poison_reset(card: Card) -> str | None:
             break
         if time.monotonic() >= deadline:
             return "GFW not ready (0x%08x)" % gfw
-        time.sleep(0.15)
+        time.sleep(gfw_poll_s)
     if not gfw_ok:
         return "GFW not ready"
     return recovery_reset(card)
@@ -862,12 +880,17 @@ def main() -> int:
         )
         return 9
 
-    if TRACE_ENV == "1":
+    if TRACE_ENV in ("1", "true", "yes"):
         trace_enabled = True
-    elif TRACE_ENV == "0":
+        trace_all = True
+    elif TRACE_ENV in ("0", "false", "no"):
         trace_enabled = False
+        trace_all = False
     else:
-        trace_enabled = bool(req_mode == "trough" and fw_debug)
+        trace_enabled = bool(req_mode in ("trough", "turbo") and fw_debug)
+        trace_all = False
+    trace_smart = bool(trace_enabled and not trace_all)
+    traced_cells: set[tuple[str, int, int]] = set()
     v_closed_cfg = (
         CFG.get("v_closed_mv")
         if die_ok and isinstance(CFG.get("v_closed_mv"), (int, float)) and not isinstance(CFG.get("v_closed_mv"), bool)
@@ -1109,19 +1132,60 @@ def main() -> int:
                 getattr(rep, "writes_failed", None),), flush=True)
             sys.exit(11)
         mistimed_why = release_check(raw, allow_overlap=rshot.allow_overlap)
-        t_sum: dict | None = None
-        if trace_enabled:
+
+        def _maybe_pull_trace(
+            ck_s: str,
+            regs_d: dict,
+            *,
+            stalled_b: bool = False,
+            sent0_b: bool = False,
+            force: bool = False,
+        ) -> dict | None:
+            if not trace_enabled:
+                return None
+            if trace_smart and not force:
+                if planner.mode == "trough" and not getattr(planner, "has_trace", True):
+                    return None
+                crc_v = regs_d.get("CRC")
+                plm_v = regs_d.get("PLM")
+                boring_under = (
+                    ck_s == "under"
+                    and not stalled_b
+                    and not sent0_b
+                    and (crc_v is None or crc_v == 0x55)
+                    and (plm_v is None or plm_v == 0xFFFFFFFF)
+                )
+                if n_idx == 0 and boring_under:
+                    return None
+                cell_k = (rshot.regime, int(rshot.v_dip_mv), int(rshot.fast))
+                need_cal = (
+                    getattr(planner, "d_card_mv", None) is None
+                    or len(getattr(planner, "d_samples", ())) < 3
+                    or getattr(planner, "phase", "") == "calibrate"
+                )
+                if boring_under and (not need_cal) and (cell_k in traced_cells) and ((n_idx % 12) != 0):
+                    return None
             try:
-                raw_tr = card.trace()
+                raw_tr = FS.fast_trace(card, fast_shot=FAST_SHOT) if FS is not None else card.trace()
                 mv = [round(x * 3300.0 / 4096.0, 1) for x in raw_tr]
-                t_sum = tr_summary(mv)
+                ts_out = tr_summary(mv)
                 print(
                     "trace step %d v=%d td=%d pw=%d vr=%d f=%d: %s"
-                    % (step_idx, rshot.v_dip_mv, rshot.td_us, rshot.pw_us, rshot.v_restore_mv, rshot.fast, t_sum),
+                    % (step_idx, rshot.v_dip_mv, rshot.td_us, rshot.pw_us, rshot.v_restore_mv, rshot.fast, ts_out),
                     flush=True,
                 )
+                if n_idx > 0 and isinstance(ts_out, dict):
+                    try:
+                        import trough_hunter as TH
+                        ok_v, _tr, _bs, _why = TH.validate_trace_summary(ts_out, rshot.v_dip_mv)
+                        if ok_v:
+                            traced_cells.add((rshot.regime, int(rshot.v_dip_mv), int(rshot.fast)))
+                    except ImportError:
+                        traced_cells.add((rshot.regime, int(rshot.v_dip_mv), int(rshot.fast)))
+                return ts_out
             except Exception as e:
                 print("trace step %d failed: %s" % (step_idx, e), flush=True)
+                return None
 
         # Check controller health immediately after shot (legacy 50 ms + Card.read, or fast newline I2C in --fast-shot)
         try:
@@ -1137,6 +1201,7 @@ def main() -> int:
             sys.exit(9)
         t_after_vrm = time.monotonic()
         if (sw & 0x40) or vo < 500:
+            t_sum = _maybe_pull_trace("latch", {}, force=True)
             shot_line(n_idx, step_idx, rshot, "latch", {}, "CONTROLLER OFF sw=0x%04x vo=%d" % (sw, vo))
             if n_idx > 0:
                 planner.record(rshot, "lost", trace_summary=t_sum, is_first=False, latched=True)
@@ -1163,10 +1228,12 @@ def main() -> int:
         if not restored:
             if mistimed_why:
                 out = "MISTIMED (%s; lost)" % mistimed_why
+                t_sum = _maybe_pull_trace("mistimed", {}, force=True)
                 shot_line(n_idx, step_idx, rshot, "mistimed", {}, out)
                 _record_timing("mistimed", {}, t0=t_shot_start, t_after_attempt=t_after_attempt,
                                t_after_vrm=t_after_vrm, t_after_restore=t_after_restore, t_end=time.monotonic())
                 return "mistimed", {}, out, False, False, t_sum
+            t_sum = _maybe_pull_trace("lost", {}, force=True)
             shot_line(n_idx, step_idx, rshot, "lost", {}, "lost")
             _record_timing("lost", {}, t0=t_shot_start, t_after_attempt=t_after_attempt,
                            t_after_vrm=t_after_vrm, t_after_restore=t_after_restore, t_end=time.monotonic())
@@ -1196,6 +1263,7 @@ def main() -> int:
                     o = look(bar, sent0=SENT0_CONTINUE)
                 elif sk == "dsov0_unconfirmed":
                     out = "dsov0_unconfirmed stall (%s%s)" % (stxt, ("; MISTIMED: " + mistimed_why) if mistimed_why else "")
+                    t_sum = _maybe_pull_trace("dsov0_unconfirmed", sregs, stalled_b=True, force=True)
                     shot_line(n_idx, step_idx, rshot, "dsov0_unconfirmed", sregs, out, stall=True)
                     _record_timing("dsov0_unconfirmed", sregs, t0=t_shot_start, t_after_attempt=t_after_attempt,
                                    t_after_vrm=t_after_vrm, t_after_restore=t_after_restore, t_end=time.monotonic())
@@ -1203,35 +1271,41 @@ def main() -> int:
                 elif sk == "dsov0":
                     if mistimed_why:
                         out = "dsov0 stall (%s; MISTIMED: %s)" % (stxt, mistimed_why)
+                        t_sum = _maybe_pull_trace("dsov0_mistimed", sregs, stalled_b=True, force=True)
                         shot_line(n_idx, step_idx, rshot, "dsov0_mistimed", sregs, out, stall=True)
                         _record_timing("dsov0_mistimed", sregs, t0=t_shot_start, t_after_attempt=t_after_attempt,
                                        t_after_vrm=t_after_vrm, t_after_restore=t_after_restore, t_end=time.monotonic())
                         return "dsov0_mistimed", sregs, out, True, False, t_sum
                     out = "dsov0 stall (%s)" % stxt
+                    t_sum = _maybe_pull_trace("partial", sregs, stalled_b=True, force=True)
                     shot_line(n_idx, step_idx, rshot, "partial", sregs, out, stall=True)
                     _record_timing("partial", sregs, t0=t_shot_start, t_after_attempt=t_after_attempt,
                                    t_after_vrm=t_after_vrm, t_after_restore=t_after_restore, t_end=time.monotonic())
                     return "partial", sregs, out, True, False, t_sum
                 elif mistimed_why:
                     out = "MISTIMED (%s; stall %s)" % (mistimed_why, stxt)
+                    t_sum = _maybe_pull_trace("mistimed", sregs, stalled_b=True, force=True)
                     shot_line(n_idx, step_idx, rshot, "mistimed", sregs, out, stall=True)
                     _record_timing("mistimed", sregs, t0=t_shot_start, t_after_attempt=t_after_attempt,
                                    t_after_vrm=t_after_vrm, t_after_restore=t_after_restore, t_end=time.monotonic())
                     return "mistimed", sregs, out, True, False, t_sum
                 elif sk == "poison":
                     out = "poisoned stall (%s)" % stxt
+                    t_sum = _maybe_pull_trace("poison", sregs, stalled_b=True, force=True)
                     shot_line(n_idx, step_idx, rshot, "poison", sregs, out, stall=True)
                     _record_timing("poison", sregs, t0=t_shot_start, t_after_attempt=t_after_attempt,
                                    t_after_vrm=t_after_vrm, t_after_restore=t_after_restore, t_end=time.monotonic())
                     return "poison", sregs, out, True, False, t_sum
                 elif sk == "stalled":
                     out = "booting GFW=0x%08x (%s)" % (sregs.get("GFW", 0), stxt)
+                    t_sum = _maybe_pull_trace("stall", sregs, stalled_b=True, force=True)
                     shot_line(n_idx, step_idx, rshot, "stall", sregs, out, stall=True)
                     _record_timing("stall", sregs, t0=t_shot_start, t_after_attempt=t_after_attempt,
                                    t_after_vrm=t_after_vrm, t_after_restore=t_after_restore, t_end=time.monotonic())
                     return "stall", sregs, out, True, False, t_sum
                 else:
                     out = "incomplete stall (%s)" % stxt
+                    t_sum = _maybe_pull_trace("incomplete", sregs, stalled_b=True, force=True)
                     shot_line(n_idx, step_idx, rshot, "incomplete", sregs, out, stall=True)
                     _record_timing("incomplete", sregs, t0=t_shot_start, t_after_attempt=t_after_attempt,
                                    t_after_vrm=t_after_vrm, t_after_restore=t_after_restore, t_end=time.monotonic())
@@ -1245,6 +1319,7 @@ def main() -> int:
             ck = "mistimed"
         else:
             ck = kind_of(out)
+        t_sum = _maybe_pull_trace(ck, regs, stalled_b=stalled, sent0_b=sent0_hit)
         shot_line(n_idx, step_idx, rshot, ck, regs, out, stall=stalled)
         _record_timing(ck, regs, t0=t_shot_start, t_after_attempt=t_after_attempt,
                        t_after_vrm=t_after_vrm, t_after_restore=t_after_restore, t_end=time.monotonic(),
@@ -1377,8 +1452,9 @@ def main() -> int:
         # 3. Poison handling (transient flap check -> POISON_RESET -> streak guard)
         if ck == "poison":
             if not is_cond and not out.startswith("hidden-poison"):
-                planner.record(rshot, "over", trace_summary=t_sum, is_first=False, gfw=regs.get("GFW"))
-                adapt_line(fired, rshot, planner, "over", trough_mv=t_tr, base_mv=t_bs, temp_raw=boot_temp_raw)
+                p_out = "poison" if planner.mode == "trough" else "over"
+                planner.record(rshot, p_out, trace_summary=t_sum, is_first=False, gfw=(regs.get("GFW") if stalled else None))
+                adapt_line(fired, rshot, planner, p_out, trough_mv=t_tr, base_mv=t_bs, temp_raw=boot_temp_raw)
             if out.startswith("hidden-poison"):
                 _save_state()
                 print("TIPPED at step %d shot %d (v=%d td=%d pw=%d vr=%d f=%d): %s. Power cycle" % (
@@ -1494,15 +1570,27 @@ def main() -> int:
             dsov = regs.get("DSOV")
             crc = regs.get("CRC")
             plm = regs.get("PLM")
-            outcome = "sent0" if sent0_hit else AS.classify_regs(dsov, crc, plm, passed=False, poisoned=False)
+            if planner.mode == "trough":
+                if sent0_hit:
+                    outcome = "sent0"
+                elif ck == "partial" or dsov == 0:
+                    outcome = "partial"
+                elif (isinstance(plm, int) and plm != 0xFFFFFFFF) or (isinstance(crc, int) and crc != 0x55):
+                    outcome = "warm"
+                else:
+                    outcome = AS.classify_regs(dsov, crc, plm, passed=False, poisoned=False)
+                rec_outcome = outcome
+            else:
+                outcome = "sent0" if sent0_hit else AS.classify_regs(dsov, crc, plm, passed=False, poisoned=False)
+                rec_outcome = "under" if sent0_hit else outcome
             planner.record(
                 rshot,
-                "under" if (sent0_hit and planner.mode != "trough") else outcome,
+                rec_outcome,
                 crc_byte=crc,
                 trace_summary=t_sum,
                 is_first=False,
                 sent0=sent0_hit,
-                gfw=regs.get("GFW"),
+                gfw=(regs.get("GFW") if stalled else None),
             )
             adapt_line(fired, rshot, planner, outcome, trough_mv=t_tr, base_mv=t_bs, temp_raw=boot_temp_raw)
             if (fired % 5) == 0:

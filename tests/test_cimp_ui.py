@@ -138,6 +138,7 @@ class _EnvIsolatedTestCase(unittest.TestCase):
         env["CIMP_CONFIG"] = os.path.join(self.home, ".config", "cimp", "config.json")
         env["CIMP_BENCH_STATE_DIR"] = os.path.join(self.home, ".config", "cimp", "bench-state")
         env["CIMP_BENCH_ADDR"] = "192.0.2.1"
+        env["CIMP_TELEMETRY"] = "0"
         env.update(extra)
         return env
 

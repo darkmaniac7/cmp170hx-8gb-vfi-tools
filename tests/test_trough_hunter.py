@@ -1941,5 +1941,78 @@ class TestOpusAuditBoundsCalibAndTUI(unittest.TestCase):
             self.assertNotIn("shot", saved_rc4)
 
 
+
+class TestB279QuantizeAndProblemCardSpeed(unittest.TestCase):
+    def test_quantize_mv_keeps_406_and_calibrates_at_406_not_400(self):
+        self.assertEqual(TH.quantize_mv(406, 338, 406), 406)
+        self.assertEqual(TH.quantize_mv(412, 338, 406), 406)
+        self.assertEqual(TH.quantize_mv(406, 338, 400), 400)
+        pl = TH.TroughPlanner(min_v=338, max_v=406, allow_overlap=True, has_trace=True, rng=random.Random(1))
+        s0 = pl.next_shot()
+        self.assertEqual(s0.phase, "calibrate")
+        self.assertEqual(s0.v_dip_mv, 406)
+
+    def test_a11_problem_card_overlap_prune_cold_skip_and_fast_single_win(self):
+        """Simulate a11 archetype: slow_edge cold, overlap cold at 381/394 & partial+poison wall at 388, fast_single wins at 375."""
+        pl = TH.TroughPlanner(min_v=338, max_v=406, allow_overlap=True, has_trace=True, rng=random.Random(7))
+        d_mv = -50.0
+        vf_poisons: dict[tuple[int, int], int] = {}
+        ov_vs_seen: set[int] = set()
+        fast_375_hits = 0
+        hit_shot = None
+        hit_idx = None
+
+        for i in range(1, 70):
+            sh = pl.next_shot()
+            tr = int(round(sh.v_dip_mv + d_mv))
+            t_sum = {"n": 6600, "base_mv": 755, "trough_mv": tr}
+            out = "under"
+            crc = 0x55
+            if sh.regime == "push3_overlap":
+                ov_vs_seen.add(sh.v_dip_mv)
+                if sh.v_dip_mv == 388:
+                    if (i % 2) == 0:
+                        out = "partial"
+                        crc = 0x00
+                    else:
+                        out = "poison"
+                        crc = None
+                        vf_poisons[(sh.v_dip_mv, sh.fast)] = vf_poisons.get((sh.v_dip_mv, sh.fast), 0) + 1
+            elif sh.regime == "fast_single" and sh.v_dip_mv == 375:
+                fast_375_hits += 1
+                if fast_375_hits >= 3:
+                    out = "goldilocks"
+
+            pl.record(sh, out, crc_byte=crc, trace_summary=t_sum, is_first=False, gfw=0x3FF)
+            if out == "goldilocks":
+                hit_shot = sh
+                hit_idx = i
+                break
+
+        self.assertIsNotNone(hit_shot, "a11 archetype must converge to fast_single v=375")
+        self.assertEqual(hit_shot.regime, "fast_single")
+        self.assertEqual(hit_shot.v_dip_mv, 375)
+        self.assertLessEqual(hit_idx, 48, "a11 archetype should converge in <=48 shots (got %d)" % hit_idx)
+        self.assertIn(394, ov_vs_seen, "overlap sweep should test v0+2 (394 mV)")
+        for vf, cnt in vf_poisons.items():
+            self.assertLessEqual(cnt, 2, "too-hot overlap %s should prune at <=2 poisons (got %d)" % (vf, cnt))
+
+        # Round-trip serialization of new overlap tracking fields
+        pl2 = TH.TroughPlanner(min_v=338, max_v=406, allow_overlap=True, has_trace=False, rng=random.Random(2))
+        pl2._build_overlap_queue()
+        sh_a = pl2.next_shot()
+        pl2.record(sh_a, "poison")
+        sh_b = pl2.next_shot()
+        pl2.record(sh_b, "poison")
+        self.assertIn((sh_a.v_dip_mv, sh_a.fast), pl2.overlap_vf_pruned)
+        # Next shot after pruning too-hot (v, fast) must step 1 VID shallower (v_up) BEFORE alt_fast at same v
+        sh_after_prune = pl2.next_shot()
+        self.assertGreater(sh_after_prune.v_dip_mv, sh_a.v_dip_mv)
+        snap = pl2.to_dict()
+        restored = TH.TroughPlanner.from_dict(snap, min_v=338, max_v=406, has_trace=False)
+        self.assertEqual(restored.overlap_vf_pruned, pl2.overlap_vf_pruned)
+        self.assertEqual(restored.overlap_vf_poisons, pl2.overlap_vf_poisons)
+        self.assertEqual(restored.overlap_v_stats, pl2.overlap_v_stats)
+
 if __name__ == "__main__":
     unittest.main()

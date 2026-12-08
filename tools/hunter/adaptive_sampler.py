@@ -514,8 +514,13 @@ class _VModel:
                    for w, p in zip(self.weights, self.particles))
 
     def next_mv(self) -> int:
-        if self.shots == 0 and self.v_hint is not None:
-            c = max(self.codes[0], min(self.codes[-1], mv_to_code(round(self.v_hint))))
+        if self.shots == 0:
+            if self.v_hint is not None:
+                c = max(self.codes[0], min(self.codes[-1], mv_to_code(round(self.v_hint))))
+                return code_to_mv(c)
+            # Shallow-first start avoids blind deep-dip stalls/poisons on high-threshold dies.
+            start_mv = min(self.max_mv, max(self.min_mv, 381))
+            c = min(self.codes, key=lambda x: abs(x * LSB_MV - start_mv))
             return code_to_mv(c)
 
         # If a coarse arm with transferred v_hint got 2 consecutive 'under' shots
@@ -1344,6 +1349,14 @@ class TurboPlanner:
         self.t = 0
         self.crc44_seen = 0
         self.warm_start = dict(warm_start) if warm_start else None
+        self.d_samples: list[float] = []
+        self.d_card_mv: float | None = None
+        if self.warm_start and isinstance(self.warm_start.get("d_card_mv"), (int, float)):
+            _d0 = float(self.warm_start["d_card_mv"])
+            if -95.0 <= _d0 <= -5.0:
+                self.d_card_mv = round(_d0, 1)
+                self.d_samples.append(self.d_card_mv)
+        self._fast_cliff_escaped: bool = False
 
         ws_regime = (self.warm_start or {}).get("regime")
         ws_v = (self.warm_start or {}).get("v_dip_mv")
@@ -1450,7 +1463,8 @@ class TurboPlanner:
         if ws_reg in self.planners and self.regime_shots[ws_reg] < 10:
             return ws_reg
         if (self.mode == "turbo" and not ws_reg and "fast_single" in self.planners
-                and self.regime_shots["fast_single"] < 12 and self.crc44_seen == 0):
+                and self.regime_shots["fast_single"] < 12 and self.crc44_seen == 0
+                and not self._fast_cliff_escaped):
             return "fast_single"
         best_name = names[0]
         best_val = -1.0
@@ -1529,6 +1543,41 @@ class TurboPlanner:
         self.regime_shots[reg] += 1
         self.planners[reg].record(Shot(rshot.v_dip_mv, rshot.arm_key[0], rshot.arm_key[1]), outcome)
 
+        # Online nvvdd ADC trough calibration (strictly on valid first=0 traces)
+        _tsum = _extra.get("trace_summary")
+        _is_first = bool(_extra.get("is_first", False))
+        if not _is_first and isinstance(_tsum, dict) and int(_tsum.get("n") or 0) >= 50:
+            _bm = _tsum.get("base_mv")
+            _tm = _tsum.get("trough_mv")
+            if (isinstance(_bm, (int, float)) and isinstance(_tm, (int, float))
+                    and 600 <= _bm <= 860 and 200 <= _tm < rshot.v_dip_mv):
+                _delta = float(round(_tm) - int(rshot.v_dip_mv))
+                if -95.0 <= _delta <= -5.0:
+                    self.d_samples.append(_delta)
+                    if len(self.d_samples) > 32:
+                        self.d_samples = self.d_samples[-32:]
+                    _s_sorted = sorted(self.d_samples)
+                    _mid = len(_s_sorted) // 2
+                    _med = _s_sorted[_mid] if (len(_s_sorted) % 2 == 1) else 0.5 * (_s_sorted[_mid - 1] + _s_sorted[_mid])
+                    self.d_card_mv = round(float(_med), 1)
+                    _cal_v = max(float(self.min_v), min(float(self.max_v), 334.0 - self.d_card_mv))
+                    for _pl in self.planners.values():
+                        _vm = _pl.seed_arm.vmodel
+                        if _vm.shots == 0 and _vm.v_hint is None:
+                            _vm.v_hint = _cal_v
+
+        # Escape fast_single early when a 1-VID-step cliff or repeated poisons hit with zero hits/warms
+        if reg == "fast_single" and not self._fast_cliff_escaped:
+            _fvm = self.planners["fast_single"].seed_arm.vmodel
+            _over_sum = sum(_fvm.over_lost.values())
+            if (not _fvm.seen_hit_or_warm) and (_fvm.bracket_gap() <= 7.0 or _over_sum >= 1.5):
+                self._fast_cliff_escaped = True
+                self.regime_beta["fast_single"] += 1.5
+                if "slow_edge" in self.planners:
+                    self.regime_alpha["slow_edge"] += 1.8
+                if "push3_overlap" in self.planners:
+                    self.regime_alpha["push3_overlap"] += 2.2
+
         self.regime_alpha[reg] = 1.0 + (self.regime_alpha[reg] - 1.0) * 0.98
         self.regime_beta[reg] = 1.4 + (self.regime_beta[reg] - 1.4) * 0.98
         if outcome == "hit":
@@ -1579,6 +1628,9 @@ class TurboPlanner:
             "die_id_sha256": self.die_id_sha256,
             "t": self.t,
             "crc44_seen": self.crc44_seen,
+            "d_samples": list(self.d_samples),
+            "d_card_mv": self.d_card_mv,
+            "fast_cliff_escaped": self._fast_cliff_escaped,
             "warm_start": self.warm_start,
             "regime_alpha": dict(self.regime_alpha),
             "regime_beta": dict(self.regime_beta),
@@ -1627,6 +1679,11 @@ class TurboPlanner:
         )
         tp.t = max(0, int(d.get("t", 0)))
         tp.crc44_seen = max(0, int(d.get("crc44_seen", 0)))
+        if isinstance(d.get("d_samples"), list):
+            tp.d_samples = [float(x) for x in d["d_samples"] if isinstance(x, (int, float))][-32:]
+        if isinstance(d.get("d_card_mv"), (int, float)):
+            tp.d_card_mv = round(float(d["d_card_mv"]), 1)
+        tp._fast_cliff_escaped = bool(d.get("fast_cliff_escaped", False))
         allowed = set(tp.planners.keys())
         saved_planners = d.get("planners") if isinstance(d.get("planners"), dict) else {}
         for k in list(allowed):

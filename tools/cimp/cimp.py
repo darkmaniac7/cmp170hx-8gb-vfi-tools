@@ -16,6 +16,7 @@
   cimp observe <args>    read-only web console watching bench evidence and local model reports
   cimp pico <args>       fresh-Pico firmware verify, flash, build, and host setup
   cimp support-bundle    export a private (0600) redacted .tar.gz support bundle
+  cimp telemetry <args>  opt-in anonymous glitch telemetry (status, on, off, preview, export, send)
   cimp version / update  show build badge or check/pull newer verified CiMP commits
   cimp ladder            the outcome ladder: what each frame means
   cimp classify          name the outcome of frames read from runner logs (stdin or files)
@@ -3167,6 +3168,22 @@ def _check_hunt_burnstate_gate(profile, card_label="", cfg=None, cards=None, liv
         raise SystemExit(rp_msg)
 
 
+def _hunt_log_dir_from_args(args):
+    before_dd = _hunt_args_before_dd(args)
+    out = ""
+    i = 0
+    while i < len(before_dd):
+        tok = before_dd[i]
+        if tok == "--log-dir" and i + 1 < len(before_dd):
+            out = before_dd[i + 1]
+            i += 2
+            continue
+        if tok.startswith("--log-dir="):
+            out = tok.split("=", 1)[1]
+        i += 1
+    return out
+
+
 def cmd_hunt(a, rest):
     args = list(rest)
     _check_hunt_execute_flags(args)
@@ -3219,6 +3236,13 @@ def cmd_hunt(a, rest):
         if not (args and args[0] == "bench-speed" and "--json" in before_dd):
             print("cimp: bench.conf %s, ssh via %s, gate %s..%s raw" % (gen["bench_conf"], gen["bin"], os.environ["TMIN"],
                                                                          os.environ.get("TSTART", "open")))
+    is_hunt_run = bool(is_execute and args and args[0] == "run")
+    hunt_log_dir = _hunt_log_dir_from_args(args) if is_hunt_run else ""
+    if is_hunt_run:
+        if HERE not in sys.path:
+            sys.path.insert(0, HERE)
+        import cimp_telemetry as ct  # noqa: E402
+        ct.maybe_prompt_telemetry_cli(sys.modules[__name__])
     lock_fd = None
     if is_execute:
         if HERE not in sys.path:
@@ -3248,7 +3272,16 @@ def cmd_hunt(a, rest):
                 _check_hunt_burnstate_gate(
                     a.profile, hunt_card, cfg=gate["eff_live"], cards=cards, live_macs=gate["live_macs"],
                 )
-                return gh.main(args)
+                rc = gh.main(args)
+            if is_hunt_run and hunt_log_dir:
+                try:
+                    if HERE not in sys.path:
+                        sys.path.insert(0, HERE)
+                    import cimp_telemetry as ct  # noqa: E402
+                    ct.submit_hunt_telemetry(hunt_log_dir, sys.modules[__name__], quiet_skip=True)
+                except Exception:
+                    pass
+            return rc
         return gh.main(args)
     finally:
         if lock_fd is not None:
@@ -4214,6 +4247,13 @@ def cmd_support_bundle(a, rest):
     return cimp_support.main(sys.modules[__name__], a.profile, rest)
 
 
+def cmd_telemetry(a, rest):
+    if HERE not in sys.path:
+        sys.path.insert(0, HERE)
+    import cimp_telemetry  # noqa: E402
+    return cimp_telemetry.main(sys.modules[__name__], rest)
+
+
 # ------------------------------------------------------------------ ladder / classify
 def cmd_ladder(a):
     print("The outcome ladder, light to heavy (docs/OVERLAP_EDGE.md, docs/SWEET_SPOT.md):")
@@ -4289,6 +4329,7 @@ def build_parser():
     sub.add_parser("media", help="in-app GA100 NVDEC/NVJPG/OFA media decode and HBM2e ECC tests (cimp media --help)", add_help=False)
     sub.add_parser("pico", help="fresh-Pico firmware verify, flash, build, and host setup (cimp pico --help)", add_help=False)
     sub.add_parser("support-bundle", help="export a private (0600) redacted .tar.gz support bundle (cimp support-bundle --help)", add_help=False)
+    sub.add_parser("telemetry", help="opt-in anonymous glitch telemetry (status, on, off, preview, export, send)", add_help=False)
     sub.add_parser("version", help="show CiMP version, build number, and optional repo check (cimp version --help)", add_help=False)
     sub.add_parser("update", help="check repo for newer CiMP builds and optionally pull via git pull --ff-only (cimp update --help)", add_help=False)
     sub.add_parser("start", help="unified single-screen AIO terminal UI (cimp start --help)", add_help=False)
@@ -4311,7 +4352,7 @@ def main(argv=None):
             sys.path.insert(0, HERE)
         import cimp_update  # noqa: E402
         return cimp_update.main_version(argv[i + 1:])
-    if i < len(argv) and argv[i] in ("hunt", "plan", "burn", "burnstate", "mem", "a100", "media", "pico", "support-bundle", "version", "update", "observe", "start", "ui"):
+    if i < len(argv) and argv[i] in ("hunt", "plan", "burn", "burnstate", "mem", "a100", "media", "pico", "support-bundle", "telemetry", "version", "update", "observe", "start", "ui"):
         subcmd = argv[i]
         if subcmd == "observe":
             if HERE not in sys.path:
@@ -4350,6 +4391,8 @@ def main(argv=None):
             return cmd_pico(a, argv[i + 1:])
         if subcmd == "support-bundle":
             return cmd_support_bundle(a, argv[i + 1:])
+        if subcmd == "telemetry":
+            return cmd_telemetry(a, argv[i + 1:])
         return cmd_mem(a, argv[i + 1:])
     a = p.parse_args(argv)
     a.profile = pick_profile(a.profile)

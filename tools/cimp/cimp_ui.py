@@ -80,15 +80,15 @@ STAGES = (
     (7, "Verify"),
 )
 
-ADAPTIVE_SUBMODES = ("turbo", "trough", "fast3d", "slow", "overlap")
+ADAPTIVE_SUBMODES = ("trough", "turbo", "fast3d", "slow", "overlap")
 
 HUNT_MODES = (
     {
         "key": "adaptive",
-        "label": "Adaptive Turbo (Thompson 3D + Slow + Push3)",
-        "desc": "Closed-loop Thompson search across regimes + Shot-2 warm-start.",
+        "label": "Adaptive Trough+Turbo (nvvdd ADC + Slow + Push3)",
+        "desc": "Auto nvvdd trough calibration + Thompson/Push3 + Shot-2 warm-start.",
         "shot_cap": 350,
-        "args": ["adaptive", "--mode", "turbo", "--min-v", "338", "--max-v", "406", "--budget", "350"],
+        "args": ["adaptive", "--mode", "trough", "--min-v", "338", "--max-v", "406", "--budget", "350"],
     },
     {
         "key": "slow",
@@ -1055,13 +1055,14 @@ class UIState:
 
         # Stage 4: hunt launcher & live dashboard
         self.hunt_mode_idx: int = 0
-        self.adaptive_submode: str = "turbo"
+        self.adaptive_submode: str = "trough"
         self.adaptive_allow_overlap: bool = True
         self.adaptive_min_v: int = 338
         self.adaptive_max_v: int = 406
         self.adaptive_poison_streak: int = 4
-        self.adaptive_fast_shot: bool = False
+        self.adaptive_fast_shot: bool = True
         self.adaptive_on_poison_continue: bool = True
+        self.prompt_telemetry_on_launch: bool = False
         self.adv_cursor: int = 0
         self.pico_board: str = "pico2_w"
         self.pico_auto_bootsel: bool = False
@@ -4497,12 +4498,12 @@ class UIState:
         return True, msg
 
     def toggle_adaptive_fast_shot(self) -> tuple[bool, str]:
-        """Toggle opt-in --fast-shot mode for adaptive hunts (default OFF)."""
-        self.adaptive_fast_shot = not getattr(self, "adaptive_fast_shot", False)
+        """Toggle --fast-shot mode for adaptive hunts (default ON)."""
+        self.adaptive_fast_shot = not getattr(self, "adaptive_fast_shot", True)
         msg = (
-            "Advanced: Fast Shot ON (--fast-shot; newline PMBus + tight BAR0 poll + early DSOV=1)"
+            "Advanced: Fast Shot ON (--fast-shot; newline PMBus + fast trace + tight BAR0 poll + early DSOV=1)"
             if self.adaptive_fast_shot
-            else "Advanced: Fast Shot OFF (default safe timing)"
+            else "Advanced: Fast Shot OFF (legacy slow timing)"
         )
         self.log(msg)
         return True, msg
@@ -4517,6 +4518,37 @@ class UIState:
         )
         self.log(msg)
         return True, msg
+
+    def _telemetry_mod(self):
+        if HERE not in sys.path:
+            sys.path.insert(0, HERE)
+        import cimp_telemetry as ct  # noqa: E402
+        return ct
+
+    def needs_telemetry_prompt(self) -> bool:
+        try:
+            return bool(self._telemetry_mod().needs_consent_prompt(self.cimp))
+        except Exception:
+            return False
+
+    def telemetry_enabled(self) -> bool:
+        try:
+            return bool(self._telemetry_mod().telemetry_enabled(self.cimp))
+        except Exception:
+            return False
+
+    def set_telemetry_consent(self, consent: str) -> tuple[bool, str]:
+        ct = self._telemetry_mod()
+        cfg = ct.set_telemetry_consent(self.cimp, consent)
+        if cfg["consent"] == "enabled":
+            msg = "Telemetry: ON (opt-in anonymous glitch telemetry saved; ./cimp telemetry off to disable)"
+        else:
+            msg = "Telemetry: OFF (saved; ./cimp telemetry on or [X] to opt in later)"
+        self.log(msg)
+        return True, msg
+
+    def toggle_telemetry_consent(self) -> tuple[bool, str]:
+        return self.set_telemetry_consent("disabled" if self.telemetry_enabled() else "enabled")
 
     def pico_cycle_board(self) -> tuple[bool, str]:
         """Cycle target RP2350 board in the Pico Firmware overlay."""
@@ -4717,7 +4749,7 @@ class UIState:
         self.adaptive_min_v = 338
         self.adaptive_max_v = 406
         self.adaptive_poison_streak = 4
-        self.adaptive_fast_shot = False
+        self.adaptive_fast_shot = True
         self.adaptive_on_poison_continue = True
         if plan_changed:
             self._invalidate_plan_lock()
@@ -4808,8 +4840,8 @@ class UIState:
             parts.append("--min-v=%d..%d" % (self.adaptive_min_v, self.adaptive_max_v))
         if self.adaptive_poison_streak != 4:
             parts.append("--poison-streak=%d" % self.adaptive_poison_streak)
-        if getattr(self, "adaptive_fast_shot", False):
-            parts.append("--fast-shot")
+        if not getattr(self, "adaptive_fast_shot", True):
+            parts.append("--no-fast-shot")
         if not getattr(self, "adaptive_on_poison_continue", True):
             parts.append("--on-poison=stop")
         return " ".join(parts)
@@ -5163,7 +5195,7 @@ class UIState:
                 ]
                 if not self.adaptive_allow_overlap:
                     gen_args += ["--no-overlap"]
-                if getattr(self, "adaptive_fast_shot", False):
+                if getattr(self, "adaptive_fast_shot", True):
                     gen_args += ["--fast-shot"]
                 if die_sha and ws_path:
                     gen_args += ["--die-id-sha256", die_sha, "--save-win", ws_path]
@@ -11479,11 +11511,11 @@ def _advanced_drawer_items(st: UIState) -> list[dict]:
         {
             "key": "adaptive_fast_shot",
             "label": "Fast Shot",
-            "value": "ON  (newline I2C + tight BAR0 + early DSOV=1)" if getattr(st, "adaptive_fast_shot", False) else "OFF (default safe mode)",
-            "cli": "--fast-shot" if getattr(st, "adaptive_fast_shot", False) else "default",
-            "desc": "Opt-in fast shot loop: newline PMBus reads, 20 ms BAR0 poll, and early passive DSOV=1 closed classify (DSOV=0 always runs full GFW_WAIT).",
+            "value": "ON  (newline I2C + fast trace + tight BAR0)" if getattr(st, "adaptive_fast_shot", True) else "OFF (legacy slow timing)",
+            "cli": "--fast-shot (default)" if getattr(st, "adaptive_fast_shot", True) else "legacy",
+            "desc": "Fast shot loop (default ON): newline PMBus reads, fast ADC trace, 20 ms BAR0 poll, and early passive DSOV=1 closed classify (DSOV=0 always runs full GFW_WAIT).",
             "action": st.toggle_adaptive_fast_shot,
-            "modified": bool(getattr(st, "adaptive_fast_shot", False)),
+            "modified": not bool(getattr(st, "adaptive_fast_shot", True)),
         },
         {
             "key": "adaptive_on_poison",
@@ -11493,6 +11525,15 @@ def _advanced_drawer_items(st: UIState) -> list[dict]:
             "desc": "Whether TUI adaptive/trough hunts auto cold-cycle into boot 2+ after an unrecoverable poison streak (default CONTINUE).",
             "action": st.toggle_adaptive_on_poison,
             "modified": not getattr(st, "adaptive_on_poison_continue", True),
+        },
+        {
+            "key": "glitch_telemetry",
+            "label": "Glitch Telemetry",
+            "value": "ON  (opt-in anonymous hunt stats)" if st.telemetry_enabled() else "OFF (default; nothing sent)",
+            "cli": "cimp telemetry on" if st.telemetry_enabled() else "cimp telemetry off",
+            "desc": "Opt-in anonymous glitch physics telemetry sent after hunts (mode, VRM regs, NVVDD trough, outcomes; zero IPs/serials/paths).",
+            "action": st.toggle_telemetry_consent,
+            "modified": bool(st.telemetry_enabled()),
         },
         {
             "key": "rc4_floor_reset",
@@ -12814,6 +12855,36 @@ def _curses_loop(scr, st: UIState) -> int:
         scr.refresh()
         return None
 
+    def _run_telemetry_consent_modal() -> None:
+        ct = st._telemetry_mod()
+        lines = ct.consent_summary_lines()
+        _flush_modal_input()
+        while True:
+            scr.erase()
+            mh, mw = scr.getmaxyx()
+            _safe_add(scr, 0, 0, (" OPTIONAL ANONYMOUS GLITCH TELEMETRY (OPT-IN) " + " " * mw)[:mw], col["hdr"], mw)
+            y = 2
+            for ln in lines:
+                if y >= mh - 5:
+                    break
+                attr = col["yellow"] if ln.startswith("NEVER sent:") else (col["cyan"] if ln.startswith("Preview ") else 0)
+                _safe_add(scr, y, 2, ln[:max(1, mw - 4)], attr, mw - 4)
+                y += 1
+            y = min(mh - 4, y + 1)
+            _safe_add(scr, y, 2, "[Y] Yes, opt in to send anonymous glitch telemetry after hunts", col["green"], mw - 4)
+            _safe_add(scr, y + 1, 2, "[N] No, keep telemetry off (default; Enter or Esc also declines)", col["dim"], mw - 4)
+            _safe_add(scr, mh - 1, 0, (" [Y] Opt In   [N/Enter/Esc] Keep OFF (Default)" + " " * mw)[:mw], col["bar"], mw)
+            scr.refresh()
+            ch_t = scr.getch()
+            if ch_t in (-1, curses.KEY_RESIZE):
+                continue
+            if ch_t in (ord("y"), ord("Y")):
+                st.set_telemetry_consent("enabled")
+                return
+            if ch_t in (ord("n"), ord("N"), 10, 13, 27, curses.KEY_ENTER):
+                st.set_telemetry_consent("disabled")
+                return
+
     st.start_background_update_check()
     last_watch_t = 0.0
     prev_drawn_stage = 0
@@ -12846,6 +12917,13 @@ def _curses_loop(scr, st: UIState) -> int:
                 if _handle_quit():
                     break
             continue
+
+        if getattr(st, "prompt_telemetry_on_launch", False) and st.needs_telemetry_prompt():
+            st.prompt_telemetry_on_launch = False
+            try:
+                _run_telemetry_consent_modal()
+            except Exception:
+                pass
 
         scr.erase()
         if st.stage == 7 and prev_drawn_stage != 7:
@@ -13865,6 +13943,7 @@ def main(cimp_mod, profile: str, argv: list[str]) -> int:
     )
     if a.summary or not (sys.stdin.isatty() and sys.stdout.isatty()):
         return print_headless_summary(st)
+    st.prompt_telemetry_on_launch = True
     os.environ.setdefault("ESCDELAY", "25")
     prev_in_curses = os.environ.get("CIMP_IN_CURSES")
     os.environ["CIMP_IN_CURSES"] = "1"

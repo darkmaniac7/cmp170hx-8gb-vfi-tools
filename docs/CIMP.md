@@ -926,6 +926,27 @@ IP addresses, GPU serial numbers, hostnames, die IDs, or private keys:
 Use it to share sanitized profile metadata, burnstate status, and recent scrubbed logs when filing an issue or asking
 for review.
 
+## telemetry
+
+`cimp telemetry` manages strictly opt-in anonymous glitch physics telemetry (default OFF). On first interactive launch
+of `./cimp start` (or `./cimp hunt run --execute`), CiMP asks once up front (`[y/N]`, default `N`) and stores your
+choice in `~/.config/cimp/config.json` (mode `0600`). You can also toggle it anytime in Stage 2/4 `[X]` Advanced
+Options or override it via `CIMP_TELEMETRY=0` / `DO_NOT_TRACK=1`.
+
+```sh
+./cimp telemetry status
+./cimp telemetry on [--endpoint https://...]
+./cimp telemetry off
+./cimp telemetry preview <hunt-log-dir> [--json]
+./cimp telemetry export <hunt-log-dir> --out ./telemetry.json
+./cimp telemetry send <hunt-log-dir> [--dry-run] [--yes]
+```
+
+Payloads (`cimp-glitch-telemetry-v1`) include only numeric/enum glitch parameters (CiMP version/build, Pico firmware
+tag, adaptive plan bounds, boot PMBus registers, boot temperature, `d_card_mv`, per-shot parameters/outcomes, timing
+summary, and winning shot). Every payload passes a fail-closed privacy firewall blocking IPs, MACs, paths, credentials,
+GPU serials, card labels, boot IDs, and die IDs.
+
 ## start (All-in-One Single-Screen Terminal UI)
 
 `cimp start` (alias `cimp ui`) opens a single-screen 7-stage terminal console (`curses`, standard library Python only)

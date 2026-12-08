@@ -1355,10 +1355,35 @@ def classify_boot(out, rc):
         )
         if m_st:
             return "stall", int(m_st.group(1)), m_st.group(2)
+        m_stop = re.search(r"^STOP:\s*(.+)$", out, re.M)
+        if m_stop:
+            return "unknown", None, m_stop.group(1).strip()
     if rc == 3:
-        m_br = re.search(r"^(boot reuse: .*)$", out, re.M)
-        if m_br:
-            return "unknown", None, m_br.group(1)
+        m_br_ref = re.search(
+            r"^(boot reuse: .*(?:refus|stop|corrupt|exhausted|cannot|error).*)$",
+            out, re.M | re.I,
+        )
+        if m_br_ref:
+            return "unknown", None, m_br_ref.group(1).strip()
+        m_pf = re.search(r"^(PREFLIGHT FAILED.*)$", out, re.M)
+        if m_pf:
+            m_det = re.search(
+                r"^\s*((?:FAIL:|FAIL SUMMARY:|.*read failed.*|.*HOLDS ITS FAST VALUE.*).*)$",
+                out, re.M,
+            )
+            if m_det:
+                return "unknown", None, "%s (%s)" % (m_pf.group(1).strip(), m_det.group(1).strip())
+            return "unknown", None, m_pf.group(1).strip()
+        for pat in (
+            r"^(HOST GUARD: .*)$",
+            r"^(IDENTITY MISMATCH.*)$",
+            r"^(DIE ID MISMATCH.*)$",
+            r"^(PLAN SHA MISMATCH.*)$",
+            r"^(TEMP GATE FAILED.*)$",
+        ):
+            m_err = re.search(pat, out, re.M)
+            if m_err:
+                return "unknown", None, m_err.group(1).strip()
     return "unknown", None, "bootrun exit %s" % rc
 
 
@@ -1526,7 +1551,7 @@ def cmd_adaptive(a):
         ac["save_win"] = os.path.abspath(os.path.expanduser(a.save_win))
     is_trough = (a.mode == "trough")
     no_trace = bool(getattr(a, "no_trace", False))
-    trace_val = 0 if no_trace else (1 if a.trace else ("auto" if is_trough else 0))
+    trace_val = 0 if no_trace else (1 if a.trace else ("auto" if a.mode in ("trough", "turbo") else 0))
     restore_wait = float(a.restore_wait) if a.restore_wait is not None else (4.5 if is_trough else 3.5)
     gfw_wait = float(a.gfw_wait) if a.gfw_wait is not None else 4.0
     env = {
