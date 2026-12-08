@@ -928,10 +928,10 @@ for review.
 
 ## telemetry
 
-`cimp telemetry` manages strictly opt-in anonymous glitch physics telemetry (default OFF). On first interactive launch
-of `./cimp start` (or `./cimp hunt run --execute`), CiMP asks once up front (`[y/N]`, default `N`) and stores your
-choice in `~/.config/cimp/config.json` (mode `0600`). You can also toggle it anytime in Stage 2/4 `[X]` Advanced
-Options or override it via `CIMP_TELEMETRY=0` / `DO_NOT_TRACK=1`.
+`cimp telemetry` manages strictly opt-in glitch physics telemetry (default OFF). On first interactive launch of
+`./cimp start` (or `./cimp hunt run --execute`), CiMP asks once up front (`[y/N]`, default `N`) and stores your choice
+in `~/.config/cimp/config.json` (mode `0600`). You can also toggle it anytime in Stage 2/4 `[X]` Advanced Options.
+Setting `CIMP_TELEMETRY=0` or `DO_NOT_TRACK=1` blocks both automatic and manual (`./cimp telemetry send`) network sends.
 
 ```sh
 ./cimp telemetry status
@@ -939,13 +939,17 @@ Options or override it via `CIMP_TELEMETRY=0` / `DO_NOT_TRACK=1`.
 ./cimp telemetry off
 ./cimp telemetry preview <hunt-log-dir> [--json]
 ./cimp telemetry export <hunt-log-dir> --out ./telemetry.json
-./cimp telemetry send <hunt-log-dir> [--dry-run] [--yes]
+./cimp telemetry send <hunt-log-dir> [--dry-run] [--yes] [--force]
 ```
 
-Payloads (`cimp-glitch-telemetry-v1`) include only numeric/enum glitch parameters (CiMP version/build, Pico firmware
-tag, adaptive plan bounds, boot PMBus registers, boot temperature, `d_card_mv`, per-shot parameters/outcomes, timing
-summary, and winning shot). Every payload passes a fail-closed privacy firewall blocking IPs, MACs, paths, credentials,
-GPU serials, card labels, boot IDs, and die IDs.
+Payloads (`cimp-glitch-telemetry-v1`) include only strict schema-allowlisted glitch data: CiMP version/build/commit,
+Pico firmware tag, a random per-install ID (not derived from hardware, used so repeat runs from the same install can be
+grouped; submissions are pseudonymous rather than unlinkable), adaptive plan bounds, boot PMBus registers, boot
+temperature, `d_card_mv`, per-shot parameters/outcomes, timing summary, and winning shot. Each log directory uses a
+stable `run_id` and reuses its saved `telemetry-payload.json` so `preview` matches `send` and retries deduplicate
+cleanly (`send` skips directories already marked sent unless `--force` is passed). Every payload passes client and
+server strict schema allowlists plus a fail-closed privacy firewall blocking IPs, MACs, paths, credentials, GPU
+serials, card labels, boot IDs, and die IDs.
 
 ## start (All-in-One Single-Screen Terminal UI)
 

@@ -193,7 +193,7 @@ class TestTelemetryConsentAndPrompts(unittest.TestCase):
                     ui._curses_loop(scr_y, st2)
 
                 joined = "\n".join(scr_y.drawn)
-                self.assertIn("OPTIONAL ANONYMOUS GLITCH TELEMETRY", joined)
+                self.assertIn("OPTIONAL GLITCH TELEMETRY (OPT-IN)", joined)
                 self.assertTrue(st2.telemetry_enabled())
                 self.assertFalse(st2.needs_telemetry_prompt())
 
@@ -330,6 +330,106 @@ class TestTelemetryScrubberAndTransport(unittest.TestCase):
                     self.assertEqual(ct.main(cimp_mod, ["off"]), 0)
                 self.assertFalse(ct.telemetry_enabled(cimp_mod))
 
+
+    def test_preview_send_exact_dedup_dnt_disclosure_and_boot_cap(self):
+        # Disclosure check: consent lines explicitly mention commit and random per-install ID
+        summary = "\n".join(ct.consent_summary_lines()).lower()
+        self.assertIn("commit", summary)
+        self.assertIn("per-install id", summary)
+        self.assertIn("group repeat runs", summary)
+
+        received: list[dict] = []
+
+        class _Handler(http.server.BaseHTTPRequestHandler):
+            def do_POST(self):
+                n = int(self.headers.get("Content-Length", "0"))
+                body = self.rfile.read(n)
+                received.append(json.loads(body.decode("utf-8")))
+                self.send_response(202)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(b'{"accepted":true}')
+
+            def log_message(self, *_args):
+                pass
+
+        srv = http.server.HTTPServer(("127.0.0.1", 0), _Handler)
+        port = srv.server_address[1]
+        th = threading.Thread(target=srv.serve_forever, daemon=True)
+        th.start()
+        self.addCleanup(srv.shutdown)
+        self.addCleanup(srv.server_close)
+        ep = "http://127.0.0.1:%d/api/cimp-telemetry" % port
+
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            cfg_p = td_p / "config.json"
+            ld = _make_sample_hunt_dir(td_p)
+            base_env = {"CIMP_CONFIG": str(cfg_p), "CIMP_TELEMETRY": "", "DO_NOT_TRACK": ""}
+
+            # Opt in and verify preview --json matches submitted payload byte-for-byte
+            with mock.patch.dict(os.environ, base_env, clear=False):
+                with mock.patch("sys.stdout", io.StringIO()):
+                    self.assertEqual(ct.main(cimp_mod, ["on", "--endpoint", ep]), 0)
+                prev_buf = io.StringIO()
+                with mock.patch("sys.stdout", prev_buf):
+                    self.assertEqual(ct.main(cimp_mod, ["preview", str(ld), "--json"]), 0)
+                preview_obj = json.loads(prev_buf.getvalue())
+
+                with mock.patch("sys.stdout", io.StringIO()):
+                    self.assertEqual(ct.main(cimp_mod, ["send", str(ld), "--yes"]), 0)
+                self.assertEqual(len(received), 1)
+                self.assertEqual(received[0], preview_obj)
+
+                # Second `send --yes` without --force honors already_sent (0 extra POSTs)
+                dup_buf = io.StringIO()
+                with mock.patch("sys.stdout", dup_buf):
+                    self.assertEqual(ct.main(cimp_mod, ["send", str(ld), "--yes"]), 0)
+                self.assertEqual(len(received), 1)
+                self.assertIn("already sent", dup_buf.getvalue().lower())
+
+                # Explicit `--force` resends the exact same run_id and payload
+                with mock.patch("sys.stdout", io.StringIO()):
+                    self.assertEqual(ct.main(cimp_mod, ["send", str(ld), "--yes", "--force"]), 0)
+                self.assertEqual(len(received), 2)
+                self.assertEqual(received[1]["run_id"], received[0]["run_id"])
+                self.assertEqual(received[1], received[0])
+
+                # Removing telemetry-status.json and sending again still reuses the exact same run_id
+                (ld / "telemetry-status.json").unlink()
+                with mock.patch("sys.stdout", io.StringIO()):
+                    self.assertEqual(ct.main(cimp_mod, ["send", str(ld), "--yes"]), 0)
+                self.assertEqual(len(received), 3)
+                self.assertEqual(received[2]["run_id"], received[0]["run_id"])
+
+            # DO_NOT_TRACK=1 and CIMP_TELEMETRY=0 block manual `send --yes` AND direct send_telemetry_payload()
+            for opt_out in ({"DO_NOT_TRACK": "1"}, {"CIMP_TELEMETRY": "0"}):
+                env_block = dict(base_env)
+                env_block.update(opt_out)
+                with mock.patch.dict(os.environ, env_block, clear=False):
+                    err_buf = io.StringIO()
+                    with mock.patch("sys.stderr", err_buf):
+                        rc = ct.main(cimp_mod, ["send", str(ld), "--yes", "--force"])
+                    self.assertEqual(rc, 2)
+                    self.assertIn("REFUSED", err_buf.getvalue())
+                    r_dir = ct.send_telemetry_payload(preview_obj, endpoint=ep)
+                    self.assertFalse(r_dir["ok"])
+                    self.assertIn("DO_NOT_TRACK", r_dir["error"])
+            self.assertEqual(len(received), 3)
+
+            # Boot list capped at MAX_BOOTS_RECORDED (50)
+            many_ld = td_p / "many_boots"
+            many_ld.mkdir()
+            for i in range(1, 61):
+                (many_ld / ("boot-%02d.out" % i)).write_text(
+                    "fw=lab-psr1-push3\nSTART temp_raw=360\n"
+                    "SHOT step=0 v=380 td=-60 np=1 pw=198 vr=650 fast=1 tv=0 first=1 stall=0 kind=under\n",
+                    encoding="utf-8",
+                )
+            p_many = ct.build_hunt_telemetry_payload(many_ld, install_id="0123456789abcdef")
+            self.assertEqual(p_many["outcome"]["boots"], 60)
+            self.assertEqual(len(p_many["boots"]), ct.MAX_BOOTS_RECORDED)
+            self.assertEqual(p_many["boots"][-1]["boot"], 60)
 
 if __name__ == "__main__":
     unittest.main()

@@ -4541,7 +4541,7 @@ class UIState:
         ct = self._telemetry_mod()
         cfg = ct.set_telemetry_consent(self.cimp, consent)
         if cfg["consent"] == "enabled":
-            msg = "Telemetry: ON (opt-in anonymous glitch telemetry saved; ./cimp telemetry off to disable)"
+            msg = "Telemetry: ON (opt-in hardware-free glitch telemetry saved; ./cimp telemetry off to disable)"
         else:
             msg = "Telemetry: OFF (saved; ./cimp telemetry on or [X] to opt in later)"
         self.log(msg)
@@ -11529,9 +11529,9 @@ def _advanced_drawer_items(st: UIState) -> list[dict]:
         {
             "key": "glitch_telemetry",
             "label": "Glitch Telemetry",
-            "value": "ON  (opt-in anonymous hunt stats)" if st.telemetry_enabled() else "OFF (default; nothing sent)",
+            "value": "ON  (opt-in hunt stats)" if st.telemetry_enabled() else "OFF (default; nothing sent)",
             "cli": "cimp telemetry on" if st.telemetry_enabled() else "cimp telemetry off",
-            "desc": "Opt-in anonymous glitch physics telemetry sent after hunts (mode, VRM regs, NVVDD trough, outcomes; zero IPs/serials/paths).",
+            "desc": "Opt-in glitch telemetry sent after hunts (mode, VRM regs, NVVDD trough, outcomes, CiMP commit, random install ID; zero IPs/serials/paths).",
             "action": st.toggle_telemetry_consent,
             "modified": bool(st.telemetry_enabled()),
         },
@@ -12862,7 +12862,7 @@ def _curses_loop(scr, st: UIState) -> int:
         while True:
             scr.erase()
             mh, mw = scr.getmaxyx()
-            _safe_add(scr, 0, 0, (" OPTIONAL ANONYMOUS GLITCH TELEMETRY (OPT-IN) " + " " * mw)[:mw], col["hdr"], mw)
+            _safe_add(scr, 0, 0, (" OPTIONAL GLITCH TELEMETRY (OPT-IN) " + " " * mw)[:mw], col["hdr"], mw)
             y = 2
             for ln in lines:
                 if y >= mh - 5:
@@ -12871,7 +12871,7 @@ def _curses_loop(scr, st: UIState) -> int:
                 _safe_add(scr, y, 2, ln[:max(1, mw - 4)], attr, mw - 4)
                 y += 1
             y = min(mh - 4, y + 1)
-            _safe_add(scr, y, 2, "[Y] Yes, opt in to send anonymous glitch telemetry after hunts", col["green"], mw - 4)
+            _safe_add(scr, y, 2, "[Y] Yes, opt in to send hardware-free glitch telemetry after hunts", col["green"], mw - 4)
             _safe_add(scr, y + 1, 2, "[N] No, keep telemetry off (default; Enter or Esc also declines)", col["dim"], mw - 4)
             _safe_add(scr, mh - 1, 0, (" [Y] Opt In   [N/Enter/Esc] Keep OFF (Default)" + " " * mw)[:mw], col["bar"], mw)
             scr.refresh()

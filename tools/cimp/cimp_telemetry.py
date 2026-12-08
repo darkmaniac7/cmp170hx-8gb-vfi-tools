@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
-"""Opt-in anonymous glitch telemetry collector, privacy scrubber, and sender (`cimp telemetry`).
+"""Opt-in glitch telemetry collector, privacy scrubber, and sender (`cimp telemetry`).
 
 Strictly opt-in (default OFF / unset). Never sends anything without explicit operator
-consent ("enabled") or explicit `cimp telemetry send`.
+consent ("enabled") or explicit `cimp telemetry send`, and honors DO_NOT_TRACK=1 /
+CIMP_TELEMETRY=0 across both automatic and manual sends.
 
 What is collected (numeric/enum allowlist only, never raw log text):
-  - CiMP version/build, Pico firmware tag, adaptive plan flags (mode, bounds, fast_shot)
+  - CiMP version/build/commit, Pico firmware tag, adaptive plan flags (mode, bounds, fast_shot)
+  - A random per-install ID (not derived from hardware) so repeat runs can be grouped
   - Boot VRM PMBus status/profile regs (0x13/46/7e/79/88/8b/8d) and boot_temp_raw
   - Measured NVVDD calibration (d_card_mv, base/trough summary) and timing metrics
   - Per-shot parameters (regime, v_dip, td, np, pw, vr, fast, tv) and outcome classes
@@ -21,6 +23,7 @@ from __future__ import annotations
 
 import argparse
 import datetime as _dt
+import hashlib
 import json
 import os
 import re
@@ -40,6 +43,8 @@ SCHEMA = "cimp-glitch-telemetry-v1"
 DEFAULT_ENDPOINT = "https://cmp.wiki/api/cimp-telemetry"
 MAX_PAYLOAD_BYTES = 64 * 1024
 MAX_SHOTS_RECORDED = 400
+MAX_BOOTS_RECORDED = 50
+_UNASSIGNED_INSTALL_ID = "0000000000000000"
 SEND_TIMEOUT_S = 5.0
 
 CONSENT_VALUES = ("unset", "enabled", "disabled")
@@ -145,6 +150,24 @@ def get_telemetry_config(cimp_mod) -> dict:
     }
 
 
+def _ensure_install_id(cimp_mod) -> str:
+    """Return persisted 16-hex install_id from config.json, creating one without altering consent."""
+    cfg = get_telemetry_config(cimp_mod)
+    if cfg["install_id"]:
+        return cfg["install_id"]
+    data = cimp_mod.load_file()
+    if not isinstance(data, dict):
+        data = {"version": getattr(cimp_mod, "VERSION", 1), "default_profile": "default", "profiles": {}}
+    cur = dict(data.get("telemetry")) if isinstance(data.get("telemetry"), dict) else {}
+    cur.setdefault("consent", cfg["consent"])
+    cur.setdefault("endpoint", cfg["endpoint"] or DEFAULT_ENDPOINT)
+    iid = secrets.token_hex(8)
+    cur["install_id"] = iid
+    data["telemetry"] = cur
+    cimp_mod.save_file(data)
+    return iid
+
+
 def set_telemetry_consent(cimp_mod, consent: str, *, endpoint: str | None = None) -> dict:
     """Persist telemetry consent ("enabled" | "disabled" | "unset") to config.json (mode 0600)."""
     val = str(consent or "").strip().lower()
@@ -212,8 +235,9 @@ def validate_endpoint(url: str) -> str:
 def consent_summary_lines() -> list[str]:
     return [
         "Help improve CiMP's adaptive glitch hunter for hard CMP 170HX cards?",
-        "If enabled, after each hunt finishes CiMP sends ONLY anonymous glitch data:",
-        "  - CiMP version, Pico firmware tag, hunt mode & fast-shot flags",
+        "If enabled, after each hunt finishes CiMP sends ONLY hardware-free glitch data:",
+        "  - CiMP version/build/commit, Pico firmware tag, hunt mode & fast-shot flags",
+        "  - A random per-install ID (not derived from hardware) to group repeat runs",
         "  - Boot VRM PMBus regs (13/46/7e/79/88/8b/8d), boot temp, d_card_mv",
         "  - Per-shot params (regime, v_dip, td, pw, vr, fast, tv) & outcomes",
         "  - NVVDD trough/base mV, timing summary, and winning shot (if held)",
@@ -241,12 +265,12 @@ def maybe_prompt_telemetry_cli(
     if not force_tty and not (sys.stdin.isatty() and sys.stdout.isatty()):
         return None
     out = out_stream if out_stream is not None else sys.stdout
-    out.write("\n=== OPTIONAL ANONYMOUS GLITCH TELEMETRY (OPT-IN) ===\n")
+    out.write("\n=== OPTIONAL GLITCH TELEMETRY (OPT-IN) ===\n")
     for ln in consent_summary_lines():
         out.write(ln + "\n")
     out.flush()
     try:
-        ans = input_fn("Send anonymous glitch telemetry after hunts? [y/N]: ").strip().lower()
+        ans = input_fn("Send opt-in glitch telemetry after hunts? [y/N]: ").strip().lower()
     except (EOFError, KeyboardInterrupt):
         ans = ""
     choice = "enabled" if ans in ("y", "yes") else "disabled"
@@ -607,6 +631,37 @@ def verify_payload_clean(payload: dict) -> tuple[bool, list[str]]:
     return (len(issues) == 0), issues
 
 
+def _load_saved_payload(log_dir: Path) -> dict | None:
+    """Load an existing verified telemetry-payload.json from log_dir if present and valid."""
+    pp = log_dir / "telemetry-payload.json"
+    if not pp.is_file():
+        return None
+    try:
+        doc = json.loads(pp.read_text(encoding="utf-8"))
+    except Exception:
+        return None
+    if not isinstance(doc, dict):
+        return None
+    if doc.get("schema") != SCHEMA:
+        return None
+    rid = str(doc.get("run_id") or "")
+    iid = str(doc.get("install_id") or "")
+    du = str(doc.get("date_utc") or "")
+    if not (re.fullmatch(r"[0-9a-f]{16}", rid) and re.fullmatch(r"[0-9a-f]{16}", iid) and re.fullmatch(r"\d{4}-\d{2}-\d{2}", du)):
+        return None
+    if isinstance(doc.get("boots"), list) and len(doc["boots"]) > MAX_BOOTS_RECORDED:
+        return None
+    ok, _issues = verify_payload_clean(doc)
+    return doc if ok else None
+
+
+def _deterministic_run_id(payload: dict) -> str:
+    """Derive a stable 16-hex run_id solely from scrubbed physics fields (never paths or hardware IDs)."""
+    stable_core = {k: v for k, v in payload.items() if k not in ("run_id", "install_id", "date_utc")}
+    raw = json.dumps(stable_core, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8")
+    return hashlib.sha256(raw).hexdigest()[:16]
+
+
 def build_hunt_telemetry_payload(
     log_dir: str | Path,
     *,
@@ -616,6 +671,7 @@ def build_hunt_telemetry_payload(
     ld = Path(log_dir)
     if not ld.is_dir():
         raise FileNotFoundError("hunt log directory not found: %s" % log_dir)
+    saved = _load_saved_payload(ld)
 
     boot_files: list[tuple[int, Path]] = []
     for p in ld.glob("boot-*.out"):
@@ -673,18 +729,42 @@ def build_hunt_telemetry_payload(
     d_med = round(float(statistics.median(d_samples)), 1) if d_samples else last_d_card
     base_med = int(round(statistics.median(base_samples))) if base_samples else None
 
-    iid = str(install_id or "").strip().lower()
-    if not re.fullmatch(r"[0-9a-f]{16}", iid):
-        iid = "anon000000000000"
+    req_iid = str(install_id or "").strip().lower()
+    if not re.fullmatch(r"[0-9a-f]{16}", req_iid):
+        req_iid = ""
+    boots_out = boots[-MAX_BOOTS_RECORDED:]
+
+    if saved is not None:
+        s_out = saved.get("outcome") if isinstance(saved.get("outcome"), dict) else {}
+        same_run = (s_out.get("total_shots") == len(all_shots) and s_out.get("boots") == len(boots))
+        s_iid = str(saved.get("install_id") or "")
+        if same_run and (not req_iid or s_iid == req_iid):
+            if req_iid or s_iid != _UNASSIGNED_INSTALL_ID:
+                return saved
+
+    saved_rid = ""
+    saved_date = ""
+    if saved is not None:
+        s_out = saved.get("outcome") if isinstance(saved.get("outcome"), dict) else {}
+        if s_out.get("total_shots") == len(all_shots) and s_out.get("boots") == len(boots):
+            saved_rid = str(saved.get("run_id") or "")
+            saved_date = str(saved.get("date_utc") or "")
+
+    iid = req_iid or (
+        str(saved.get("install_id") or "")
+        if (saved is not None and str(saved.get("install_id") or "") != _UNASSIGNED_INSTALL_ID)
+        else _UNASSIGNED_INSTALL_ID
+    )
+    date_utc = saved_date or _dt.datetime.now(_dt.timezone.utc).strftime("%Y-%m-%d")
 
     cap = MAX_SHOTS_RECORDED
     while True:
         shots_out, truncated = _downsample_shots(all_shots, cap=cap)
         payload = {
             "schema": SCHEMA,
-            "run_id": secrets.token_hex(8),
+            "run_id": saved_rid or _UNASSIGNED_INSTALL_ID,
             "install_id": iid,
-            "date_utc": _dt.datetime.now(_dt.timezone.utc).strftime("%Y-%m-%d"),
+            "date_utc": date_utc,
             "cimp": _cimp_build_meta(),
             "bench": {
                 "pico_fw": pico_fw or "unknown",
@@ -707,9 +787,11 @@ def build_hunt_telemetry_payload(
                 "shots_truncated": truncated,
                 "winning_shot": win,
             },
-            "boots": boots,
+            "boots": boots_out,
             "shots": shots_out,
         }
+        if not saved_rid:
+            payload["run_id"] = _deterministic_run_id(payload)
         raw_bytes = len(json.dumps(payload, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8"))
         if raw_bytes <= MAX_PAYLOAD_BYTES or cap <= 20:
             break
@@ -728,6 +810,14 @@ def send_telemetry_payload(
     timeout_s: float = SEND_TIMEOUT_S,
 ) -> dict:
     """Validate and POST scrubbed telemetry JSON over HTTPS (never raises on network errors)."""
+    if _env_disabled():
+        return {
+            "ok": False,
+            "status_code": 0,
+            "bytes": 0,
+            "endpoint": str(endpoint),
+            "error": "blocked by DO_NOT_TRACK / CIMP_TELEMETRY=0",
+        }
     ok, issues = verify_payload_clean(payload)
     if not ok:
         return {"ok": False, "status_code": 0, "bytes": 0, "endpoint": endpoint, "error": "; ".join(issues)}
@@ -782,6 +872,7 @@ def submit_hunt_telemetry(
     cimp_mod,
     *,
     force: bool = False,
+    manual: bool = False,
     dry_run: bool = False,
     endpoint_override: str | None = None,
     quiet_skip: bool = False,
@@ -791,14 +882,22 @@ def submit_hunt_telemetry(
     status_path = ld / "telemetry-status.json"
     payload_path = ld / "telemetry-payload.json"
 
-    if not force and not telemetry_enabled(cimp_mod):
+    if not dry_run and _env_disabled():
+        return {
+            "ok": False,
+            "skipped": True,
+            "reason": "env_disabled",
+            "error": "blocked by DO_NOT_TRACK / CIMP_TELEMETRY=0",
+        }
+
+    if not manual and not force and not telemetry_enabled(cimp_mod):
         return {"skipped": True, "reason": "disabled"}
 
     if not force and not dry_run and status_path.is_file():
         try:
             prev = json.loads(status_path.read_text(encoding="utf-8"))
             if isinstance(prev, dict) and prev.get("sent") is True:
-                return {"skipped": True, "reason": "already_sent", "status_path": str(status_path)}
+                return {"ok": True, "skipped": True, "reason": "already_sent", "status_path": str(status_path)}
         except Exception:
             pass
 
@@ -806,8 +905,7 @@ def submit_hunt_telemetry(
     iid = cfg["install_id"]
     if not iid and not dry_run:
         try:
-            cfg = set_telemetry_consent(cimp_mod, cfg["consent"])
-            iid = cfg["install_id"]
+            iid = _ensure_install_id(cimp_mod)
         except Exception:
             iid = secrets.token_hex(8)
     endpoint = endpoint_override or cfg["endpoint"] or DEFAULT_ENDPOINT
@@ -860,11 +958,11 @@ def submit_hunt_telemetry(
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="cimp telemetry",
-        description="Opt-in anonymous glitch telemetry (strictly scrubbed numeric/enum physics data only).",
+        description="Opt-in glitch telemetry (hardware-free numeric/enum physics data + random per-install ID).",
     )
     sub = p.add_subparsers(dest="sub", required=True)
     sub.add_parser("status", help="show current telemetry opt-in consent and endpoint")
-    sp_on = sub.add_parser("on", help="opt in to sending anonymous glitch telemetry after hunts")
+    sp_on = sub.add_parser("on", help="opt in to sending glitch telemetry after hunts")
     sp_on.add_argument("--endpoint", help="optional custom HTTPS ingest endpoint URL")
     sub.add_parser("off", help="disable glitch telemetry (default)")
 
@@ -881,6 +979,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp_send.add_argument("--endpoint", help="override ingest endpoint URL")
     sp_send.add_argument("--dry-run", action="store_true", help="build, verify, and save payload locally without HTTP POST")
     sp_send.add_argument("--yes", action="store_true", help="confirm send without interactive y/N prompt")
+    sp_send.add_argument("--force", action="store_true", help="resend even if telemetry-status.json already records a sent receipt")
     return p
 
 
@@ -931,7 +1030,14 @@ def main(cimp_mod, argv: list[str]) -> int:
         out = payload["outcome"]
         cal = payload["calibration"]
         print("TELEMETRY PREVIEW (%s, %d wire bytes, privacy firewall: PASS)" % (SCHEMA, wire_n))
-        print("  cimp=%s build=%s  pico_fw=%s" % (payload["cimp"]["version"], payload["cimp"]["build"], payload["bench"]["pico_fw"]))
+        print("  run_id=%s  install_id=%s%s" % (
+            payload["run_id"],
+            payload["install_id"],
+            " (assigned on opt-in/send)" if payload["install_id"] == _UNASSIGNED_INSTALL_ID else "",
+        ))
+        print("  cimp=%s build=%s commit=%s  pico_fw=%s" % (
+            payload["cimp"]["version"], payload["cimp"]["build"], payload["cimp"].get("commit") or "-", payload["bench"]["pico_fw"],
+        ))
         print("  plan=%s v=%s..%s fast_shot=%s" % (payload["plan"]["mode"], payload["plan"]["min_v"], payload["plan"]["max_v"], payload["plan"]["fast_shot"]))
         print("  result=%s boots=%d total_shots=%d shots_included=%d" % (out["result"], out["boots"], out["total_shots"], out["shots_included"]))
         print("  calibration: d_card_mv=%s base_med=%s trough=[%s..%s] traced=%d" % (
@@ -959,6 +1065,9 @@ def main(cimp_mod, argv: list[str]) -> int:
         return 0
 
     if a.sub == "send":
+        if not a.dry_run and _env_disabled():
+            print("REFUSED: telemetry blocked by DO_NOT_TRACK / CIMP_TELEMETRY=0", file=sys.stderr)
+            return 2
         if not a.dry_run and not a.yes and not telemetry_enabled(cimp_mod):
             if not (sys.stdin.isatty() and sys.stdout.isatty()):
                 print("REFUSED: telemetry is disabled; pass --yes or run `./cimp telemetry on` first", file=sys.stderr)
@@ -970,7 +1079,8 @@ def main(cimp_mod, argv: list[str]) -> int:
         res = submit_hunt_telemetry(
             a.log_dir,
             cimp_mod,
-            force=True,
+            force=bool(a.force),
+            manual=True,
             dry_run=bool(a.dry_run),
             endpoint_override=a.endpoint,
         )
@@ -978,6 +1088,12 @@ def main(cimp_mod, argv: list[str]) -> int:
             print("Dry-run OK: %d bytes verified clean at %s (endpoint %s)" % (
                 res.get("bytes", 0), res.get("payload_path", ""), res.get("endpoint", ""),
             ))
+            return 0
+        if res.get("reason") == "env_disabled":
+            print("REFUSED: %s" % (res.get("error") or "blocked by DO_NOT_TRACK / CIMP_TELEMETRY=0"), file=sys.stderr)
+            return 2
+        if res.get("reason") == "already_sent":
+            print("telemetry: already sent (see %s); pass --force to resend" % res.get("status_path", ""))
             return 0
         return 0 if res.get("ok") else 1
 
