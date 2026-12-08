@@ -843,6 +843,13 @@ MUTANTS = [
     (C, '    if not _is_single_line_str(ev.get("tty")):',
      '    if False:',
      "verify_media_sweep_journal accepts missing tty"),
+    # col_row_remap ECC safety guards (b29 ECC kill and b28/col_ecc ordering)
+    (C, '        if (r6 | r7) & (1 << 29):\n            errs.append(\n                "col_row_remap refused:',
+     '        if False:\n            errs.append(\n                "col_row_remap refused:',
+     "col_row_remap b29 ECC kill guard off"),
+    (C, '        elif ((r6 & r7) & (1 << 28)) == 0 and "col_ecc" not in sel:',
+     '        elif False:',
+     "col_row_remap requires OPT_ECC_EN ordering guard off"),
 ]
 
 

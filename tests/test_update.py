@@ -186,6 +186,7 @@ class TestPrePullCorePinAndLocks(unittest.TestCase):
                 with self.assertRaises(RuntimeError) as ctx_tamper:
                     cupd.apply_update(user, log_fn=lambda _m: None)
             self.assertIn("frozen core pin check", str(ctx_tamper.exception))
+            self.assertIn("git pull --ff-only", str(ctx_tamper.exception))
             self.assertEqual(_git(user, "rev-parse", "HEAD"), good_sha)
 
             # CLI main_update --yes --json must return exit code 2, ok=False, HEAD unchanged

@@ -653,6 +653,61 @@ class TestRedAndColumnRefusals(unittest.TestCase):
         st, _pl, _res, det = _export_and_check(s_b19, {"col_opengl": True}, allow_red_groups=["col_opengl"])
         self.assertNotEqual(st, "ok", "col_opengl must refuse when bit 19 is set")
 
+        # col_row_remap refused if r6/r7 bit 29 (OPT_ECC_EN_CONTROL) is set ((1,1) die)
+        s_rrm_b29 = _make_post_green_ext_synth_snap()
+        s_rrm_b29["rows"][6] = "0x%08x" % (0x86500003 | (1 << 28) | (1 << 29))
+        s_rrm_b29["rows"][7] = "0x%08x" % (0x86500003 | (1 << 28) | (1 << 29))
+        st_r29, _pl, _res, det_r29 = _export_and_check(s_rrm_b29, {"col_row_remap": True}, allow_red_groups=["col_row_remap"])
+        self.assertNotEqual(st_r29, "ok", "col_row_remap must refuse on (1,1) bit-29 die")
+        self.assertIn("0x57", det_r29)
+
+        # col_row_remap refused alone on (0,0) die when OPT_ECC_EN bit 28 is unset and col_ecc not selected
+        s_rrm_00 = _make_post_green_ext_synth_snap()
+        st_r00, _pl, _res, det_r00 = _export_and_check(s_rrm_00, {"col_row_remap": True}, allow_red_groups=["col_row_remap"])
+        self.assertNotEqual(st_r00, "ok", "col_row_remap alone must refuse when OPT_ECC_EN is unset")
+        self.assertIn("OPT_ECC_EN", det_r00)
+
+        # col_row_remap allowed alone once OPT_ECC_EN bit 28 is already 1/1
+        s_rrm_10 = _make_post_green_ext_synth_snap()
+        s_rrm_10["rows"][6] = "0x%08x" % (0x86500003 | (1 << 28))
+        s_rrm_10["rows"][7] = "0x%08x" % (0x86500003 | (1 << 28))
+        st_r10, pl_r10, res_r10, det_r10 = _export_and_check(s_rrm_10, {"col_row_remap": True}, allow_red_groups=["col_row_remap"])
+        self.assertEqual(st_r10, "ok", det_r10)
+        self.assertEqual(res_r10["errors"], [])
+        self.assertEqual(len(pl_r10["column_writes"]), 2)
+
+        # TUI Stage 2 on a (1,1) die: Spacebar refuses col_row_remap and [R] A100 preset skips BOTH col_ecc and col_row_remap
+        import cimp_ui as ui
+        with tempfile.TemporaryDirectory() as td:
+            sp = Path(td) / "b29-snap.json"
+            sp.write_text(json.dumps(s_rrm_b29), encoding="utf-8")
+            cfg_p = Path(td) / "config.json"
+            cfg_p.write_text(json.dumps({"version": 1, "default_profile": "default", "profiles": {"default": {"bench_host": "bench.local"}}}), encoding="utf-8")
+            os.chmod(cfg_p, 0o600)
+            old_cfg = os.environ.get("CIMP_CONFIG")
+            os.environ["CIMP_CONFIG"] = str(cfg_p)
+            try:
+                st_ui = ui.UIState(cimp_mod, "default", card_label="b29card", snap_path=str(sp), start_stage=2)
+                ok_u, msg_u = st_ui.unlock_red()
+                self.assertTrue(ok_u, msg_u)
+                keys = [it["key"] for it in st_ui.ext_fuses]
+                rr_idx = keys.index("col_row_remap")
+                self.assertFalse(st_ui.ext_fuses[rr_idx]["live_regs_ok"])
+                st_ui.fuse_cursor = rr_idx
+                ok_tog, msg_tog = st_ui.toggle_fuse_at_cursor()
+                self.assertFalse(ok_tog)
+                self.assertIn("0x57", msg_tog)
+                ok_pre, msg_pre = st_ui.enable_red_a100_preset()
+                self.assertTrue(ok_pre, msg_pre)
+                self.assertNotIn("col_ecc", st_ui.selected_red_groups())
+                self.assertNotIn("col_row_remap", st_ui.selected_red_groups())
+                self.assertIn("a100_devid", st_ui.selected_red_groups())
+            finally:
+                if old_cfg is None:
+                    os.environ.pop("CIMP_CONFIG", None)
+                else:
+                    os.environ["CIMP_CONFIG"] = old_cfg
+
     def test_a100_devid_preconditions_refused(self):
         # 1. Green incomplete -> refused
         raw_incomplete = json.loads(Path(SYNTH_SNAP_PATH).read_text(encoding="utf-8"))

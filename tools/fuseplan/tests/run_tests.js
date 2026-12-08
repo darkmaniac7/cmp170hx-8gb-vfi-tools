@@ -1317,7 +1317,68 @@ sec('extended mig/media');
   const repJoIgnoresOthers = FP.run(JSON.stringify(sBadUntickedForNvjpg), extOptsFor({ nvjpg_ofa: true }));
   check('green-complete-syspipe-03: nvjpg_ofa-only ignores bad OPT_SYS_PIPE_* and OPT_NVDEC_*',
     repJoIgnoresOthers.planState === 'ok' && repJoIgnoresOthers.plan.records.length === 2, repJoIgnoresOthers.refusals);
+
+  /* col_row_remap ECC safety guards:
+     (1) Refuse on (1,1)/(0,1) dies with r6/r7 bit 29 (OPT_ECC_EN_CONTROL) set.
+     (2) Refuse on (0,0) dies when OPT_ECC_EN (r6/r7 bit 28) is unset on both rows and col_ecc is not selected.
+     (3) Allow when paired with col_ecc (col_ecc ordered before col_row_remap), when OPT_ECC_EN is already 1/1,
+         or as a no-op when r48/r49 bit 5 is already 1/1. */
+  const sRedCol = makePostGreenExtSnap();
+  sRedCol.rows[6] = '0x86500003';
+  sRedCol.rows[7] = '0x86500003';
+  sRedCol.rows[48] = '0x000fdfd6';
+  sRedCol.rows[49] = '0xa62fdfd6';
+
+  const sRedB29 = clone(sRedCol);
+  sRedB29.rows[6] = '0xb6500003';
+  sRedB29.rows[7] = '0xb6500003';
+  const repRrmB29 = FP.run(JSON.stringify(sRedB29), {
+    groups: { compute: false, memory: false, pcie: false, col_row_remap: true },
+    allow_red_groups: ['col_row_remap']
+  });
+  check('col_row_remap refused when OPT_ECC_EN_CONTROL (r6/r7 bit 29) is set',
+    repRrmB29.planState === 'refused' && hasMsg(repRrmB29.refusals, 'col_row_remap refused') &&
+    hasMsg(repRrmB29.refusals, 'bit 29') && hasMsg(repRrmB29.refusals, '0x57'), repRrmB29.refusals);
+
+  const repRrmNoEcc = FP.run(JSON.stringify(sRedCol), {
+    groups: { compute: false, memory: false, pcie: false, col_row_remap: true },
+    allow_red_groups: ['col_row_remap']
+  });
+  check('col_row_remap refused alone when OPT_ECC_EN (r6/r7 bit 28) is unset and col_ecc is not selected',
+    repRrmNoEcc.planState === 'refused' && hasMsg(repRrmNoEcc.refusals, 'col_row_remap refused') &&
+    hasMsg(repRrmNoEcc.refusals, 'OPT_ECC_EN'), repRrmNoEcc.refusals);
+
+  const repRrmWithEcc = FP.run(JSON.stringify(sRedCol), {
+    groups: { compute: false, memory: false, pcie: false, col_ecc: true, col_row_remap: true },
+    allow_red_groups: ['col_ecc', 'col_row_remap']
+  });
+  check('col_row_remap allowed alongside col_ecc (col_ecc ordered before col_row_remap)',
+    repRrmWithEcc.planState === 'ok' && repRrmWithEcc.plan && repRrmWithEcc.plan.columnWrites.length === 4 &&
+    repRrmWithEcc.plan.columnWrites[0].group === 'col_ecc' &&
+    repRrmWithEcc.plan.columnWrites[2].group === 'col_row_remap', repRrmWithEcc.refusals);
+
+  const sRedEccDone = clone(sRedCol);
+  sRedEccDone.rows[6] = '0x96500003';
+  sRedEccDone.rows[7] = '0x96500003';
+  const repRrmAfterEcc = FP.run(JSON.stringify(sRedEccDone), {
+    groups: { compute: false, memory: false, pcie: false, col_row_remap: true },
+    allow_red_groups: ['col_row_remap']
+  });
+  check('col_row_remap allowed alone once OPT_ECC_EN (r6/r7 bit 28) is 1/1 on silicon',
+    repRrmAfterEcc.planState === 'ok' && repRrmAfterEcc.plan && repRrmAfterEcc.plan.columnWrites.length === 2 &&
+    repRrmAfterEcc.plan.columnWrites[0].row === 48 && repRrmAfterEcc.plan.columnWrites[1].row === 49, repRrmAfterEcc.refusals);
+
+  const sRedRrmDone = clone(sRedB29);
+  sRedRrmDone.rows[48] = '0x000fdff6';
+  sRedRrmDone.rows[49] = '0xa62fdff6';
+  const repRrmNoop = FP.run(JSON.stringify(sRedRrmDone), {
+    groups: { compute: false, memory: false, pcie: false, col_row_remap: true },
+    allow_red_groups: ['col_row_remap']
+  });
+  check('col_row_remap no-op when r48/r49 bit 5 already 1/1',
+    repRrmNoop.planState === 'noop' && (!repRrmNoop.plan || repRrmNoop.plan.columnWrites.length === 0), repRrmNoop.refusals);
 })();
+
 
 /* ======================================================================= */
 sec('page rules');

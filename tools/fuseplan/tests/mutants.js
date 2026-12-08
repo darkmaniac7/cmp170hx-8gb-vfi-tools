@@ -77,6 +77,8 @@ const MUTANTS = [
   ['hw-risk-4 NVLink defective width > 0x7 check skipped', "if (nl.defective > 0x7) { refusals.push('OPT_NVLINK_DEFECTIVE reads ' + pyHex(nl.defective) + ', outside the 3-bit NVLink field.'); badNl = true; }", ''],
   ['OPT_SYS_PIPE_STATUS width > 0xff check skipped', 'if (sp.status > 0xff) {', 'if (false) {'],
   ['NVDEC all-disabled warning omitted', 'if (nv.fused === 0x1f) {', 'if (false) {'],
+  ['col_row_remap b29 ECC kill guard skipped', 'if ((((r6 | r7) >>> 29) & 1) !== 0) {\n            refusals.push(\'col_row_remap refused:', 'if (false) {\n            refusals.push(\'col_row_remap refused:'],
+  ['col_row_remap requires OPT_ECC_EN ordering guard skipped', 'else if ((((r6 & r7) >>> 28) & 1) === 0 && !groups.col_ecc) {', 'else if (false) {'],
 ];
 let killed = 0;
 MUTANTS.forEach(([name, from, to]) => {

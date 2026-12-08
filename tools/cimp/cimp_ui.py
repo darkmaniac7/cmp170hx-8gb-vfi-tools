@@ -9189,7 +9189,7 @@ STAGE2_EXPLAIN: dict[str, tuple[str, str, str]] = {
     "reconfig": ("[A100 REQUIRED]", "red", "Clears per-GPC TPC_RECONFIG overrides for native unlocked SM layout; required before 0x20B5."),
     "col_fp64": ("[A100 RECOMMENDED]", "yellow", "One-shot col: sets the DP speed-select undo bit (r6/r7 b27) to lift the FP64 rate cap (per the Allspark guide)."),
     "col_ecc": ("[A100 RECOMMENDED]", "yellow", "One-shot col: sets OPT_ECC_EN (paired with InfoROM EEN/ECC patch for HW HBM2e ECC)."),
-    "col_row_remap": ("[A100 RECOMMENDED]", "yellow", "One-shot col: enables hardware HBM2e bad-row remapping."),
+    "col_row_remap": ("[A100 RECOMMENDED]", "yellow", "One-shot col: enables HW HBM2e row remapping (needs OPT_ECC_EN; refused if r6/7 b29=1)."),
     "a100_devid": ("[A100 FINAL STEP]", "red", "Flips PCI ID 0x20C2->0x20B5; burn LAST (2-shot) after [K] Backup, then flash VBIOS."),
     "nvlink": ("[OPT-IN HARDWARE]", "cyan", "Unmasks NVLink disable bits (needs NVLink bridge + U11 mod on 8 GB cards; skip for standalone PCIe)."),
     "col_opengl": ("[SKIP ON GA100]", "cyan", "Workstation OpenGL fuse; unused on headless GA100/A100 (leave OFF)."),

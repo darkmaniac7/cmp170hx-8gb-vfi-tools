@@ -325,8 +325,10 @@ hardware decode; OFA API 5.0. The two single bits map onto NVJPG and OFA as a pa
 
 Two blocks carry two records each on the Allspark card (8 and 23); the later one stands. In one session you can instead
 burn each shared block once with its final value. NVLink also needs the bridge path and a reference clock, which a
-stock card does not carry; the Allspark guide lists bridging the `U11` pins, `refclk = pcie`, or an external 156.25 MHz
-reference. In the lab's volatile test on a 10 GB card, `NVLINK_DISABLE` = 0 left the driver reporting no NVLink.
+stock card does not carry. The working path is powering the bridge's 156.25 MHz crystal through `U11` (or an external
+156.25 MHz feed). No link trained with `refclk = pcie` has been shown, and a detailed member sweep of GA100 found no
+on-die mux from the PCIe clock into the NVLink PLL. In the lab's volatile test on a 10 GB card, `NVLINK_DISABLE` = 0
+left the driver reporting no NVLink.
 
 ## Column fuses (not FF records)
 
@@ -358,6 +360,21 @@ Remapper (`Xid 63` self-healing) under unmodified `nvidia-open`. CiMP supports o
 `--col-opengl`) and Stage 2 `[R]` Red unlock (requiring Green Core completion first, and never touching
 `ECC_EN_CONTROL` bit 29). Column fuses alone without an A100 VBIOS and InfoROM `EEN`/`ECC` do not enable hardware ECC
 under stock CMP VBIOS.
+
+**Warning on `(1,1)` ECC-locked dies (`OPT_ECC_EN_CONTROL` bit 29 = 1) and row-remapper ordering:** `OPT_ROW_REMAPPER_EN`
+(rows 48 and 49, bit 5) has no undo bit and cannot be reversed once burned. In a community field note on an 8 GB CMP
+170HX already converted to 80 GB and re-identified as an A100 80GB PCIe (`0x20B5`, A100 VBIOS and InfoROM already
+provisioned) whose factory die was `(1,1)` (`OPT_ECC_EN` bit 28 = 1 and `OPT_ECC_EN_CONTROL` bit 29 = 1, permanently
+locking out OTP ECC so ECC was delivered at runtime), burning `OPT_ROW_REMAPPER_EN` caused stock `nvidia-open` to fail
+with **GSP Booter error `0x57`** (distinct from fuse CRC `0x57`) on every tested runtime ECC recipe; the card still
+booted normally with ECC off, but runtime ECC no longer worked under stock GSP-RM. By contrast, on a normal `(0,0)`
+card where `col_ecc` and `col_row_remap` are burned before finishing `a100_devid` (`0x20B5`) plus signed A100 VBIOS and
+InfoROM `EEN`/`ECC`/`RRL`, seeing GSP Booter error `0x57` on the intermediate stock CMP (`0x20C2`) VBIOS is expected
+and clears once the A100 conversion finishes. Never fuse `OPT_ROW_REMAPPER_EN` on a `(1,1)` die, and on `(0,0)` dies
+always fuse `OPT_ECC_EN` before or alongside `OPT_ROW_REMAPPER_EN`. CiMP, `fuseplan.html`, and `ffcheck.py` enforce
+both guards automatically: `col_row_remap` is refused whenever `r6/r7` bit 29 is set (and auto-skipped alongside
+`col_ecc` in Stage 2 `[R]`), and is refused on `(0,0)` dies unless `r6/r7` bit 28 is already `1/1` or `col_ecc` is
+selected in the same plan.
 
 Out of reach by any fuse, per the Allspark guide: 10-bit PCIe tags (no undo bit), NVENC, display and RT cores (not on
 the GA100 die).

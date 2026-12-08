@@ -5076,5 +5076,36 @@ class ExtendedGroupsTest(Base):
             self.assertFalse(any("COMPLETE:" in x for x in vlog), vlog)
 
 
+    def test_col_row_remap_ecc_guards_in_ffcheck(self):
+        rows_00 = {6: 0x86500003, 7: 0x86500003, 48: 0x000FDFD6, 49: 0xA62FDFD6}
+        rows_11 = {6: 0xB6500003, 7: 0xB6500003, 48: 0x000FDFD6, 49: 0xA62FDFD6}
+        rows_10 = {6: 0x96500003, 7: 0x96500003, 48: 0x000FDFD6, 49: 0xA62FDFD6}
+        rows_done = {6: 0xB6500003, 7: 0xB6500003, 48: 0x000FDFF6, 49: 0xA62FDFF6}
+
+        # (1,1) ECC kill bit set -> col_row_remap refused
+        errs_11, writes_11 = fc.compute_expected_column_writes(rows_11, ["col_row_remap"])
+        self.assertTrue(any("col_row_remap refused" in e and "bit 29" in e and "0x57" in e for e in errs_11), errs_11)
+        self.assertEqual(writes_11, [])
+
+        # (0,0) OPT_ECC_EN unset and col_ecc omitted -> col_row_remap refused
+        errs_00, writes_00 = fc.compute_expected_column_writes(rows_00, ["col_row_remap"])
+        self.assertTrue(any("col_row_remap refused" in e and "OPT_ECC_EN" in e for e in errs_00), errs_00)
+        self.assertEqual(writes_00, [])
+
+        # (0,0) paired with col_ecc -> allowed, col_ecc ordered first
+        errs_pair, writes_pair = fc.compute_expected_column_writes(rows_00, ["col_ecc", "col_row_remap"])
+        self.assertEqual(errs_pair, [])
+        self.assertEqual([w["group"] for w in writes_pair], ["col_ecc", "col_ecc", "col_row_remap", "col_row_remap"])
+
+        # (1,0) OPT_ECC_EN already 1/1 -> col_row_remap alone allowed
+        errs_10, writes_10 = fc.compute_expected_column_writes(rows_10, ["col_row_remap"])
+        self.assertEqual(errs_10, [])
+        self.assertEqual([(w["row"], w["bit"]) for w in writes_10], [(48, 5), (49, 5)])
+
+        # r48/49 bit 5 already 1/1 -> no-op allowed
+        errs_done, writes_done = fc.compute_expected_column_writes(rows_done, ["col_row_remap"])
+        self.assertEqual(errs_done, [])
+        self.assertEqual(writes_done, [])
+
 if __name__ == "__main__":
     unittest.main()

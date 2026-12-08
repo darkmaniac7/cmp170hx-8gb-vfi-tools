@@ -736,7 +736,9 @@ def apply_update(
             ok_pre, bad_pre = _verify_commit_core_pin(repo_dir, fetched_sha, trusted_pins)
             if not ok_pre:
                 raise UpdateError(
-                    "REFUSED: fetched commit %s failed frozen core pin check (%s); HEAD left unchanged at %s"
+                    "REFUSED: fetched commit %s failed frozen core pin check (%s); HEAD left unchanged at %s. "
+                    "If this is an intentional core-pin release (verify release notes / git diff HEAD..FETCH_HEAD -- tools/burn tools/fuseplan), "
+                    "update manually with: git pull --ff-only"
                     % (fetched_sha[:7], "; ".join(bad_pre[:4]), recheck_local["git_sha"])
                 )
             pin_msg = "core pin verified (%s)" % pin_tag

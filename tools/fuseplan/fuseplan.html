@@ -238,7 +238,7 @@ footer ul { padding-left: 20px; }
     col_ecc: { id: 'col_ecc', label: 'Column ECC Enable', def: false, red: true, column: true,
       detail: 'One-shot column fuse OPT_ECC_EN (rows 6/7 bit 28; delta-only 0x10000000).' },
     col_row_remap: { id: 'col_row_remap', label: 'Column Row Remapper', def: false, red: true, column: true,
-      detail: 'One-shot column fuse OPT_ROW_REMAPPER_EN (rows 48/49 bit 5; delta-only 0x00000020).' },
+      detail: 'One-shot column fuse OPT_ROW_REMAPPER_EN (rows 48/49 bit 5; delta-only 0x00000020; requires OPT_ECC_EN, refused if r6/r7 bit 29 ECC kill bit is set).' },
     col_fp64: { id: 'col_fp64', label: 'Column FP64 Undo', def: false, red: true, column: true,
       detail: 'One-shot column fuse OPT_SM_SPEED_SELECT_DP_CONTROL (rows 6/7 bit 27; delta-only 0x08000000).' },
     col_opengl: { id: 'col_opengl', label: 'Column OpenGL Enable', def: false, red: true, column: true,
@@ -1683,8 +1683,18 @@ footer ul { padding-left: 20px; }
       } else {
         var r6 = card.rows.get(6) >>> 0;
         var r7 = card.rows.get(7) >>> 0;
+        var r48 = card.rows.get(48) >>> 0;
+        var r49 = card.rows.get(49) >>> 0;
+        var rrmAlreadyBoth = (((r48 & r49) >>> 5) & 1) !== 0;
         if (groups.col_ecc && (((r6 | r7) >>> 29) & 1) !== 0) {
           refusals.push('col_ecc refused: OPT_ECC_EN_CONTROL (r6/r7 bit 29) is already set; hardware ECC is permanently locked out on this die.');
+        }
+        if (groups.col_row_remap && !rrmAlreadyBoth) {
+          if ((((r6 | r7) >>> 29) & 1) !== 0) {
+            refusals.push('col_row_remap refused: OPT_ECC_EN_CONTROL (r6/r7 bit 29) is already set; hardware ECC is permanently locked out and fusing row remapper irreversibly breaks runtime ECC (booter 0x57).');
+          } else if ((((r6 & r7) >>> 28) & 1) === 0 && !groups.col_ecc) {
+            refusals.push('col_row_remap refused: OPT_ECC_EN (r6/r7 bit 28) is not set on both rows and col_ecc is not selected; fuse hardware ECC before or alongside the irreversible row remapper.');
+          }
         }
         if (groups.col_fp64) {
           if ((((r6 & r7) >>> 26) & 1) === 0) {

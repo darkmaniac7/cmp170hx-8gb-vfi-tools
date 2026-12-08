@@ -4254,7 +4254,11 @@ Remapper telemetry, unified activity timeline, and collapsible multi-boot power-
 - **`./cimp a100 ...` & `./cimp media test`**: full software-only native A100 conversion (`fetch-kit`, `remote-backup`,
   `preflight`, `backup`, `flash-vbios`, `patch-inforom`, `oc-payload`, `verify-live`; Stage 2 `[D]`/`[K]`/`[R]` and
   Stage 7 `[F]`/`[T]`). Once `col_ecc` and `col_row_remap` are burned, complete `a100_devid` (`0x20B5`) plus signed
-  A100 VBIOS and InfoROM patching and cold-boot before loading `nvidia.ko` for Media/ECC tests.
+  A100 VBIOS and InfoROM patching and cold-boot before loading `nvidia.ko` for Media/ECC tests (on a normal `(0,0)`
+  card, seeing GSP Booter error `0x57` on stock CMP VBIOS before finishing `0x20B5` + A100 VBIOS/InfoROM is expected
+  and clears once the A100 conversion completes). On `(1,1)` dies where `OPT_ECC_EN_CONTROL` (`r6/r7` bit 29) is
+  already set at the factory, CiMP refuses and skips both `col_ecc` and `col_row_remap` (burning the irreversible row
+  remapper without hardware ECC triggers GSP Booter error `0x57` on tested stock GSP-RM runtime ECC recipes).
 - **`./cimp support-bundle`**: atomic private (`0600`) redacted `.tar.gz` diagnostic archive.
 
 ![Stage 6 BurnAll Green Core Confirmation Modal](img/10-v22-features/10-v22-features-06-stage6-burnall.png)

@@ -667,8 +667,21 @@ def compute_expected_column_writes(rows: dict, selected_col_groups) -> tuple[lis
     if not sel:
         return [], []
     r6, r7 = rows[6], rows[7]
+    r48, r49 = rows[48], rows[49]
+    rrm_already_both = ((r48 & r49) & (1 << 5)) != 0
     if "col_ecc" in sel and ((r6 | r7) & (1 << 29)):
         errs.append("col_ecc refused: OPT_ECC_EN_CONTROL (r6/r7 bit 29) is set; hardware ECC is permanently locked out")
+    if "col_row_remap" in sel and not rrm_already_both:
+        if (r6 | r7) & (1 << 29):
+            errs.append(
+                "col_row_remap refused: OPT_ECC_EN_CONTROL (r6/r7 bit 29) is set; "
+                "hardware ECC is permanently locked out and fusing row remapper irreversibly breaks runtime ECC (booter 0x57)"
+            )
+        elif ((r6 & r7) & (1 << 28)) == 0 and "col_ecc" not in sel:
+            errs.append(
+                "col_row_remap refused: OPT_ECC_EN (r6/r7 bit 28) is not set on both rows and col_ecc is not selected; "
+                "fuse hardware ECC before or alongside the irreversible row remapper"
+            )
     if "col_fp64" in sel:
         if ((r6 & r7) & (1 << 26)) == 0:
             errs.append("col_fp64 refused: OPT_SM_SPEED_SELECT_DP (r6/r7 bit 26) is not set on both rows")

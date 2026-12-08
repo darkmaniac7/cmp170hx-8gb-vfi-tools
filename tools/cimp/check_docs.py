@@ -38,7 +38,7 @@ from typing import Any
 
 
 # Historical CORE_PIN_TAG values that must never linger in current docs.
-KNOWN_STALE_PINS: tuple[str, ...] = ("7418de89", "c6b77f89", "5f0d1a2c")
+KNOWN_STALE_PINS: tuple[str, ...] = ("97e046e5", "7418de89", "c6b77f89", "5f0d1a2c")
 
 # Canonical IFTTT verdict codes expected in tools/mem/mem_runner.py.
 CANONICAL_IFTTT_CODES: tuple[str, ...] = (

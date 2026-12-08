@@ -347,7 +347,7 @@ RED_FUSE_CATALOG = (
         "opt_in": True,
         "default_on": False,
         "coords": "column rows 48/49 bit 5 (OPT_ROW_REMAPPER_EN, delta 0x00000020, 0 FF rows)",
-        "detail": "Red one-shot column fuse: sets bit 5 per row independently (never copies r48 to r49; delta-only, irreversible).",
+        "detail": "Red one-shot column fuse: sets bit 5 per row independently (requires OPT_ECC_EN; refused if r6/r7 bit 29 kill bit is set; delta-only, irreversible).",
         "lock_reason": "",
     },
     {
@@ -8946,16 +8946,22 @@ def inspect_red_fuses(info: dict) -> list[dict]:
         "live_regs_ok": ecc_ok, "live_regs_note": ecc_note,
     }
 
-    # col_row_remap: r48/49 b5
+    # col_row_remap: r48/49 b5 (refuse on b29 ECC-locked dies; require OPT_ECC_EN before/with burn)
     b5_48, b5_49 = (r48 >> 5) & 1, (r49 >> 5) & 1
     if b5_48 and b5_49:
-        rr_cur, rr_chg = "ALREADY SET (r48/49 b5=1/1)", False
+        rr_cur = "ALREADY SET (r48/49 b5=1/1; r6/7 b29=1 ECC locked out)" if b29_any else "ALREADY SET (r48/49 b5=1/1)"
+        rr_ok, rr_chg, rr_note = True, False, ""
+    elif b29_any:
+        rr_cur = "REFUSED: r6/7 b29 OPT_ECC_EN_CONTROL=1 (breaks runtime ECC: GSP Booter error 0x57)"
+        rr_ok, rr_chg, rr_note = False, False, "r6/7 b29 kill bit set; fusing row remapper triggers GSP Booter error 0x57 on runtime ECC"
     else:
-        rr_cur, rr_chg = "r48/49 b5=%d/%d -> set b5 per row (delta 0x00000020)" % (b5_48, b5_49), True
+        ecc_req = "" if (b28_r6 and b28_r7) else " [requires col_ecc]"
+        rr_cur = "r48/49 b5=%d/%d -> set b5 per row (delta 0x00000020)%s" % (b5_48, b5_49, ecc_req)
+        rr_ok, rr_chg, rr_note = True, True, ""
     rr_live = {
-        "current": rr_cur, "target": "r48/49 bit 5 = 1 (independent delta writes)",
+        "current": rr_cur, "target": "r48/49 bit 5 = 1 (independent delta writes; requires OPT_ECC_EN)",
         "has_change": rr_chg, "raw_replay": "r48=%#010x r49=%#010x" % (r48, r49),
-        "live_regs_ok": True, "live_regs_note": "",
+        "live_regs_ok": rr_ok, "live_regs_note": rr_note,
     }
 
     # col_opengl: r6/7 b18, refuse if b19 set
