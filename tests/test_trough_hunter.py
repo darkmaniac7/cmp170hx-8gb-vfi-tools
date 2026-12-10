@@ -2014,5 +2014,197 @@ class TestB279QuantizeAndProblemCardSpeed(unittest.TestCase):
         self.assertEqual(restored.overlap_vf_poisons, pl2.overlap_vf_poisons)
         self.assertEqual(restored.overlap_v_stats, pl2.overlap_v_stats)
 
+
+
+class TestExternalTelemetryHunterFixes(unittest.TestCase):
+    def test_untraced_slow_edge_td_sweep_converges_on_shifted_td60_window(self):
+        """Replay untraced push3 card where v=394/388/381 stall and v=375 holds at td=60 (not td=62)."""
+        for td62_mode in ("sent0", "under", "poison", "stall_warm"):
+            with self.subTest(td62_mode=td62_mode):
+                pl = TH.TroughPlanner(min_v=338, max_v=406, allow_overlap=True, has_trace=False, rng=random.Random(11))
+                boots = 1
+                hit = None
+                hit_idx = None
+                for i in range(1, 25):
+                    sh = pl.next_shot()
+                    self.assertEqual(
+                        AS.validate_attempt_bounds(
+                            v_dip_mv=sh.v_dip_mv, td_us=sh.td_us, v_restore_mv=sh.v_restore_mv,
+                            t_restore_us=-20, pulses=sh.pulses, pw_us=sh.pw_us, gap_us=sh.gap_us,
+                            delay_us=sh.delay_us, tv_us=sh.tv_us, fast=sh.fast, min_v=338, max_v=406,
+                        ),
+                        [],
+                    )
+                    out, crc, s0, gfw = "under", 0x55, False, 0x3FF
+                    stalled = False
+                    if sh.regime == "slow_edge":
+                        if sh.v_dip_mv == 394:
+                            out, crc, gfw, stalled = "under", 0x55, 0x309, True
+                        elif sh.v_dip_mv in (388, 381):
+                            out, crc, gfw, stalled = "lost", 0x57, 0x301, True
+                        elif sh.v_dip_mv == 375 and sh.td_us == 60:
+                            out, crc, gfw = "goldilocks", 0x55, 0x3FF
+                        elif sh.v_dip_mv == 375 and sh.td_us == 62:
+                            if td62_mode == "sent0":
+                                out, s0 = "sent0", True
+                            elif td62_mode == "under":
+                                out = "under"
+                            elif td62_mode == "poison":
+                                out, crc = "poison", None
+                            elif td62_mode == "stall_warm":
+                                out, crc, gfw, stalled = "under", 0x55, 0x309, True
+                    pl.record(sh, out, crc_byte=crc, is_first=False, sent0=s0, gfw=gfw)
+                    if out == "goldilocks":
+                        hit = sh
+                        hit_idx = i
+                        break
+                    if stalled:
+                        boots += 1
+                        pl = TH.TroughPlanner.from_dict(pl.to_dict(), min_v=338, max_v=406, has_trace=False)
+                self.assertIsNotNone(hit, "td62_mode=%s must converge to v=375 td=60" % td62_mode)
+                self.assertEqual(hit.regime, "slow_edge")
+                self.assertEqual((hit.v_dip_mv, hit.td_us), (375, 60))
+                self.assertLessEqual(hit_idx, 10)
+                self.assertLessEqual(boots, 5)
+
+        # Persistent sent0 across td=62,60,64 must sweep through td=58 and td=66 before giving up on v=375
+        for target_td in (58, 66):
+            with self.subTest(target_td=target_td):
+                pl = TH.TroughPlanner(min_v=338, max_v=406, allow_overlap=True, has_trace=False, rng=random.Random(13))
+                pl.slow_queue = [(375, 3), (369, 3)]
+                hit = None
+                for _ in range(10):
+                    sh = pl.next_shot()
+                    if sh.v_dip_mv == 375 and sh.td_us == target_td:
+                        pl.record(sh, "goldilocks", crc_byte=0x55, gfw=0x3FF)
+                        hit = sh
+                        break
+                    pl.record(sh, "sent0", crc_byte=0x55, sent0=True, gfw=0x3FF)
+                self.assertIsNotNone(hit)
+                self.assertEqual((hit.v_dip_mv, hit.td_us), (375, target_td))
+
+    def test_overlap_stall_prunes_vf_and_never_loops_across_cold_boots(self):
+        """Replay overlap stall loop: unresolved GFW stalls must drop the cell and prune (v, fast) at <=2 stalls."""
+        pl = TH.TroughPlanner(min_v=338, max_v=406, allow_overlap=True, has_trace=False, rng=random.Random(17))
+        pl.cliff_v = 388
+        pl._build_overlap_queue()
+        stalls_394_f1 = 0
+        for _ in range(40):
+            sh = pl.next_shot()
+            if sh.regime != "push3_overlap":
+                break
+            if sh.v_dip_mv == 394 and sh.fast == 1:
+                stalls_394_f1 += 1
+                pl.record(sh, "under", crc_byte=0x55, gfw=0x309)
+                # Simulate cold reboot reload after rc=11 stall_stop
+                pl = TH.TroughPlanner.from_dict(pl.to_dict(), min_v=338, max_v=406, has_trace=False)
+            else:
+                pl.record(sh, "under", crc_byte=0x55, gfw=0x3FF)
+        self.assertLessEqual(stalls_394_f1, 2, "stalling (394, fast=1) must prune after <=2 stalls")
+        self.assertIn((394, 1), pl.overlap_vf_pruned)
+
+        # Hard GFW=0x01 stall in overlap prunes (v, fast) on the very first hit
+        pl01 = TH.TroughPlanner(min_v=338, max_v=406, allow_overlap=True, has_trace=False, rng=random.Random(19))
+        pl01._build_overlap_queue()
+        sh0 = pl01.next_shot()
+        pl01.record(sh0, "lost", crc_byte=0x57, gfw=0x301)
+        self.assertIn((sh0.v_dip_mv, sh0.fast), pl01.overlap_vf_pruned)
+        sh1 = pl01.next_shot()
+        self.assertNotEqual((sh1.v_dip_mv, sh1.fast), (sh0.v_dip_mv, sh0.fast))
+
+    def test_overlap_sent0_and_partial_walls_bounded_pw_and_prune_to_fallback(self):
+        """Replay combined Run #6/#10/#16 worst-case: shallow stall, partial wall, sent0 plateau, fallback hot trail."""
+        pl = TH.TroughPlanner(min_v=338, max_v=406, allow_overlap=True, has_trace=False, rng=random.Random(23))
+        overlap_pws: list[int] = []
+        vf_hot_counts: dict[tuple[int, int], int] = {}
+        vf_stall_counts: dict[tuple[int, int], int] = {}
+        fallback_stall_394 = 0
+        hit = None
+        hit_idx = None
+
+        for i in range(1, 140):
+            sh = pl.next_shot()
+            out, crc, s0, gfw = "under", 0x55, False, 0x3FF
+            stalled = False
+            if sh.regime == "slow_edge":
+                if sh.v_dip_mv == 394:
+                    out, crc, gfw, stalled = "under", 0x55, 0x309, True
+                elif sh.v_dip_mv in (388, 381):
+                    out, crc, gfw, stalled = "lost", 0x57, 0x301, True
+                elif sh.v_dip_mv == 375:
+                    out, s0 = "sent0", True
+                else:
+                    out = "under"
+            elif sh.regime == "push3_overlap":
+                overlap_pws.append(sh.pw_us)
+                if sh.v_dip_mv == 394 and sh.fast == 1:
+                    out, crc, gfw, stalled = "under", 0x55, 0x309, True
+                    vf_stall_counts[(394, 1)] = vf_stall_counts.get((394, 1), 0) + 1
+                elif sh.v_dip_mv == 388:
+                    out, s0 = "sent0", True
+                    vf_hot_counts[(388, sh.fast)] = vf_hot_counts.get((388, sh.fast), 0) + 1
+                elif sh.v_dip_mv == 381:
+                    out, crc = "partial", 0x00
+                    vf_hot_counts[(381, sh.fast)] = vf_hot_counts.get((381, sh.fast), 0) + 1
+            elif sh.regime == "fast_single":
+                if sh.v_dip_mv == 394:
+                    out, crc, gfw, stalled = "under", 0x55, 0x309, True
+                    fallback_stall_394 += 1
+                elif sh.v_dip_mv in (381, 375):
+                    out, s0 = "sent0", True
+                elif sh.v_dip_mv == 369:
+                    out = "goldilocks"
+
+            pl.record(sh, out, crc_byte=crc, is_first=False, sent0=s0, gfw=gfw)
+            if out == "goldilocks":
+                hit = sh
+                hit_idx = i
+                break
+            if stalled:
+                pl = TH.TroughPlanner.from_dict(pl.to_dict(), min_v=338, max_v=406, has_trace=False)
+
+        self.assertIsNotNone(hit, "must escape overlap walls/stalls and converge on fast_single v=369")
+        self.assertEqual((hit.regime, hit.v_dip_mv), ("fast_single", 369))
+        self.assertLessEqual(hit_idx, 120, "should converge cleanly without 545-shot runaway (got %d)" % hit_idx)
+        self.assertTrue(overlap_pws, "overlap sweep should have been exercised")
+        self.assertGreaterEqual(min(overlap_pws), TH.OVERLAP_BOOST_PW_MIN)
+        self.assertLessEqual(max(overlap_pws), TH.OVERLAP_BOOST_PW_MAX)
+        self.assertLessEqual(vf_stall_counts.get((394, 1), 0), 2)
+        self.assertLessEqual(fallback_stall_394, 1)
+        for vf, cnt in vf_hot_counts.items():
+            self.assertLessEqual(cnt, TH.OVERLAP_MAX_HOT_PER_VF, "hot wall %s exceeded cap: %d" % (vf, cnt))
+
+    def test_legacy_state_dict_loads_and_new_fields_roundtrip(self):
+        pl = TH.TroughPlanner(min_v=338, max_v=406, allow_overlap=True, has_trace=False, rng=random.Random(29))
+        pl._build_overlap_queue()
+        sh = pl.next_shot()
+        pl.record(sh, "under", crc_byte=0x55, gfw=0x309)
+        snap = pl.to_dict()
+        # Verify new fields round-trip cleanly
+        restored = TH.TroughPlanner.from_dict(snap, min_v=338, max_v=406, has_trace=False)
+        self.assertEqual(restored.overlap_vf_stalls, pl.overlap_vf_stalls)
+        self.assertEqual(restored.overlap_vf_hot, pl.overlap_vf_hot)
+        self.assertEqual(restored.overlap_vf_boosts, pl.overlap_vf_boosts)
+        self.assertEqual(restored.fallback_hot_extended, pl.fallback_hot_extended)
+
+        # Legacy state dict without new fields must still load cleanly
+        legacy = dict(snap)
+        for k in ("overlap_vf_stalls", "overlap_vf_hot", "overlap_vf_boosts", "fallback_hot_extended"):
+            legacy.pop(k, None)
+        restored_leg = TH.TroughPlanner.from_dict(legacy, min_v=338, max_v=406, has_trace=False)
+        self.assertEqual(restored_leg.overlap_vf_stalls, {})
+        self.assertEqual(restored_leg.overlap_vf_hot, {})
+        self.assertEqual(restored_leg.overlap_vf_boosts, {})
+        self.assertEqual(restored_leg.fallback_hot_extended, set())
+
+        # Empty overlap_queue after pruning must transition to fast_fallback on reload, not resurrect pruned cells
+        empty_snap = pl.to_dict()
+        empty_snap["phase"] = "overlap_sweep"
+        empty_snap["overlap_queue"] = []
+        restored_empty = TH.TroughPlanner.from_dict(empty_snap, min_v=338, max_v=406, has_trace=False)
+        self.assertEqual(restored_empty.phase, "fast_fallback")
+        self.assertTrue(restored_empty.fallback_queue)
+
+
 if __name__ == "__main__":
     unittest.main()

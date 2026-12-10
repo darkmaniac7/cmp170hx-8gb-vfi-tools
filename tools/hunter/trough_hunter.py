@@ -17,9 +17,14 @@ LSB_MV = 6.25
 
 SLOW_TROUGH_TARGETS = (334, 327, 321, 315, 309)
 SLOW_UNTRACED_VIDS = (394, 388, 381, 375, 369, 362, 356)
+SLOW_EDGE_TDS = (62, 60, 64, 58, 66)
 OVERLAP_TROUGH_TARGET = 334
 OVERLAP_PW_FAST1 = (137, 139, 135, 141, 133, 143, 130, 147, 157)
 OVERLAP_PW_FAST0 = (137, 130, 133, 141, 147, 157)
+OVERLAP_BOOST_PW_MIN = 124
+OVERLAP_BOOST_PW_MAX = 164
+OVERLAP_MAX_BOOSTS_PER_VF = 2
+OVERLAP_MAX_HOT_PER_VF = 12
 
 
 def _mv_to_code(mv: float) -> int:
@@ -172,9 +177,13 @@ class TroughPlanner:
         self.overlap_under_rebound = 0
         self.overlap_v_stats: dict[int, dict[str, int]] = {}
         self.overlap_vf_poisons: dict[tuple[int, int], int] = {}
+        self.overlap_vf_stalls: dict[tuple[int, int], int] = {}
+        self.overlap_vf_hot: dict[tuple[int, int], int] = {}
+        self.overlap_vf_boosts: dict[tuple[int, int], int] = {}
         self.overlap_vf_pruned: set[tuple[int, int]] = set()
 
         self.fallback_queue: list[tuple[str, int, int]] = []  # [(regime, v_mv, reps), ...]
+        self.fallback_hot_extended: set[int] = set()
         self.cycle_round = 0
 
         # Pick initial phase
@@ -243,6 +252,10 @@ class TroughPlanner:
         self.warm_shot_cfg = clean
         self.warm_remaining = 4
 
+    def _slow_td_for(self, v_mv: int) -> int:
+        n_prior = len(self.slow_outcomes.get(v_mv, ()))
+        return SLOW_EDGE_TDS[(n_prior + self.cycle_round) % len(SLOW_EDGE_TDS)]
+
     def _build_slow_queue(self) -> None:
         if self.d_card_mv is not None:
             raw_vs = [self._q(t_mv - self.d_card_mv) for t_mv in SLOW_TROUGH_TARGETS]
@@ -253,6 +266,22 @@ class TroughPlanner:
         if not self.slow_queue:
             self.slow_queue = [(v, 3) for v in vids]
 
+    def _prepend_overlap_pivots(self, v: int, fast: int, v_up: int, alt_fast: int) -> None:
+        pivots: list[tuple[int, int, int, int, int]] = []
+        seen_p: set[tuple[int, int, int, int]] = set()
+        for pv in ((v_up, 137, fast, 171, 2), (v, 137, alt_fast, 171, 2)):
+            if (
+                (pv[0] != v or pv[2] != fast)
+                and (pv[0], pv[2]) not in self.overlap_vf_pruned
+                and pv[:4] not in self.overlap_seen_cells
+                and pv[:4] not in seen_p
+            ):
+                pivots.append(pv)
+                seen_p.add(pv[:4])
+        if pivots:
+            rest = [x for x in self.overlap_queue if x[:4] not in seen_p]
+            self.overlap_queue = pivots + rest
+
     def _build_overlap_queue(self) -> None:
         if not self.allow_overlap:
             self._enter_fallback("overlap_unavailable")
@@ -260,9 +289,15 @@ class TroughPlanner:
         if self.d_card_mv is not None:
             v0 = self._q(OVERLAP_TROUGH_TARGET - self.d_card_mv)
             v_list = _dedup_ints([v0, self._step_vid(v0, +1), self._step_vid(v0, +2), self._step_vid(v0, -1)])
-        elif self.cliff_v is not None:
-            v0 = self._step_vid(self.cliff_v, +1)
-            v_list = _dedup_ints([v0, self.cliff_v, self._step_vid(v0, +1), self._step_vid(self.cliff_v, -1)])
+        elif self.sent0_v is not None or self.cliff_v is not None:
+            anchor = self.sent0_v if self.sent0_v is not None else self.cliff_v
+            assert anchor is not None
+            v0 = self._step_vid(anchor, +1)
+            raw_vs = [v0, anchor, self._step_vid(v0, +1), self._step_vid(anchor, -1)]
+            if self.cliff_v is not None and self.cliff_v not in raw_vs:
+                raw_vs.append(self.cliff_v)
+                raw_vs.append(self._step_vid(self.cliff_v, -2))
+            v_list = _dedup_ints(raw_vs)
         else:
             v_list = _dedup_ints([self._q(v) for v in (388, 381, 394, 375)])
 
@@ -306,6 +341,8 @@ class TroughPlanner:
         self.last_reason = reason
         if self.d_card_mv is not None:
             v0 = self._q(327 - self.d_card_mv)
+        elif self.sent0_v is not None:
+            v0 = self.sent0_v
         elif self.cliff_v is not None:
             v0 = self.cliff_v
         else:
@@ -411,7 +448,7 @@ class TroughPlanner:
             else:
                 v_cur, _reps = self.slow_queue[0]
                 return self._make_shot(
-                    regime="slow_edge", v_dip_mv=v_cur, td_us=62, pulses=1,
+                    regime="slow_edge", v_dip_mv=v_cur, td_us=self._slow_td_for(v_cur), pulses=1,
                     pw_us=198, v_restore_mv=750, fast=0, delay_us=117, gap_us=150,
                     tv_us=0, allow_overlap=False, phase="slow_cliff",
                     reason=self.last_reason,
@@ -434,13 +471,20 @@ class TroughPlanner:
         if not self.fallback_queue:
             self.cycle_round += 1
             self.slow_tried.clear()
+            self.slow_outcomes.clear()
             self.sent0_boosted.clear()
             self.overlap_seen_cells.clear()
             self.overlap_boosted.clear()
             self.overlap_v_stats.clear()
             self.overlap_vf_poisons.clear()
+            self.overlap_vf_stalls.clear()
+            self.overlap_vf_hot.clear()
+            self.overlap_vf_boosts.clear()
             self.overlap_vf_pruned.clear()
+            self.fallback_hot_extended.clear()
             self.cliff_seen = False
+            self.cliff_v = None
+            self.sent0_v = None
             self.rebound_under_streak = 0
             if self.allow_overlap and (self.cycle_round % 2 == 1):
                 self.last_reason = "round_%d_overlap" % self.cycle_round
@@ -457,7 +501,7 @@ class TroughPlanner:
             self.last_reason = "round_%d_slow_cliff" % self.cycle_round
             v_cur, _ = self.slow_queue[0]
             return self._make_shot(
-                regime="slow_edge", v_dip_mv=v_cur, td_us=62, pulses=1,
+                regime="slow_edge", v_dip_mv=v_cur, td_us=self._slow_td_for(v_cur), pulses=1,
                 pw_us=198, v_restore_mv=750, fast=0, delay_us=117, gap_us=150,
                 tv_us=0, allow_overlap=False, phase="slow_cliff",
                 reason=self.last_reason,
@@ -639,19 +683,34 @@ class TroughPlanner:
                 rest = [item for item in self.slow_queue if item[0] not in {b[0] for b in burst}]
                 self.slow_queue = burst + rest
                 self.last_reason = "sent0@%d_step_deeper_%d" % (v, v_d1)
+            elif (
+                len(self.slow_outcomes.get(v, ())) < len(SLOW_EDGE_TDS)
+                and not (self.slow_queue and self.slow_queue[0][0] == v)
+            ):
+                self.slow_queue.insert(0, (v, 1))
+                self.last_reason = "sent0@%d_td_sweep" % v
             else:
                 self.last_reason = "sent0@%d_continue_burst" % v
             return
 
         # 3. GFW=0x309 / GFW=0x01 / CRC 0x57/0x77 compass -> 1-2 steps shallow of cliff -> step deeper
         if sig in ("stall_warm", "stall_01", "compass") or (sig == "warm" and crc_byte in (0x57, 0x77, 0x75)):
-            self.cliff_seen = True
-            self.cliff_v = max(self.cliff_v, v) if self.cliff_v is not None else v
+            shallow_crc55_stall = (
+                sig == "stall_warm"
+                and (crc_byte is None or crc_byte == 0x55)
+                and (
+                    (self.d_card_mv is not None and (v + self.d_card_mv) > 345)
+                    or (self.d_card_mv is None and v >= 394)
+                )
+            )
+            if not shallow_crc55_stall:
+                self.cliff_seen = True
+                self.cliff_v = max(self.cliff_v, v) if self.cliff_v is not None else v
             self.rebound_under_streak = 0
             v_next = self._step_vid(v, -1)
-            # Never dwell forever on GFW=0x01; after 1 stall_01 or 2 warm stalls, step deeper immediately
+            # Never dwell forever on GFW=0x01 or shallow CRC=0x55 stalls; step deeper immediately
             cnt_here = len(self.slow_outcomes.get(v, []))
-            if sig == "stall_01" or cnt_here >= 2:
+            if sig == "stall_01" or shallow_crc55_stall or cnt_here >= 2:
                 self.slow_queue = [item for item in self.slow_queue if item[0] != v]
                 if v_next != v and v_next not in self.slow_tried:
                     self.slow_queue.insert(0, (v_next, 4))
@@ -739,34 +798,77 @@ class TroughPlanner:
         alt_fast = 0 if fast == 1 else 1
 
         # Hot signal in overlap (DSOV=0 partial, PLM/CRC warm, or SENT0):
-        # focused dwell around [pw, pw-2, pw+2] plus slew/shallow escape probes (once per cell).
+        # bounded dwell around [pw, unseen in-band pw-2, pw+2] with per-(v, fast) boost and hot-wall caps.
         if sig in ("partial", "warm", "sent0"):
             vst["hot"] += 1
             self.overlap_cliff_v = max(self.overlap_cliff_v, v) if self.overlap_cliff_v is not None else v
             self.overlap_under_rebound = 0
-            if key not in self.overlap_boosted and (v, fast) not in self.overlap_vf_pruned:
+            vf = (v, fast)
+            hot_cnt = self.overlap_vf_hot.get(vf, 0) + 1
+            self.overlap_vf_hot[vf] = hot_cnt
+            if hot_cnt >= OVERLAP_MAX_HOT_PER_VF:
+                self.overlap_vf_pruned.add(vf)
+                self.overlap_queue = [x for x in self.overlap_queue if not (x[0] == v and x[2] == fast)]
+                self._prepend_overlap_pivots(v, fast, v_up, alt_fast)
+                self.last_reason = "overlap_hot_wall_prune@%d_f%d_pivot" % (v, fast)
+                return
+            boost_cnt = self.overlap_vf_boosts.get(vf, 0)
+            if (
+                key not in self.overlap_boosted
+                and vf not in self.overlap_vf_pruned
+                and boost_cnt < OVERLAP_MAX_BOOSTS_PER_VF
+            ):
                 self.overlap_boosted.add(key)
+                self.overlap_vf_boosts[vf] = boost_cnt + 1
                 bonus: list[tuple[int, int, int, int, int]] = []
                 seen_b: set[tuple[int, int, int, int]] = set()
-                for p_adj, nrep in ((rshot.pw_us, 3), (max(80, rshot.pw_us - 2), 2), (min(220, rshot.pw_us + 2), 2)):
-                    c = (v, p_adj, fast, rshot.tv_us, nrep)
-                    if c[:4] not in seen_b:
+                c_self = (v, rshot.pw_us, fast, rshot.tv_us, 2)
+                bonus.append(c_self)
+                seen_b.add(c_self[:4])
+                for delta in (-2, 2):
+                    p_adj = rshot.pw_us + delta
+                    if not (OVERLAP_BOOST_PW_MIN <= p_adj <= OVERLAP_BOOST_PW_MAX):
+                        continue
+                    c = (v, p_adj, fast, rshot.tv_us, 2)
+                    if (
+                        c[:4] not in seen_b
+                        and c[:4] not in self.overlap_seen_cells
+                        and c[:4] not in self.overlap_boosted
+                    ):
                         bonus.append(c)
                         seen_b.add(c[:4])
-                for esc in ((v, rshot.pw_us, alt_fast, 171, 2), (v_up, rshot.pw_us, fast, rshot.tv_us, 2)):
-                    if (
-                        (esc[0] != v or esc[2] != fast)
-                        and esc[:4] not in seen_b
-                        and esc[:4] not in self.overlap_seen_cells
-                        and (esc[0], esc[2]) not in self.overlap_vf_pruned
-                    ):
-                        bonus.append(esc)
-                        seen_b.add(esc[:4])
+                if boost_cnt == 0:
+                    for esc in ((v, rshot.pw_us, alt_fast, 171, 2), (v_up, rshot.pw_us, fast, rshot.tv_us, 2)):
+                        if (
+                            (esc[0] != v or esc[2] != fast)
+                            and esc[:4] not in seen_b
+                            and esc[:4] not in self.overlap_seen_cells
+                            and (esc[0], esc[2]) not in self.overlap_vf_pruned
+                        ):
+                            bonus.append(esc)
+                            seen_b.add(esc[:4])
                 rest = [x for x in self.overlap_queue if x[:4] not in seen_b]
                 self.overlap_queue = bonus + rest
                 self.last_reason = "overlap_%s@%d_pw%d_dwell" % (sig, v, rshot.pw_us)
             else:
                 self.last_reason = "overlap_%s@%d_pw%d_continue" % (sig, v, rshot.pw_us)
+            return
+
+        # Unresolved GFW stall in overlap forces a cold cycle when STALL_THROUGH=0:
+        # never leave remaining reps of a stalling cell queued; prune (v, fast) on stall_01 or 2 stalls.
+        if sig in ("stall_warm", "stall_01"):
+            vst["hot"] += 1
+            self.overlap_queue = [x for x in self.overlap_queue if x[:4] != key]
+            vf = (v, fast)
+            st_cnt = self.overlap_vf_stalls.get(vf, 0) + 1
+            self.overlap_vf_stalls[vf] = st_cnt
+            if sig == "stall_01" or st_cnt >= 2:
+                self.overlap_vf_pruned.add(vf)
+                self.overlap_queue = [x for x in self.overlap_queue if not (x[0] == v and x[2] == fast)]
+                self._prepend_overlap_pivots(v, fast, v_up, alt_fast)
+                self.last_reason = "overlap_stall_prune@%d_f%d_pivot" % (v, fast)
+                return
+            self.last_reason = "overlap_%s@%d_pw%d_drop" % (sig, v, rshot.pw_us)
             return
 
         # Recovered lost in overlap -> advance immediately to next cell
@@ -777,7 +879,7 @@ class TroughPlanner:
             return
 
         # Poison or over in overlap -> after >= 2 hits at (v, fast), prune that too-hot (v, fast)
-        # before poison_streak forces a cold cycle, and pivot to alt_fast + 1 VID shallower.
+        # before poison_streak forces a cold cycle, and pivot to 1 VID shallower + alt_fast.
         if sig in ("poison", "over"):
             vst["hot"] += 1
             vst["poison"] += 1
@@ -788,20 +890,7 @@ class TroughPlanner:
             if cnt >= 2:
                 self.overlap_vf_pruned.add(vf)
                 self.overlap_queue = [x for x in self.overlap_queue if not (x[0] == v and x[2] == fast)]
-                pivots: list[tuple[int, int, int, int, int]] = []
-                seen_p: set[tuple[int, int, int, int]] = set()
-                for pv in ((v_up, 137, fast, 171, 2), (v, 137, alt_fast, 171, 2)):
-                    if (
-                        (pv[0] != v or pv[2] != fast)
-                        and (pv[0], pv[2]) not in self.overlap_vf_pruned
-                        and pv[:4] not in self.overlap_seen_cells
-                        and pv[:4] not in seen_p
-                    ):
-                        pivots.append(pv)
-                        seen_p.add(pv[:4])
-                if pivots:
-                    rest = [x for x in self.overlap_queue if x[:4] not in seen_p]
-                    self.overlap_queue = pivots + rest
+                self._prepend_overlap_pivots(v, fast, v_up, alt_fast)
                 self.last_reason = "overlap_poison_prune@%d_f%d_pivot" % (v, fast)
                 return
             self.last_reason = "overlap_%s@%d_pw%d" % (sig, v, rshot.pw_us)
@@ -813,10 +902,15 @@ class TroughPlanner:
             if self.overlap_cliff_v is not None and v < self.overlap_cliff_v:
                 self.overlap_under_rebound += 1
                 if self.overlap_under_rebound >= 2:
+                    for x in self.overlap_queue:
+                        if x[0] < self.overlap_cliff_v:
+                            self.overlap_vf_pruned.add((x[0], x[2]))
                     self.overlap_queue = [x for x in self.overlap_queue if x[0] >= self.overlap_cliff_v]
                     self.last_reason = "overlap_rebound@%d_prune_deeper" % v
                     return
             if vst["hot"] == 0 and vst["under"] >= 8:
+                self.overlap_vf_pruned.add((v, 0))
+                self.overlap_vf_pruned.add((v, 1))
                 self.overlap_queue = [x for x in self.overlap_queue if x[0] != v]
                 self.last_reason = "overlap_cold_skip@%d" % v
                 return
@@ -826,10 +920,23 @@ class TroughPlanner:
     def _record_fallback(self, rshot, sig: str) -> None:
         if self.fallback_queue and self.fallback_queue[0][0] == rshot.regime and self.fallback_queue[0][1] == rshot.v_dip_mv:
             reg, v, reps = self.fallback_queue[0]
-            if reps <= 1 or sig == "lost":
+            if reps <= 1 or sig in ("lost", "stall_01", "stall_warm", "poison", "over"):
                 self.fallback_queue.pop(0)
             else:
                 self.fallback_queue[0] = (reg, v, reps - 1)
+        if (
+            rshot.regime == "fast_single"
+            and sig in ("sent0", "warm", "partial")
+            and rshot.v_dip_mv not in self.fallback_hot_extended
+        ):
+            self.fallback_hot_extended.add(rshot.v_dip_mv)
+            v_deeper = self._step_vid(rshot.v_dip_mv, -1)
+            queued_fast = {x[1] for x in self.fallback_queue if x[0] == "fast_single"}
+            if v_deeper != rshot.v_dip_mv and v_deeper not in queued_fast and v_deeper not in self.fallback_hot_extended:
+                insert_at = 0
+                while insert_at < len(self.fallback_queue) and self.fallback_queue[insert_at][0] == "fast_single":
+                    insert_at += 1
+                self.fallback_queue.insert(insert_at, ("fast_single", v_deeper, 3))
         if self.latched_train:
             self.fallback_queue = [x for x in self.fallback_queue if x[0] != "train"]
         self.last_reason = "fallback_%s@%d" % (sig, rshot.v_dip_mv)
@@ -898,8 +1005,12 @@ class TroughPlanner:
             "overlap_under_rebound": self.overlap_under_rebound,
             "overlap_v_stats": {str(k): dict(val) for k, val in self.overlap_v_stats.items()},
             "overlap_vf_poisons": {"%d:%d" % (k[0], k[1]): int(val) for k, val in self.overlap_vf_poisons.items()},
+            "overlap_vf_stalls": {"%d:%d" % (k[0], k[1]): int(val) for k, val in self.overlap_vf_stalls.items()},
+            "overlap_vf_hot": {"%d:%d" % (k[0], k[1]): int(val) for k, val in self.overlap_vf_hot.items()},
+            "overlap_vf_boosts": {"%d:%d" % (k[0], k[1]): int(val) for k, val in self.overlap_vf_boosts.items()},
             "overlap_vf_pruned": [list(x) for x in sorted(self.overlap_vf_pruned)],
             "fallback_queue": [list(x) for x in self.fallback_queue],
+            "fallback_hot_extended": sorted(self.fallback_hot_extended),
             "cycle_round": self.cycle_round,
         }
 
@@ -1049,18 +1160,26 @@ class TroughPlanner:
                         "hot": max(0, int(vals.get("hot", 0))),
                         "poison": max(0, int(vals.get("poison", 0))),
                     }
-            raw_ovp = d.get("overlap_vf_poisons") if isinstance(d.get("overlap_vf_poisons"), dict) else {}
-            tp.overlap_vf_poisons = {}
-            for k, val in raw_ovp.items():
-                try:
-                    ps = str(k).split(":")
-                    if len(ps) != 2:
+            def _parse_vf_map(raw_map) -> dict[tuple[int, int], int]:
+                out_m: dict[tuple[int, int], int] = {}
+                if not isinstance(raw_map, dict):
+                    return out_m
+                for k, val in raw_map.items():
+                    try:
+                        ps = str(k).split(":")
+                        if len(ps) != 2:
+                            continue
+                        vk, fk = int(ps[0]), int(ps[1])
+                    except (TypeError, ValueError):
                         continue
-                    vk, fk = int(ps[0]), int(ps[1])
-                except (TypeError, ValueError):
-                    continue
-                if tp.effective_min_v <= vk <= tp.max_v and fk in AS.FAST_ALLOWED:
-                    tp.overlap_vf_poisons[(vk, fk)] = max(0, int(val))
+                    if tp.effective_min_v <= vk <= tp.max_v and fk in AS.FAST_ALLOWED:
+                        out_m[(vk, fk)] = max(0, int(val))
+                return out_m
+
+            tp.overlap_vf_poisons = _parse_vf_map(d.get("overlap_vf_poisons"))
+            tp.overlap_vf_stalls = _parse_vf_map(d.get("overlap_vf_stalls"))
+            tp.overlap_vf_hot = _parse_vf_map(d.get("overlap_vf_hot"))
+            tp.overlap_vf_boosts = _parse_vf_map(d.get("overlap_vf_boosts"))
             tp.overlap_vf_pruned = {
                 (int(it[0]), int(it[1]))
                 for it in (d.get("overlap_vf_pruned") or [])
@@ -1079,6 +1198,10 @@ class TroughPlanner:
             and str(it[0]) in ("fast_single", "train")
             and tp.effective_min_v <= int(it[1]) <= tp.max_v
         ]
+        tp.fallback_hot_extended = {
+            int(v) for v in (d.get("fallback_hot_extended") or [])
+            if isinstance(v, (int, float)) and tp.effective_min_v <= int(v) <= tp.max_v
+        }
 
         saved_phase = str(d.get("phase") or "slow_cliff")
         if saved_phase == "overlap_sweep" and not tp.allow_overlap:
@@ -1105,7 +1228,21 @@ class TroughPlanner:
             if not tp.slow_queue:
                 tp._build_slow_queue()
         if tp.phase == "slow_cliff" and not tp.slow_queue:
-            tp._build_slow_queue()
+            if tp.slow_tried:
+                raw_vs = [tp._q(t_mv - tp.d_card_mv) for t_mv in SLOW_TROUGH_TARGETS] if tp.d_card_mv is not None else [tp._q(v) for v in SLOW_UNTRACED_VIDS]
+                if all(v in tp.slow_tried for v in _dedup_ints(raw_vs)):
+                    if tp.allow_overlap:
+                        tp.last_reason = "slow_exhausted_escalate_overlap"
+                        tp._build_overlap_queue()
+                    else:
+                        tp._enter_fallback("slow_exhausted_fallback")
+                else:
+                    tp._build_slow_queue()
+            else:
+                tp._build_slow_queue()
         if tp.phase == "overlap_sweep" and not tp.overlap_queue:
-            tp._build_overlap_queue()
+            if tp.overlap_seen_cells or tp.overlap_vf_pruned:
+                tp._enter_fallback("overlap_exhausted_fallback")
+            else:
+                tp._build_overlap_queue()
         return tp
