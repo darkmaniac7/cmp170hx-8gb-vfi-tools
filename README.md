@@ -243,12 +243,13 @@ or the file `vfi_snap.py --rows` writes): then a different card in the slot stop
 
   ```sh
   ./cimp hunt slow --v 381,375,368,362,356 --s1-from -55 --s1-to -55 --reps 3 \
-        --continue-sent0 --poison-reset --out g23.json
+        --poison-reset --out g23.json
   ```
 
-  `--continue-sent0` matters: on two cards a sentinel-0 frame came one step before the hit, and by default it ends
-  the boot. You can pass any generated hunt plan directly into the TUI with
-  `./cimp start --card <label> --hunt-plan g23.json`. Keep `TRACE` off and the NVVDD probe lead off the card for
+  Sentinel-0 continuation (`SENT0_CONTINUE=1`) is now on by default for hunter plans because on two cards a clean
+  `DSOV=1` sentinel-0 frame came one step before the hit (pass `--stop-on-sent0` for legacy strict stop behavior).
+  You can pass any generated hunt plan into the TUI with `./cimp start --card <label> --hunt-plan g23.json` or load it
+  interactively in Stage 4 with `[L]`. Keep `TRACE` off and the NVVDD probe lead off the card for
   production hunts; `TRACE` requires debug firmware (`fw=lab-psr1-push3-debug`) plus the NVVDD lead and is only for
   short trough-offset calibration runs. Do not reuse the recipe from a card's first unlock: on one burned card the
   community train it had hit with before gave 500 shots of "under" or a lost link and never a single DSOV 0 frame.
@@ -297,6 +298,7 @@ or the file `vfi_snap.py --rows` writes): then a different card in the slot stop
 | `tests/` | Offline tests against a simulated Pico, voltage controller and card, a fake `ga100vfi` package for the runner, fake `ssh`/`scp`/power tools for the launchers, and a fake sysfs, BAR0 and `setpci` for `tools/pcie/` |
 | `docs/walkthrough/` | Illustrated 9-chapter CiMP walkthrough (`WALKTHROUGH.md`), 1-page `QUICKSTART.md`, `RECOVERY.md`, `KNOWN_ISSUES.md`, and terminal screenshots (`img/`) |
 | `tools/cimp/cimp_a100.py` | A100 conversion automation (`fetch-kit`, `remote-backup`, `preflight`, `backup`, `flash-vbios`, `patch-inforom`, `oc-payload`, `verify-live`) |
+| `tools/diag/sm_health_check.cu` | Standalone SM80 post-unlock per-SM health checker: sweeps all 128 immediate constant cache (`c[0][0x160..0x35C]`) parameter slots across all 4 warp subpartitions (`warpid % 4`) against indexed `LDC`, plus 48 KiB SMEM walking-1/0 and FP32/INT32/FP64/WMMA checks (`nvcc -O3 -arch=sm_80 -o sm_health_check tools/diag/sm_health_check.cu && ./sm_health_check --all`) |
 | `docs/GUIDE.md` | Start here: the whole route from candidate card to Gen4 x16 at 80 GiB, in order, with checklists, the troubleshooting table and where to read more |
 | `docs/ALLSPARK.md` | Petri Krohn's complete CMP 170HX to A100 unlock guide (2026-11-18 to 2026-11-20): RIR and voltage-glitch gates, BAR0 fuse-write mechanics, ordered FF and column burns, A100 VBIOS cross-flash, ECC, MIG, vGPU, SR-IOV and recovery |
 | `docs/OVERLAP_EDGE.md` | What finished card E: the map of the release-edge window push3 opened, the shot, and how to scan it on another card |

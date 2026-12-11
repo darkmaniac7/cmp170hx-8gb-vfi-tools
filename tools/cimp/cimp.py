@@ -3214,9 +3214,17 @@ def cmd_hunt(a, rest):
         os.environ["BENCH_CONF"] = gen["bench_conf"]
         os.environ["NO_ON_HOLD"] = "1"   # cimp hunt never burns or runs an ON_HOLD hook
         os.environ["PATH"] = gen["bin"] + os.pathsep + os.environ.get("PATH", "")
-        os.environ.setdefault("TMIN", str(int(round(eff["tmin_c"] * 10))))
-        if eff["tstart_c"]:
-            os.environ.setdefault("TSTART", str(int(round(eff["tstart_c"] * 10))))
+        prof_tmin = str(int(round(eff["tmin_c"] * 10)))
+        prof_tstart = str(int(round(eff["tstart_c"] * 10))) if eff["tstart_c"] else ""
+        env_temp_overrides = []
+        if "TMIN" in os.environ and os.environ["TMIN"] != prof_tmin:
+            env_temp_overrides.append("TMIN=%s (profile tmin_c=%.1f -> %s)" % (os.environ["TMIN"], eff["tmin_c"], prof_tmin))
+        if "TSTART" in os.environ and os.environ["TSTART"] != prof_tstart:
+            env_temp_overrides.append("TSTART=%s (profile tstart_c=%.1f -> %s)" % (
+                os.environ["TSTART"], eff["tstart_c"], prof_tstart or "open"))
+        os.environ.setdefault("TMIN", prof_tmin)
+        if prof_tstart:
+            os.environ.setdefault("TSTART", prof_tstart)
         os.environ.setdefault("TCAP", str(eff["tcap_s"]))
         if eff.get("ssh_auth") == "password":
             ensure_session_ssh_password(a.profile, eff)
@@ -3236,6 +3244,9 @@ def cmd_hunt(a, rest):
         if not (args and args[0] == "bench-speed" and "--json" in before_dd):
             print("cimp: bench.conf %s, ssh via %s, gate %s..%s raw" % (gen["bench_conf"], gen["bin"], os.environ["TMIN"],
                                                                          os.environ.get("TSTART", "open")))
+            if env_temp_overrides:
+                print("cimp: WARNING: shell env overrides profile temp gate: %s (unset TMIN TSTART to use profile)" % (
+                    "; ".join(env_temp_overrides)))
     is_hunt_run = bool(is_execute and args and args[0] == "run")
     hunt_log_dir = _hunt_log_dir_from_args(args) if is_hunt_run else ""
     if is_hunt_run:

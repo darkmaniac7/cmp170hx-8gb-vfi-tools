@@ -2206,5 +2206,304 @@ class TestExternalTelemetryHunterFixes(unittest.TestCase):
         self.assertTrue(restored_empty.fallback_queue)
 
 
+
+class TestFieldNotesFixes20261210(unittest.TestCase):
+    """Regression tests for P1..P5, tv=171 ordering, and Stage 4 custom plan loading."""
+
+    def test_p4_sent0_continue_default_on_manual_phases_and_opt_out(self):
+        gh_py = os.path.join(ROOT, "tools", "hunter", "goldilocks_hunt.py")
+        for sub_args in (
+            ["train", "--from", "381", "--to", "375", "--json"],
+            ["slow", "--v", "375", "--json"],
+            ["init", "--depths", "381", "--json"],
+            ["overlap", "--v", "381", "--json"],
+            ["dwell", "--v", "375", "--s1", "-55", "--json"],
+        ):
+            r = subprocess.run([sys.executable, gh_py] + sub_args, capture_output=True, text=True, check=True)
+            plan = json.loads(r.stdout)
+            self.assertEqual(plan["env"].get("SENT0_CONTINUE"), 1, f"missing SENT0_CONTINUE=1 for {sub_args}")
+
+        # Legacy strict opt-out --stop-on-sent0 omits SENT0_CONTINUE; --continue-sent0 stays accepted
+        r_off = subprocess.run([sys.executable, gh_py, "slow", "--v", "375", "--stop-on-sent0", "--json"],
+                               capture_output=True, text=True, check=True)
+        self.assertNotIn("SENT0_CONTINUE", json.loads(r_off.stdout)["env"])
+        r_compat = subprocess.run([sys.executable, gh_py, "slow", "--v", "375", "--continue-sent0", "--json"],
+                                  capture_output=True, text=True, check=True)
+        self.assertEqual(json.loads(r_compat.stdout)["env"].get("SENT0_CONTINUE"), 1)
+
+    def test_p1_train_allow_overlap_and_deep_timing_s1_minus_390(self):
+        gh_py = os.path.join(ROOT, "tools", "hunter", "goldilocks_hunt.py")
+        # Without --allow-overlap, delay=330 td=-60 3x198 puts pulse 1 dip across t=0 (-42..+5) and is rejected
+        r_no = subprocess.run(
+            [sys.executable, gh_py, "train", "--depths", "310", "--delay", "330", "--td", "-60",
+             "--np", "3", "--pw", "198", "--gap", "150", "--floor", "300"],
+            capture_output=True, text=True,
+        )
+        self.assertNotEqual(r_no.returncode, 0)
+        self.assertIn("across the PEX_RST release", r_no.stderr)
+
+        # With --allow-overlap, the deep-timing 3-pulse plan builds cleanly and passes check_plan
+        r_ok = subprocess.run(
+            [sys.executable, gh_py, "train", "--depths", "331,325,310", "--delay", "330", "--td", "-60",
+             "--np", "3", "--pw", "198", "--gap", "150", "--floor", "300", "--allow-overlap", "--json"],
+            capture_output=True, text=True, check=True,
+        )
+        plan = json.loads(r_ok.stdout)
+        self.assertTrue(plan.get("allow_overlap"))
+        self.assertEqual(plan.get("firmware"), "push3")
+        self.assertEqual(len(plan["columns"]), 3)
+        self.assertEqual(gh.check_plan(plan), [])
+
+    def test_overlap_schedules_pinned_tv171_before_tv0(self):
+        pl = TH.TroughPlanner(min_v=338, max_v=406, allow_overlap=True, has_trace=False, rng=random.Random(31))
+        pl._build_overlap_queue()
+        self.assertTrue(pl.overlap_queue)
+        # First cell must use safe pinned tv=171, not unpinned tv=0
+        self.assertEqual(pl.overlap_queue[0][3], 171)
+        tv_seq = [cell[3] for cell in pl.overlap_queue[:4]]
+        self.assertEqual(tv_seq[:3], [171, 171, 171])
+        self.assertEqual(tv_seq[3], 0)
+
+    def test_p1_trough_planner_deep_train_fallback_dispatch_roundtrip_and_latch_guard(self):
+        pl = TH.TroughPlanner(min_v=300, max_v=406, allow_overlap=True, has_trace=False, rng=random.Random(33))
+        pl.cliff_v = 319
+        pl._enter_fallback("test_deep")
+        deep_items = [x for x in pl.fallback_queue if x[0] == "deep_train"]
+        self.assertTrue(deep_items, "expected deep_train entries in fallback_queue when allow_overlap=True")
+        # Smooth quantized stepping down from anchor (no sudden jump straight to floor)
+        self.assertEqual([x[1] for x in deep_items], [319, 312, 306, 300])
+
+        # Advance to first deep_train item
+        pl.fallback_queue = [x for x in pl.fallback_queue if x[0] == "deep_train"]
+        first_v = pl.fallback_queue[0][1]
+        sh = pl.next_shot()
+        self.assertEqual(sh.regime, "train")
+        self.assertEqual(sh.v_dip_mv, first_v)
+        self.assertEqual(sh.delay_us, 330)
+        self.assertEqual(sh.td_us, -60)
+        self.assertEqual(sh.pulses, 3)
+        self.assertEqual(sh.pw_us, 198)
+        self.assertTrue(sh.allow_overlap)
+
+        # Round-trip preserves deep_train when allow_overlap=True, strips when False
+        snap = pl.to_dict()
+        r_yes = TH.TroughPlanner.from_dict(snap, min_v=300, max_v=406, has_trace=False)
+        self.assertTrue(any(x[0] == "deep_train" for x in r_yes.fallback_queue))
+        snap_no = dict(snap, allow_overlap=False)
+        r_no = TH.TroughPlanner.from_dict(snap_no, min_v=300, max_v=406, has_trace=False)
+        self.assertFalse(any(x[0] == "deep_train" for x in r_no.fallback_queue))
+
+        # Recording a clean under decrements reps on deep_train; a latch purges all train & deep_train entries
+        pl.record(sh, "under")
+        self.assertEqual(pl.fallback_queue[0], ("deep_train", first_v, 1))
+        pl.record(sh, "lost", latched=True)
+        self.assertTrue(pl.latched_train)
+        self.assertFalse(any(x[0] in ("train", "deep_train") for x in pl.fallback_queue))
+
+    def test_p1_fallback_drains_cleanly_at_default_floor_no_stuck_loop(self):
+        # Regression: unquantized effective_min_v (338 vs _q(338)=344) must never stall fallback_queue pop.
+        for min_v in (338, 325, 300):
+            pl = TH.TroughPlanner(min_v=min_v, max_v=406, allow_overlap=True, has_trace=False, rng=random.Random(41))
+            pl.cliff_v = pl._q(min_v + 6)
+            pl._enter_fallback("drain_test")
+            init_len = len(pl.fallback_queue)
+            self.assertGreater(init_len, 0)
+            for _reg, v_mv, _reps in pl.fallback_queue:
+                self.assertEqual(v_mv, pl._q(v_mv), f"unquantized fallback v={v_mv} at min_v={min_v}")
+
+            total_expected_reps = sum(reps for _reg, _v, reps in pl.fallback_queue)
+            last_key = None
+            same_run = 0
+            for step in range(total_expected_reps):
+                self.assertEqual(pl.phase, "fast_fallback")
+                sh = pl.next_shot()
+                key = (sh.regime, sh.v_dip_mv, sh.delay_us, sh.td_us)
+                same_run = same_run + 1 if key == last_key else 1
+                last_key = key
+                self.assertLessEqual(same_run, 4, f"stuck repeating {key} at min_v={min_v}")
+                pl.record(sh, "under")
+            # Queue must be completely drained now; next shot advances cycle_round out of fast_fallback
+            self.assertEqual(pl.fallback_queue, [])
+            sh_next = pl.next_shot()
+            self.assertNotEqual(pl.phase, "fast_fallback")
+            self.assertGreaterEqual(pl.cycle_round, 1)
+            self.assertIsNotNone(sh_next)
+
+    def test_p2_p3_skipped_illegal_and_probe_off_banner_on_dry_run(self):
+        gh_py = os.path.join(ROOT, "tools", "hunter", "goldilocks_hunt.py")
+        with tempfile.TemporaryDirectory() as td:
+            plan_p = os.path.join(td, "slow-skip.json")
+            subprocess.run(
+                [sys.executable, gh_py, "slow", "--v", "350,331", "--floor", "338", "--out", plan_p],
+                capture_output=True, text=True, check=True,
+            )
+            pl = json.load(open(plan_p, encoding="utf-8"))
+            self.assertEqual(pl.get("skipped_illegal"), 11)
+            self.assertTrue(any("below FLOOR 338 mV" in r for r in pl.get("skipped_illegal_reasons", [])))
+
+            r_run = subprocess.run(
+                [sys.executable, gh_py, "run", plan_p, "--card", "a1"],
+                capture_output=True, text=True, check=True,
+            )
+            self.assertIn("WARNING: 11 step(s) were skipped as illegal", r_run.stdout)
+            self.assertIn("below FLOOR 338 mV", r_run.stdout)
+
+            # Untraced trough dry-run prints probe-off note
+            ad_p = os.path.join(td, "trough.json")
+            subprocess.run(
+                [sys.executable, gh_py, "adaptive", "--mode", "trough", "--out", ad_p],
+                capture_output=True, text=True, check=True,
+            )
+            r_ad = subprocess.run(
+                [sys.executable, gh_py, "run", ad_p, "--card", "a1"],
+                capture_output=True, text=True, check=True,
+            )
+            self.assertIn("probe-off mode uses cliff/poison/overlap search", r_ad.stdout)
+
+    def test_p2_p5_ui_low_floor_300_custom_plan_loader_and_profile_temp_gate(self):
+        with tempfile.TemporaryDirectory() as td:
+            st = object.__new__(ui.UIState)
+            st.profile = "default"
+            st.card_label = "a1"
+            st.eff = {"tmin_c": 39.5, "tstart_c": 41.0, "ssh_auth": "key", "runner_host": "local", "log_dir": td}
+            st.hunt_mode_idx = 0
+            st.adaptive_submode = "trough"
+            st.adaptive_min_v = 338
+            st.adaptive_max_v = 406
+            st.adaptive_allow_overlap = True
+            st.adaptive_poison_streak = 4
+            st.adaptive_fast_shot = True
+            st.adaptive_on_poison_continue = True
+            st.trace_probe_on = False
+            st.hunt_plan_custom = ""
+            st.hunt_plan_error = ""
+            st.hunt_plan_shot_cap = 350
+            st.activity = []
+            st.status_msg = ""
+
+            # 1. V-band includes (300, 406) behind FLOOR300 confirmation; unconfirmed skips both <338 bands
+            self.assertIn((300, 406), ui.UIState.ADAPTIVE_VBANDS)
+            st.cycle_adaptive_vband()  # -> 350..406
+            self.assertEqual(st.next_adaptive_vband(), (325, 406))
+            st.cycle_adaptive_vband(confirm_low_floor=True)  # -> 325..406
+            self.assertEqual((st.adaptive_min_v, st.adaptive_max_v), (325, 406))
+            self.assertEqual(st.next_adaptive_vband(), (300, 406))
+            ok_300, msg_300 = st.cycle_adaptive_vband(confirm_low_floor=True)
+            self.assertTrue(ok_300)
+            self.assertEqual((st.adaptive_min_v, st.adaptive_max_v), (300, 406))
+            self.assertIn("LOW FLOOR <338mV confirmed", msg_300)
+
+            # Declining from 325..406 skips 300..406 -> 338..450 with dynamic band label
+            st.adaptive_min_v, st.adaptive_max_v = 325, 406
+            _, msg_skip = st.cycle_adaptive_vband(confirm_low_floor=False)
+            self.assertEqual((st.adaptive_min_v, st.adaptive_max_v), (338, 450))
+            self.assertIn("Skipped low-floor 300..406", msg_skip)
+
+            # 2. Interactive Stage 4 custom plan loader: loads valid JSON, rolls back on bad path, clears on empty
+            good_plan = os.path.join(td, "custom-deep.json")
+            with open(good_plan, "w", encoding="utf-8") as fh:
+                json.dump({"tool": "goldilocks_hunt", "phase": "train", "columns": [{"steps": [[310, -60, 3, 198, 750, 1, 2, 0, -20, 0, 330, 150]]}], "max_shots_per_boot": 90}, fh)
+            ok_ld, msg_ld = st.set_custom_hunt_plan(good_plan)
+            self.assertTrue(ok_ld, msg_ld)
+            self.assertEqual(st.hunt_plan_custom, os.path.abspath(good_plan))
+            self.assertEqual(st.hunt_plan_shot_cap, 90)
+
+            ok_bad, _ = st.set_custom_hunt_plan(os.path.join(td, "missing.json"))
+            self.assertFalse(ok_bad)
+            # Atomic rollback keeps the previously loaded good plan intact
+            self.assertEqual(st.hunt_plan_custom, os.path.abspath(good_plan))
+            self.assertEqual(st.hunt_plan_error, "")
+
+            ok_clr, _ = st.set_custom_hunt_plan("")
+            self.assertTrue(ok_clr)
+            self.assertEqual(st.hunt_plan_custom, "")
+
+            # 3. P5: cimp hunt prints loud WARNING when ambient TMIN/TSTART overrides profile
+            cfg_p = os.path.join(td, "cimp.json")
+            with open(cfg_p, "w", encoding="utf-8") as fh:
+                json.dump({
+                    "profiles": {
+                        "default": {
+                            "bench_host": "bench.local",
+                            "bench_user": "root",
+                            "bench_py": "/opt/vfi/venv/bin/python",
+                            "power": "manual",
+                            "card": "a1",
+                            "tmin_c": 39.5,
+                            "tstart_c": 41.0,
+                            "log_dir": td,
+                            "cards": {"a1": {"tag": "a1", "gpc": "0x0", "smc": "0x0"}},
+                        }
+                    }
+                }, fh)
+            env_ovr = dict(os.environ, CIMP_CONFIG=cfg_p, TMIN="300", TSTART="450")
+            r_warn = subprocess.run(
+                [sys.executable, os.path.join(ROOT, "tools", "cimp", "cimp.py"), "hunt", "run", good_plan],
+                capture_output=True, text=True, env=env_ovr,
+            )
+            self.assertIn("gate 300..450 raw", r_warn.stdout)
+            self.assertIn("WARNING: shell env overrides profile temp gate", r_warn.stdout)
+            self.assertIn("TMIN=300", r_warn.stdout)
+            self.assertIn("TSTART=450", r_warn.stdout)
+
+            # Matching ambient env does NOT print override warning
+            env_ok = dict(os.environ, CIMP_CONFIG=cfg_p, TMIN="395", TSTART="410")
+            r_clean = subprocess.run(
+                [sys.executable, os.path.join(ROOT, "tools", "cimp", "cimp.py"), "hunt", "run", good_plan],
+                capture_output=True, text=True, env=env_ok,
+            )
+            self.assertIn("gate 395..410 raw", r_clean.stdout)
+            self.assertNotIn("WARNING: shell env overrides profile temp gate", r_clean.stdout)
+
+    def test_p5_stage4_start_hunt_enforces_profile_temp_gate_over_ambient_env(self):
+        with tempfile.TemporaryDirectory() as td:
+            cfg_p = os.path.join(td, "cimp.json")
+            with open(cfg_p, "w", encoding="utf-8") as fh:
+                json.dump({
+                    "profiles": {
+                        "default": {
+                            "bench_host": "bench.local",
+                            "bench_user": "root",
+                            "bench_py": "/opt/vfi/venv/bin/python",
+                            "power": "manual",
+                            "bench_mac": "00:11:22:33:44:55",
+                            "card": "a1",
+                            "tmin_c": 39.5,
+                            "tstart_c": 41.0,
+                            "log_dir": td,
+                            "cards": {"a1": {"tag": "a1", "gpc": "0x0", "smc": "0x0"}},
+                        }
+                    }
+                }, fh)
+            captured_env = {}
+            real_popen = ui.subprocess.Popen
+            class _DummyProc:
+                pid = 99999
+                def poll(self): return None
+            def _fake_popen(cmd, **kw):
+                if isinstance(cmd, (list, tuple)) and "hunt" in cmd and "run" in cmd:
+                    captured_env.update(kw.get("env") or {})
+                    return _DummyProc()
+                return real_popen(cmd, **kw)
+
+            with mock.patch.dict(os.environ, {"CIMP_CONFIG": cfg_p, "XDG_CONFIG_HOME": td, "TMIN": "300", "TSTART": "450"}, clear=False):
+                st = ui.UIState(cimp, "default", "a1")
+                st._refresh_bench_conflict = lambda: False
+                st._check_local_bench_preflight = lambda check_extended=True: (True, "")
+                st._armed_or_cold_cycle_required = lambda: False
+                st._check_verify_not_owed = lambda: (True, "")
+                st._check_not_suspect = lambda: (True, "")
+                st._check_partial_pending_not_owed = lambda: (True, "")
+                st._check_plan_not_abandoned = lambda: (True, "")
+                st._enforce_bench_gate = lambda *a, **k: (True, "", {})
+                st._disable_live_temp = lambda: None
+                with mock.patch.object(ui.subprocess, "Popen", side_effect=_fake_popen):
+                    with mock.patch.object(ui, "_read_proc_starttime", return_value="123"):
+                        with mock.patch.object(ui, "_read_local_boot_id", return_value="boot-1"):
+                            ok = st.start_hunt(check_locks=False, check_remote_plan=False)
+            self.assertTrue(ok, st.activity[-5:] if st.activity else "")
+            self.assertEqual(captured_env.get("TMIN"), "395")
+            self.assertEqual(captured_env.get("TSTART"), "410")
+
 if __name__ == "__main__":
     unittest.main()

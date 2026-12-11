@@ -312,14 +312,14 @@ class TroughPlanner:
                 q.append(cell)
                 queued.add(key)
 
-        # Interleave primary pw=137 across both fast=1 (tv=0/171) and fast=0 (tv=171) at v0 first
-        # so both Card 61 (fast=1) and Card 6 (fast=0) class dies converge on Boot 1.
+        # Interleave primary pw=137 across pinned tv=171 (fast=1 and fast=0) before unpinned tv=0
+        # so safe pinned rise-edge waveforms run first and unpinned tv=0 is tried only afterward.
         v_primary = v_list[0]
         for cell in (
-            (v_primary, 137, 1, 0, 3),
+            (v_primary, 137, 1, 171, 3),
             (v_primary, 137, 0, 171, 3),
-            (v_primary, 137, 1, 171, 2),
             (v_primary, 130, 0, 171, 2),
+            (v_primary, 137, 1, 0, 2),
         ):
             _push(cell)
         for v in v_list:
@@ -355,6 +355,15 @@ class TroughPlanner:
         if not self.latched_train:
             for v in vs[:3]:
                 q.append(("train", v, 2))
+            if self.allow_overlap:
+                deep_vs = _dedup_ints([
+                    self._q(v0),
+                    self._step_vid(v0, -1),
+                    self._step_vid(v0, -2),
+                    self._step_vid(v0, -3),
+                ])
+                for v in deep_vs:
+                    q.append(("deep_train", v, 2))
         self.fallback_queue = q
 
     def _make_shot(
@@ -508,6 +517,12 @@ class TroughPlanner:
             )
 
         reg, v_fb, _reps = self.fallback_queue[0]
+        if reg == "deep_train":
+            return self._make_shot(
+                regime="train", v_dip_mv=v_fb, td_us=-60, pulses=3, pw_us=198,
+                v_restore_mv=750, fast=1, delay_us=330, gap_us=150, tv_us=0,
+                allow_overlap=True, phase="fast_fallback", reason=self.last_reason,
+            )
         if reg == "train":
             return self._make_shot(
                 regime="train", v_dip_mv=v_fb, td_us=-60, pulses=3, pw_us=198,
@@ -918,7 +933,8 @@ class TroughPlanner:
         self.last_reason = "overlap_%s@%d_pw%d" % (sig, v, rshot.pw_us)
 
     def _record_fallback(self, rshot, sig: str) -> None:
-        if self.fallback_queue and self.fallback_queue[0][0] == rshot.regime and self.fallback_queue[0][1] == rshot.v_dip_mv:
+        shot_tag = "deep_train" if (rshot.regime == "train" and int(getattr(rshot, "delay_us", 117)) >= 300) else rshot.regime
+        if self.fallback_queue and self.fallback_queue[0][0] == shot_tag and self.fallback_queue[0][1] == rshot.v_dip_mv:
             reg, v, reps = self.fallback_queue[0]
             if reps <= 1 or sig in ("lost", "stall_01", "stall_warm", "poison", "over"):
                 self.fallback_queue.pop(0)
@@ -938,7 +954,7 @@ class TroughPlanner:
                     insert_at += 1
                 self.fallback_queue.insert(insert_at, ("fast_single", v_deeper, 3))
         if self.latched_train:
-            self.fallback_queue = [x for x in self.fallback_queue if x[0] != "train"]
+            self.fallback_queue = [x for x in self.fallback_queue if x[0] not in ("train", "deep_train")]
         self.last_reason = "fallback_%s@%d" % (sig, rshot.v_dip_mv)
 
     def summary(self) -> dict:
@@ -1191,11 +1207,12 @@ class TroughPlanner:
             tp.overlap_queue = []
             tp.overlap_seen_cells = set()
 
+        allowed_fb = ("fast_single", "train", "deep_train") if tp.allow_overlap else ("fast_single", "train")
         tp.fallback_queue = [
-            (str(it[0]), int(it[1]), max(1, int(it[2])))
+            (str(it[0]), tp._q(int(it[1])), max(1, int(it[2])))
             for it in (d.get("fallback_queue") or [])
             if isinstance(it, (list, tuple)) and len(it) == 3
-            and str(it[0]) in ("fast_single", "train")
+            and str(it[0]) in allowed_fb
             and tp.effective_min_v <= int(it[1]) <= tp.max_v
         ]
         tp.fallback_hot_extended = {

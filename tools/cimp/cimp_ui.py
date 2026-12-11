@@ -1458,6 +1458,33 @@ class UIState:
         self.hunt_plan_custom = exp
         return True, ""
 
+    def set_custom_hunt_plan(self, path: str) -> tuple[bool, str]:
+        """Load or clear an interactive Stage 4 custom hunt plan JSON file."""
+        raw = str(path or "").strip()
+        if not raw:
+            had = bool(self.hunt_plan_custom)
+            self.hunt_plan_custom = ""
+            self.hunt_plan_error = ""
+            self.hunt_plan_shot_cap = int(HUNT_MODES[self.hunt_mode_idx].get("shot_cap") or 120)
+            msg = "Cleared custom hunt plan; using built-in hunt modes." if had else "Using built-in hunt modes."
+            self.log(msg)
+            return True, msg
+        prev_custom = self.hunt_plan_custom
+        prev_err = self.hunt_plan_error
+        prev_cap = self.hunt_plan_shot_cap
+        self.hunt_plan_custom = raw
+        ok, err = self.validate_hunt_plan()
+        if not ok:
+            self.hunt_plan_custom = prev_custom
+            self.hunt_plan_error = prev_err
+            self.hunt_plan_shot_cap = prev_cap
+            self.log("REFUSED: %s" % err)
+            return False, err
+        msg = "Loaded custom hunt plan: %s (cap=%d/boot)" % (
+            os.path.basename(self.hunt_plan_custom), self.hunt_plan_shot_cap)
+        self.log(msg)
+        return True, msg
+
     def _warm_start_die_id_sha256(self) -> str:
         """Die digest of the loaded snapshot file from cimp_plan.verified_die_id_sha256: the same reader bootrun
         applies to the checksummed die dump the bench preflight authenticates; '' if unreadable or conflicting."""
@@ -4446,7 +4473,7 @@ class UIState:
         self.log(msg)
         return True, msg
 
-    ADAPTIVE_VBANDS = ((338, 406), (350, 406), (325, 406), (338, 450), (388, 450))
+    ADAPTIVE_VBANDS = ((338, 406), (350, 406), (325, 406), (300, 406), (338, 450), (388, 450))
     ADAPTIVE_SAFE_FLOOR_DEFAULT = 338
 
     def next_adaptive_vband(self) -> tuple[int, int]:
@@ -4466,9 +4493,9 @@ class UIState:
         idx = bands.index(cur) if cur in bands else 0
         nxt_idx = (idx + 1) % len(bands)
         nxt = bands[nxt_idx]
-        skipped_low = False
+        skipped_low = None
         if nxt[0] < self.ADAPTIVE_SAFE_FLOOR_DEFAULT and not confirm_low_floor:
-            skipped_low = True
+            skipped_low = nxt
             for step in range(1, len(bands)):
                 cand = bands[(nxt_idx + step) % len(bands)]
                 if cand[0] >= self.ADAPTIVE_SAFE_FLOOR_DEFAULT:
@@ -4479,9 +4506,9 @@ class UIState:
             msg = "Advanced: Adaptive V-band = %d..%d mV (LOW FLOOR <%dmV confirmed)" % (
                 self.adaptive_min_v, self.adaptive_max_v, self.ADAPTIVE_SAFE_FLOOR_DEFAULT
             )
-        elif skipped_low:
-            msg = "Advanced: Skipped low-floor 325..406 -> Adaptive V-band = %d..%d mV" % (
-                self.adaptive_min_v, self.adaptive_max_v
+        elif skipped_low is not None:
+            msg = "Advanced: Skipped low-floor %d..%d -> Adaptive V-band = %d..%d mV" % (
+                skipped_low[0], skipped_low[1], self.adaptive_min_v, self.adaptive_max_v
             )
         else:
             msg = "Advanced: Adaptive V-band = %d..%d mV" % (self.adaptive_min_v, self.adaptive_max_v)
@@ -5214,6 +5241,13 @@ class UIState:
 
         env = dict(os.environ)
         env["NO_ON_HOLD"] = "1"  # Hard invariant: hunting never burns
+        tmin_c = float(self.eff.get("tmin_c", 39.5))
+        tstart_c = float(self.eff.get("tstart_c", 40.6))
+        env["TMIN"] = str(int(round(tmin_c * 10)))
+        if tstart_c:
+            env["TSTART"] = str(int(round(tstart_c * 10)))
+        else:
+            env.pop("TSTART", None)
         if self.trace_probe_on:
             env["TRACE"] = "1"
         else:
@@ -10389,7 +10423,7 @@ def _draw_stage4(scr, st: UIState, col: dict[str, int], top: int, bot: int) -> N
     if st.hunt_plan_error:
         _safe_add(scr, ly, 2, "PLAN ERR: %s" % st.hunt_plan_error, col["red"], lw); ly += 1
     elif st.hunt_plan_custom:
-        _safe_add(scr, ly, 2, "PLAN:    custom %s%s" % (os.path.basename(st.hunt_plan_custom), cap_s), col["cyan"], lw); ly += 1
+        _safe_add(scr, ly, 2, "PLAN:    custom %s%s ([L] change/clear)" % (os.path.basename(st.hunt_plan_custom), cap_s), col["cyan"], lw); ly += 1
     elif not wide:
         _safe_add(scr, ly, 2, "MODE:    [%d] %s%s" % (st.hunt_mode_idx + 1, sel_mode["label"], cap_s), col["cyan"], lw); ly += 1
         _safe_add(scr, ly, 2, "DESC:    %s" % sel_mode["desc"], col["dim"], lw); ly += 1
@@ -10405,7 +10439,7 @@ def _draw_stage4(scr, st: UIState, col: dict[str, int], top: int, bot: int) -> N
             _safe_add(scr, ry_line, split, "|", col["dim"])
         rx = split + 2
         rw = w - rx - 1
-        _safe_add(scr, ry, rx, "HUNT MODE ([1-%d] pick, [A] sub-mode, [G] launch)" % len(HUNT_MODES), col["title"], rw); ry += 1
+        _safe_add(scr, ry, rx, "HUNT MODE ([1-%d] pick, [A] sub, [L] plan, [G] go)" % len(HUNT_MODES), col["title"], rw); ry += 1
         for i, m in enumerate(HUNT_MODES):
             if ry >= y + len(HUNT_MODES) + 1 or ry >= bot:
                 break
@@ -11095,7 +11129,8 @@ def _draw_help_overlay(scr, st: UIState, col: dict[str, int]) -> None:
         ],
         4: [
             ("[1-6] Mode", "Select hunt preset (1:Adaptive 2:Slow 3:Train 4:Init 5:Overlap 6:Watch)."),
-            ("[A] SubMode", "Cycle Adaptive Turbo submode (auto / trough / standard)."),
+            ("[A] SubMode", "Cycle Adaptive submode (trough / turbo / fast3d / slow / overlap)."),
+            ("[L] LoadPlan", "Load a custom hunt plan JSON file (or empty Enter to clear)."),
             ("[G] LaunchHunt", "Launch hunt with NO_ON_HOLD=1 (typed HUNT / DISCARD HOLD)."),
             ("[T] Probe", "Toggle TRACE/PROBE-ON (for calibration sessions only; off for prod)."),
             ("[O] LiveTemp", "Toggle live Pico temp polling (disabled while held or armed)."),
@@ -11494,7 +11529,7 @@ def _advanced_drawer_items(st: UIState) -> list[dict]:
             "cli": "--min-v %d --floor %d --max-v %d" % (st.adaptive_min_v, st.adaptive_min_v, st.adaptive_max_v),
             "desc": (
                 "Voltage dip floor and ceiling (338..406 default; 338/388..450 shallow; "
-                "325..406 LOWERS hard floor 338->325 mV and requires FLOOR325 confirmation)."
+                "325..406 and 300..406 LOWER hard floor below 338 mV and require FLOOR325/FLOOR300 confirmation)."
             ),
             "action": st.cycle_adaptive_vband,
             "modified": (st.adaptive_min_v, st.adaptive_max_v) != (338, 406),
@@ -12425,7 +12460,7 @@ def _curses_loop(scr, st: UIState) -> int:
         1: "[T]Test [F]MAC [U]PicoFW [W]Upd [P]PwrON [R]Read [E]ReadExt [L]Load [O]Temp [?]Help [Q]Quit",
         2: "[Spc]Tog [A]Core [Y]Yel [R]Red [X]Adv [M]HBM [Enter]Lock->3 [Bksp]Bk [?]Help [Q]Quit",
         3: "[L]LockLocal [S]Lock+Sync [Up/Dn]Scroll [Enter]Hunt->4 [Bksp]Back [?]Help [Q]Quit",
-        4: "[1-6]Mode [A]SubMode [X]Adv [U]PicoFW [G]Hunt [P]STOP [T]Probe [O]Temp [V/Enter]Gate [?]Help [Q]Quit",
+        4: "[1-6]Mode [A]Sub [L]Plan [X]Adv [U]Pico [G]Hunt [P]STOP [T]Probe [O]Temp [V/Enter]Gate [?]Help [Q]Quit",
         5: "[R]VerifyAll [A]ArmCheck(USES HOLD) [C]Confirm [B]Burn->6 [Bksp]Back [?]Help [Q]Quit",
         6: "[B]StepBurn [A]BurnAll [X]TestRow1 [Enter]Verify->7 [Bksp]Back [?]Help [Q]Quit",
         7: "[C]ColdCycle [V]Verify [U]UsePartial->2 [M]HBM [Bksp]Back [1-7]Go [?]Help [Q]Quit",
@@ -12446,8 +12481,8 @@ def _curses_loop(scr, st: UIState) -> int:
         return hotkeys_by_stage[2]
 
     def _stage4_hotkeys(width: int = 120) -> str:
-        if width < 98:
-            return "[1-6]Md [A]Sub [X]Adv [U]Pico [G]Hunt [P]Stop [V]Gate [?]Hlp [Q]Quit"
+        if width < 106:
+            return "[1-6]Md [A]Sub [L]Pln [X]Adv [U]Pico [G]Hunt [P]Stop [V]Gate [?]Hlp [Q]Quit"
         return hotkeys_by_stage[4]
 
     def _run_stage7_media_test_flow(from_verify_prompt: bool = False) -> None:
@@ -13354,6 +13389,23 @@ def _curses_loop(scr, st: UIState) -> int:
                 st.adaptive_submode = ADAPTIVE_SUBMODES[(cur_i + 1) % len(ADAPTIVE_SUBMODES)]
                 st.hunt_mode_idx = 0
                 st.log("Adaptive sub-mode: %s" % st.adaptive_submode)
+            elif ch in (ord("l"), ord("L")):
+                if st.hunt_alive():
+                    st.log("REFUSED: stop active hunt before changing custom plan.")
+                else:
+                    ans = _call_prompt(
+                        scr,
+                        "Path to custom hunt plan JSON (empty Enter clears custom plan)",
+                        st.hunt_plan_custom or "",
+                        title="Stage 4: Load Custom Hunt Plan JSON",
+                        explain=[
+                            "Accepts any JSON plan generated by `goldilocks_hunt.py` (train/slow/overlap/dwell/adaptive).",
+                            "Submit an empty path to return to the built-in Stage 4 hunt modes.",
+                            "Press Esc to cancel without changes.",
+                        ],
+                    )
+                    if ans is not None:
+                        st.set_custom_hunt_plan(ans)
             elif ch == ord("7"):
                 if st._armed_or_cold_cycle_required() or st._verify_owed() or st._is_suspect() or st._is_media_functional_owed() or st.has_active_hold():
                     st.stage = 7

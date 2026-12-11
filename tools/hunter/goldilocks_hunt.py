@@ -188,7 +188,7 @@ def base_env(a):
            "SHOOT_THROUGH_STALLS": 1 if a.shoot_through else 0, "STALLRUN": a.stallrun,
            "PARTIAL_CONTINUE": 1 if a.continue_partials else 0, "BAD0_FOLLOWUP": 1, "LOSTRUN": a.lostrun,
            "SHOTCAP": 450}
-    if getattr(a, "continue_sent0", False):
+    if not getattr(a, "stop_on_sent0", False):
         env["SENT0_CONTINUE"] = 1
     if getattr(a, "poison_reset", False):
         env["POISON_RESET"] = 1
@@ -365,6 +365,9 @@ def emit(a, plan, skipped):
         for st, why in skipped:
             print("skipped %s: %s" % (st, "; ".join(why)), file=sys.stderr)
         raise SystemExit("no legal step left in this plan")
+    if skipped:
+        plan["skipped_illegal"] = len(skipped)
+        plan["skipped_illegal_reasons"] = sorted({"; ".join(why) for _st, why in skipped})[:4]
     text = json.dumps(plan, indent=1)
     if a.out:
         with open(a.out, "w") as f:
@@ -1752,6 +1755,8 @@ def _run_adaptive(a, plan, bootrun, logdir, stop_file, env):
         plan.get("label"), a.card, bootrun, logdir, "" if a.execute else " (DRY RUN)"))
     print("  runner env: %s RUNNER=%s NO_ON_HOLD=1" % (
         " ".join("%s=%s" % kv for kv in plan.get("env", {}).items()), runner_path))
+    if str(ac.get("mode", "turbo")) == "trough" and str(env.get("TRACE", "")).strip() != "1":
+        print("  note: probe-off mode uses cliff/poison/overlap search (Best trough stays '-' without NVVDD ADC lead)")
     if not a.execute:
         print("  boot 1: %s %s %s" % (shlex.quote(bootrun), a.card, shlex.quote(cfg_arg)))
         print("DRY RUN: nothing was run. Add --execute to power-cycle the bench and run adaptive search.")
@@ -1930,6 +1935,11 @@ def cmd_run(a):
     print("RUN %s: %s, %d steps, card %s, bootrun %s, logs %s%s" % (plan.get("phase"), plan.get("label"), len(flat), a.card,
                                                                   bootrun, logdir, "" if a.execute else " (DRY RUN)"))
     print("  runner env: %s NO_ON_HOLD=1" % " ".join("%s=%s" % kv for kv in plan.get("env", {}).items()))
+    n_skip = int(plan.get("skipped_illegal") or 0)
+    if n_skip > 0:
+        skip_why = "; ".join(str(x) for x in (plan.get("skipped_illegal_reasons") or [])[:3])
+        print("  WARNING: %d step(s) were skipped as illegal when this plan was built%s" % (
+            n_skip, (" (%s)" % skip_why) if skip_why else ""))
     pos, boots, conts = 0, 0, 0
     if not a.execute:
         while pos < len(flat):
@@ -2054,7 +2064,8 @@ def main(argv=None):
         sp.add_argument("--stallrun", type=int, default=8, help="stalls in a row that end a boot with --shoot-through (default 8)")
         sp.add_argument("--lostrun", type=int, default=8, help="lost shots in a row that end a boot (default 8)")
         sp.add_argument("--gfw-wait", type=float, default=5, help="seconds to poll a booting GFW before the stall read (default 5)")
-        sp.add_argument("--continue-sent0", action="store_true", help="SENT0_CONTINUE=1: log a clean DSOV-1 sentinel-0 frame and keep shooting")
+        sp.add_argument("--continue-sent0", action="store_true", help="SENT0_CONTINUE=1 (now default ON; kept for backwards compatibility)")
+        sp.add_argument("--stop-on-sent0", action="store_true", help="legacy strict mode: treat a clean DSOV-1 sentinel-0 frame as hidden poison")
         sp.add_argument("--poison-reset", action="store_true", help="POISON_RESET=1: clear a FUSECTRL poison in-boot with one 100 ms PEX_RST once GFW is ready (docs/RUNNER.md)")
         sp.add_argument("--trace", action="store_true", help="TRACE=1: NVVDD trace per shot (debug firmware)")
         sp.add_argument("--out", help="write the plan JSON to this file (for `run`)")
@@ -2101,6 +2112,7 @@ def main(argv=None):
     sp.add_argument("--td", type=int, default=None, help="td, us (default -60: s1 = -177 at delay 117)")
     sp.add_argument("--np", type=int, default=3, help="pulses (default 3)")
     sp.add_argument("--fast", type=int, default=1, help="slew profile (default 1, fast)")
+    sp.add_argument("--allow-overlap", action="store_true", help="push3: allow a write in flight across the release (e.g. --delay 330 --td -60)")
     plan_opts(sp, 4)
     sp.set_defaults(func=cmd_train)
 
