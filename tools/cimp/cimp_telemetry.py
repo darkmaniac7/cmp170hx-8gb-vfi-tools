@@ -345,6 +345,7 @@ def _parse_boot_file(boot_path: Path, boot_index: int) -> tuple[dict, list[dict]
     terminal = "unknown"
 
     shot_by_step: dict[int, dict] = {}
+    shot_extra: dict[tuple[int, int], dict] = {}
     step_order: list[int] = []
     d_samples: list[float] = []
     base_samples: list[int] = []
@@ -391,6 +392,10 @@ def _parse_boot_file(boot_path: Path, boot_index: int) -> tuple[dict, list[dict]
             rec["vr"] = _opt_int(kv.get("vr"))
             rec["fast"] = _opt_int(kv.get("fast"))
             rec["tv"] = _opt_int(kv.get("tv"))
+            dly = _opt_int(kv.get("delay"))
+            gp = _opt_int(kv.get("gap"))
+            if dly is not None or gp is not None:
+                shot_extra[(boot_index, step)] = {"delay_us": dly, "gap_us": gp}
             rec["first"] = bool(_opt_int(kv.get("first")) == 1)
             rec["stall"] = bool(_opt_int(kv.get("stall")) == 1)
             rec["kind"] = _enum(kv.get("kind"), _ALLOWED_KINDS)
@@ -498,6 +503,7 @@ def _parse_boot_file(boot_path: Path, boot_index: int) -> tuple[dict, list[dict]
         "base_samples": base_samples,
         "trough_samples": trough_samples,
         "last_d_card": last_d_card,
+        "shot_extra": shot_extra,
     }
     return boot_summary, shots, meta
 
@@ -532,8 +538,27 @@ def _load_plan_allowlist(log_dir: Path) -> dict:
         "budget": None,
         "poison_streak": None,
     }
-    for name in ("hunt-plan-adaptive.json", "plan.json"):
-        p = log_dir / name
+    seen_paths: set[Path] = set()
+    plan_candidates: list[Path] = []
+    for name in (
+        "hunt-plan-adaptive.json",
+        "reviewed-plan.json",
+        "hunt-plan-slow.json",
+        "hunt-plan-overlap.json",
+        "hunt-plan-train.json",
+        "hunt-plan-init.json",
+        "plan.json",
+    ):
+        cand = log_dir / name
+        if cand not in seen_paths:
+            seen_paths.add(cand)
+            plan_candidates.append(cand)
+    for cand in sorted(log_dir.glob("hunt-plan-*.json")):
+        if cand not in seen_paths:
+            seen_paths.add(cand)
+            plan_candidates.append(cand)
+
+    for p in plan_candidates:
         if not p.is_file():
             continue
         try:
@@ -544,12 +569,35 @@ def _load_plan_allowlist(log_dir: Path) -> dict:
             continue
         ad = doc.get("adaptive") if isinstance(doc.get("adaptive"), dict) else {}
         env = doc.get("env") if isinstance(doc.get("env"), dict) else {}
-        out["mode"] = _enum(ad.get("mode") or doc.get("phase"), _ALLOWED_MODES)
+        raw_mode = ad.get("mode") or doc.get("phase")
+        if str(raw_mode or "").strip().lower() in _ALLOWED_MODES:
+            out["mode"] = _enum(raw_mode, _ALLOWED_MODES)
+        elif str(doc.get("phase") or "").strip().lower() in ("train", "init", "dwell", "readmap") or isinstance(doc.get("columns"), list):
+            out["mode"] = "static"
+        else:
+            out["mode"] = "unknown"
         out["min_v"] = _opt_int(ad.get("min_v"))
         out["max_v"] = _opt_int(ad.get("max_v"))
+        if out["min_v"] is None and isinstance(doc.get("columns"), list):
+            step_vs: list[int] = []
+            for col in doc["columns"]:
+                if not isinstance(col, dict):
+                    continue
+                for st in col.get("steps") or []:
+                    if isinstance(st, (list, tuple)) and st:
+                        sv = _opt_int(st[0])
+                        if sv is not None:
+                            step_vs.append(sv)
+            if step_vs:
+                out["min_v"] = min(step_vs)
+                out["max_v"] = max(step_vs)
         if isinstance(ad.get("allow_overlap"), bool):
             out["allow_overlap"] = ad["allow_overlap"]
-        out["budget"] = _opt_int(ad.get("budget") or env.get("SHOTCAP"))
+        elif isinstance(doc.get("allow_overlap"), bool):
+            out["allow_overlap"] = doc["allow_overlap"]
+        elif str(doc.get("phase") or "").strip().lower() == "overlap":
+            out["allow_overlap"] = True
+        out["budget"] = _opt_int(ad.get("budget") or doc.get("max_shots_per_boot") or env.get("SHOTCAP"))
         out["poison_streak"] = _opt_int(env.get("POISON_STREAK"))
         if "FAST_SHOT" in env:
             out["fast_shot"] = bool(_opt_int(env.get("FAST_SHOT")) == 1)
@@ -687,6 +735,7 @@ def build_hunt_telemetry_payload(
 
     boots: list[dict] = []
     all_shots: list[dict] = []
+    shot_extra_all: dict[tuple[int, int], dict] = {}
     pico_fw = ""
     d_samples: list[float] = []
     base_samples: list[int] = []
@@ -697,6 +746,7 @@ def build_hunt_telemetry_payload(
         bsum, bshots, bmeta = _parse_boot_file(bp, b_idx)
         boots.append(bsum)
         all_shots.extend(bshots)
+        shot_extra_all.update(bmeta.get("shot_extra") or {})
         if bmeta["pico_fw"] and not pico_fw:
             pico_fw = bmeta["pico_fw"]
         d_samples.extend(bmeta["d_samples"])
@@ -705,25 +755,53 @@ def build_hunt_telemetry_payload(
         if bmeta["last_d_card"] is not None:
             last_d_card = bmeta["last_d_card"]
 
+    boot_temp_by_idx = {b["boot"]: b.get("start_temp_raw") for b in boots}
     plan = _load_plan_allowlist(ld)
     win = _load_win_allowlist(ld)
     if win is None:
         for sh in reversed(all_shots):
             if sh.get("kind") == "goldilocks":
+                ex = shot_extra_all.get((sh.get("boot"), sh.get("step")), {})
+                dly_u = ex.get("delay_us")
+                gap_u = ex.get("gap_us")
+                ov_flag = plan.get("allow_overlap")
+                if not isinstance(ov_flag, bool):
+                    ov_flag = bool(sh.get("tv") == 171 or (dly_u is not None and dly_u >= 300))
+                reg = sh.get("regime")
+                if not reg or reg == "unknown":
+                    if (sh.get("np") or 1) >= 2:
+                        reg = "train"
+                    elif plan.get("mode") == "overlap" or sh.get("tv") == 171 or ov_flag:
+                        reg = "push3_overlap"
+                    elif sh.get("fast") == 0:
+                        reg = "slow_edge"
+                    elif sh.get("fast") == 1:
+                        reg = "fast_single"
+                    else:
+                        reg = "unknown"
                 win = {
-                    "regime": sh.get("regime", "unknown"),
+                    "regime": _enum(reg, _ALLOWED_REGIMES),
                     "v_dip_mv": sh.get("v"),
                     "td_us": sh.get("td"),
                     "pulses": sh.get("np"),
                     "pw_us": sh.get("pw"),
                     "v_restore_mv": sh.get("vr"),
                     "fast": sh.get("fast"),
+                    "delay_us": dly_u,
+                    "gap_us": gap_u,
                     "tv_us": sh.get("tv"),
+                    "allow_overlap": ov_flag,
                     "d_card_mv": sh.get("d_card_mv"),
                     "trough_mv": sh.get("trough_mv"),
                     "base_mv": sh.get("base_mv"),
+                    "boot_temp_raw": boot_temp_by_idx.get(sh.get("boot")),
                 }
                 break
+    elif win.get("boot_temp_raw") is None:
+        win_boot = next((sh.get("boot") for sh in reversed(all_shots) if sh.get("kind") == "goldilocks"), None)
+        bt = boot_temp_by_idx.get(win_boot) if win_boot is not None else (boots[-1].get("start_temp_raw") if boots else None)
+        if bt is not None:
+            win["boot_temp_raw"] = bt
 
     final_result = "goldilocks_held" if win is not None else (boots[-1]["terminal"] if boots else "empty")
     d_med = round(float(statistics.median(d_samples)), 1) if d_samples else last_d_card

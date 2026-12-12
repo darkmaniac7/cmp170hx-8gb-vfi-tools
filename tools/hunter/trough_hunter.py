@@ -17,14 +17,35 @@ LSB_MV = 6.25
 
 SLOW_TROUGH_TARGETS = (334, 327, 321, 315, 309)
 SLOW_UNTRACED_VIDS = (394, 388, 381, 375, 369, 362, 356)
-SLOW_EDGE_TDS = (62, 60, 64, 58, 66)
+SLOW_EDGE_TDS = (62, 60, 64, 56, 53, 58, 66)
 OVERLAP_TROUGH_TARGET = 334
 OVERLAP_PW_FAST1 = (137, 139, 135, 141, 133, 143, 130, 147, 157)
 OVERLAP_PW_FAST0 = (137, 130, 133, 141, 147, 157)
+OVERLAP_SHORT_PWS = (90, 83, 58)  # td=-13 (s1=-130, pw=90/83) and td=27 (s1=-90, pw=58)
 OVERLAP_BOOST_PW_MIN = 124
 OVERLAP_BOOST_PW_MAX = 164
 OVERLAP_MAX_BOOSTS_PER_VF = 2
 OVERLAP_MAX_HOT_PER_VF = 12
+SLOW_STALL01_ESCALATE = 3
+
+
+def _overlap_td_for_pw(pw_us: int) -> int:
+    """Map overlap pulse width to dip-start td so restore write spans PEX_RST release."""
+    pw = int(pw_us)
+    if pw < 75:
+        return 27   # s1 = -90 us (short dip: pw 50..66 puts restore across t=0)
+    if pw < 115:
+        return -13  # s1 = -130 us (mid dip: pw 83..105 puts restore across t=0)
+    return -60      # s1 = -177 us (Card E/C overlap: pw 124..164)
+
+
+def _overlap_boost_bounds(pw_us: int) -> tuple[int, int]:
+    pw = int(pw_us)
+    if pw < 75:
+        return (50, 66)
+    if pw < 115:
+        return (83, 105)
+    return (OVERLAP_BOOST_PW_MIN, OVERLAP_BOOST_PW_MAX)
 
 
 def _mv_to_code(mv: float) -> int:
@@ -169,6 +190,7 @@ class TroughPlanner:
         self.sent0_v: int | None = None
         self.sent0_boosted: set[int] = set()
         self.rebound_under_streak = 0
+        self.slow_stall01_streak = 0
 
         self.overlap_queue: list[tuple[int, int, int, int, int]] = []  # [(v, pw, fast, tv, reps), ...]
         self.overlap_seen_cells: set[tuple[int, int, int, int]] = set()
@@ -323,10 +345,13 @@ class TroughPlanner:
         ):
             _push(cell)
         for v in v_list:
-            # Probe both fast=1 and fast=0 at primary pw=137 first at every voltage
-            # so cold voltages fail fast across both slews before deeper pw sweeps.
+            # Probe both fast=1 and fast=0 at primary pw=137 first at every voltage,
+            # then compact short-dip overlap probes (s1=-130 pw=90/83 and s1=-90 pw=58),
+            # before the wider s1=-177 pw sweeps.
             _push((v, 137, 1, 171, 3))
             _push((v, 137, 0, 171, 3))
+            for spw in OVERLAP_SHORT_PWS:
+                _push((v, spw, 1, 171, 2))
             for pw in OVERLAP_PW_FAST1:
                 reps = 3 if pw in (137, 139, 135) else 2
                 _push((v, pw, 1, 171, reps))
@@ -470,7 +495,7 @@ class TroughPlanner:
             else:
                 v_cur, pw_cur, fast_cur, tv_cur, _reps = self.overlap_queue[0]
                 return self._make_shot(
-                    regime="push3_overlap", v_dip_mv=v_cur, td_us=-60, pulses=1,
+                    regime="push3_overlap", v_dip_mv=v_cur, td_us=_overlap_td_for_pw(pw_cur), pulses=1,
                     pw_us=pw_cur, v_restore_mv=625, fast=fast_cur, delay_us=117,
                     gap_us=150, tv_us=tv_cur, allow_overlap=True, phase="overlap_sweep",
                     reason=self.last_reason,
@@ -495,12 +520,13 @@ class TroughPlanner:
             self.cliff_v = None
             self.sent0_v = None
             self.rebound_under_streak = 0
+            self.slow_stall01_streak = 0
             if self.allow_overlap and (self.cycle_round % 2 == 1):
                 self.last_reason = "round_%d_overlap" % self.cycle_round
                 self._build_overlap_queue()
                 v_cur, pw_cur, fast_cur, tv_cur, _ = self.overlap_queue[0]
                 return self._make_shot(
-                    regime="push3_overlap", v_dip_mv=v_cur, td_us=-60, pulses=1,
+                    regime="push3_overlap", v_dip_mv=v_cur, td_us=_overlap_td_for_pw(pw_cur), pulses=1,
                     pw_us=pw_cur, v_restore_mv=625, fast=fast_cur, delay_us=117,
                     gap_us=150, tv_us=tv_cur, allow_overlap=True, phase="overlap_sweep",
                     reason=self.last_reason,
@@ -671,6 +697,11 @@ class TroughPlanner:
             else:
                 self.slow_queue[0] = (cur_v, reps_left - 1)
 
+        if sig == "stall_01":
+            self.slow_stall01_streak += 1
+        else:
+            self.slow_stall01_streak = 0
+
         # 1. Persistent shallow PCIe link drops -> pivot to td=-60 overlap/fast
         if self.slow_shallow_lost >= 4 and self.slow_shallow_total > 0 and (self.slow_shallow_lost / self.slow_shallow_total) >= 0.5:
             self.last_reason = "shallow_link_drops_pivot_overlap"
@@ -722,6 +753,18 @@ class TroughPlanner:
                 self.cliff_seen = True
                 self.cliff_v = max(self.cliff_v, v) if self.cliff_v is not None else v
             self.rebound_under_streak = 0
+            if sig == "stall_01" and (
+                self.slow_stall01_streak >= SLOW_STALL01_ESCALATE
+                or (self.slow_stall01_streak >= 2 and crc_byte == 0x77)
+            ):
+                self.slow_stall01_streak = 0
+                self.slow_queue = [item for item in self.slow_queue if item[0] != v]
+                if self.allow_overlap:
+                    self.last_reason = "slow_stall01_streak@%d_escalate_overlap" % v
+                    self._build_overlap_queue()
+                else:
+                    self._enter_fallback("slow_stall01_streak_fallback")
+                return
             v_next = self._step_vid(v, -1)
             # Never dwell forever on GFW=0x01 or shallow CRC=0x55 stalls; step deeper immediately
             cnt_here = len(self.slow_outcomes.get(v, []))
@@ -840,9 +883,10 @@ class TroughPlanner:
                 c_self = (v, rshot.pw_us, fast, rshot.tv_us, 2)
                 bonus.append(c_self)
                 seen_b.add(c_self[:4])
+                b_lo, b_hi = _overlap_boost_bounds(rshot.pw_us)
                 for delta in (-2, 2):
                     p_adj = rshot.pw_us + delta
-                    if not (OVERLAP_BOOST_PW_MIN <= p_adj <= OVERLAP_BOOST_PW_MAX):
+                    if not (b_lo <= p_adj <= b_hi):
                         continue
                     c = (v, p_adj, fast, rshot.tv_us, 2)
                     if (
@@ -1014,6 +1058,7 @@ class TroughPlanner:
             "sent0_v": self.sent0_v,
             "sent0_boosted": sorted(self.sent0_boosted),
             "rebound_under_streak": self.rebound_under_streak,
+            "slow_stall01_streak": self.slow_stall01_streak,
             "overlap_queue": [list(x) for x in self.overlap_queue],
             "overlap_seen_cells": [list(x) for x in sorted(self.overlap_seen_cells)],
             "overlap_boosted": [list(x) for x in sorted(self.overlap_boosted)],
@@ -1116,6 +1161,7 @@ class TroughPlanner:
             if isinstance(v, (int, float)) and tp.effective_min_v <= int(v) <= tp.max_v
         }
         tp.rebound_under_streak = max(0, int(d.get("rebound_under_streak", 0)))
+        tp.slow_stall01_streak = max(0, int(d.get("slow_stall01_streak", 0)))
         tp.cycle_round = max(0, int(d.get("cycle_round", 0)))
 
         # Restore and strictly clamp queues against current [effective_min_v, max_v] and allow_overlap

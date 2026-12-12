@@ -431,5 +431,103 @@ class TestTelemetryScrubberAndTransport(unittest.TestCase):
             self.assertEqual(len(p_many["boots"]), ct.MAX_BOOTS_RECORDED)
             self.assertEqual(p_many["boots"][-1]["boot"], 60)
 
+
+    def test_manual_stage4_plans_populate_mode_range_delay_gap_temp_and_regime(self):
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            # 1. Stage 4 manual slow plan + goldilocks hold (no adaptive-win.json)
+            ld_slow = td_p / "aio-slow-20261211"
+            ld_slow.mkdir()
+            (ld_slow / "hunt-plan-slow.json").write_text(json.dumps({
+                "tool": "goldilocks_hunt",
+                "phase": "slow",
+                "max_shots_per_boot": 120,
+                "env": {"FLOOR": 338, "SENT0_CONTINUE": 1},
+                "columns": [{"label": "362", "steps": [
+                    [375, 62, 1, 198, 750, 0, 2, 0, -20, 0, 117, 150],
+                    [362, 53, 1, 198, 750, 0, 2, 0, -20, 0, 117, 150],
+                ]}],
+            }), encoding="utf-8")
+            (ld_slow / "boot-01.out").write_text(
+                "fw=lab-psr1-push3\nSTART temp_raw=401\n"
+                "SHOT step=0 v=375 td=62 np=1 pw=198 vr=750 fast=0 delay=117 gap=150 s1=-55 first=1 stall=0 kind=under DSOV=0x1 CRC=0x55 PLM=0xffffffff SENTINEL=0x1\n"
+                "SHOT step=1 v=362 td=53 np=1 pw=198 vr=750 fast=0 delay=117 gap=150 s1=-64 first=0 stall=0 kind=goldilocks DSOV=0x0 CRC=0x55 PLM=0xffffffff SENTINEL=0x0\n"
+                ">>> GOLDILOCKS HELD (a1)\n",
+                encoding="utf-8",
+            )
+            pl_slow = ct.build_hunt_telemetry_payload(ld_slow, install_id="0123456789abcdef")
+            ok_s, issues_s = ct.verify_payload_clean(pl_slow)
+            self.assertTrue(ok_s, issues_s)
+            self.assertEqual(pl_slow["plan"]["mode"], "slow")
+            self.assertEqual(pl_slow["plan"]["min_v"], 362)
+            self.assertEqual(pl_slow["plan"]["max_v"], 375)
+            self.assertEqual(pl_slow["plan"]["budget"], 120)
+            ws = pl_slow["outcome"]["winning_shot"]
+            self.assertEqual(ws["regime"], "slow_edge")
+            self.assertEqual(ws["delay_us"], 117)
+            self.assertEqual(ws["gap_us"], 150)
+            self.assertEqual(ws["boot_temp_raw"], 401)
+            self.assertFalse(ws["allow_overlap"])
+            # Shots array stays strictly within Worker SHOT_KEYS (no unauthorized delay/gap keys)
+            for sh in pl_slow["shots"]:
+                self.assertNotIn("delay", sh)
+                self.assertNotIn("gap", sh)
+
+            # 2. Custom reviewed-plan.json deep-train hold (delay=330, allow_overlap=True)
+            ld_tr = td_p / "aio-custom-deep-20261211"
+            ld_tr.mkdir()
+            (ld_tr / "reviewed-plan.json").write_text(json.dumps({
+                "tool": "goldilocks_hunt",
+                "phase": "train",
+                "allow_overlap": True,
+                "max_shots_per_boot": 90,
+                "env": {"FLOOR": 300, "SENT0_CONTINUE": 1},
+                "columns": [{"label": "310", "steps": [
+                    [310, -60, 3, 198, 750, 1, 2, 0, -20, 0, 330, 150],
+                ]}],
+            }), encoding="utf-8")
+            (ld_tr / "boot-01.out").write_text(
+                "fw=lab-psr1-push3\nSTART temp_raw=397\n"
+                "SHOT step=0 v=310 td=-60 np=3 pw=198 vr=750 fast=1 delay=330 gap=150 s1=-390 first=0 stall=0 kind=goldilocks DSOV=0x0 CRC=0x55 PLM=0xffffffff SENTINEL=0x0\n"
+                ">>> GOLDILOCKS HELD (a1)\n",
+                encoding="utf-8",
+            )
+            pl_tr = ct.build_hunt_telemetry_payload(ld_tr, install_id="0123456789abcdef")
+            self.assertEqual(pl_tr["plan"]["mode"], "static")
+            self.assertEqual(pl_tr["plan"]["min_v"], 310)
+            self.assertEqual(pl_tr["plan"]["max_v"], 310)
+            self.assertTrue(pl_tr["plan"]["allow_overlap"])
+            wt = pl_tr["outcome"]["winning_shot"]
+            self.assertEqual(wt["regime"], "train")
+            self.assertEqual(wt["delay_us"], 330)
+            self.assertEqual(wt["gap_us"], 150)
+            self.assertEqual(wt["boot_temp_raw"], 397)
+            self.assertTrue(wt["allow_overlap"])
+
+            # 3. Stage 4 overlap plan
+            ld_ov = td_p / "aio-overlap-20261211"
+            ld_ov.mkdir()
+            (ld_ov / "hunt-plan-overlap.json").write_text(json.dumps({
+                "tool": "goldilocks_hunt",
+                "phase": "overlap",
+                "allow_overlap": True,
+                "columns": [{"label": "388", "steps": [
+                    [388, 27, 1, 58, 625, 1, 3, 0, -20, 0, 117, 150, 171],
+                ]}],
+            }), encoding="utf-8")
+            (ld_ov / "boot-01.out").write_text(
+                "fw=lab-psr1-push3\nSTART temp_raw=406\n"
+                "SHOT step=0 v=388 td=27 np=1 pw=58 vr=625 fast=1 delay=117 gap=150 tv=171 first=0 stall=0 kind=goldilocks DSOV=0x0 CRC=0x55 PLM=0xffffffff SENTINEL=0x0\n"
+                ">>> GOLDILOCKS HELD (a1)\n",
+                encoding="utf-8",
+            )
+            pl_ov = ct.build_hunt_telemetry_payload(ld_ov, install_id="0123456789abcdef")
+            self.assertEqual(pl_ov["plan"]["mode"], "overlap")
+            self.assertTrue(pl_ov["plan"]["allow_overlap"])
+            wo = pl_ov["outcome"]["winning_shot"]
+            self.assertEqual(wo["regime"], "push3_overlap")
+            self.assertEqual(wo["delay_us"], 117)
+            self.assertEqual(wo["boot_temp_raw"], 406)
+
 if __name__ == "__main__":
     unittest.main()

@@ -2167,8 +2167,9 @@ class TestExternalTelemetryHunterFixes(unittest.TestCase):
         self.assertEqual((hit.regime, hit.v_dip_mv), ("fast_single", 369))
         self.assertLessEqual(hit_idx, 120, "should converge cleanly without 545-shot runaway (got %d)" % hit_idx)
         self.assertTrue(overlap_pws, "overlap sweep should have been exercised")
-        self.assertGreaterEqual(min(overlap_pws), TH.OVERLAP_BOOST_PW_MIN)
-        self.assertLessEqual(max(overlap_pws), TH.OVERLAP_BOOST_PW_MAX)
+        for pw_v in overlap_pws:
+            b_lo, b_hi = TH._overlap_boost_bounds(pw_v)
+            self.assertTrue(b_lo <= pw_v <= b_hi, f"pw={pw_v} outside band [{b_lo}..{b_hi}]")
         self.assertLessEqual(vf_stall_counts.get((394, 1), 0), 2)
         self.assertLessEqual(fallback_stall_394, 1)
         for vf, cnt in vf_hot_counts.items():
@@ -2504,6 +2505,103 @@ class TestFieldNotesFixes20261210(unittest.TestCase):
             self.assertTrue(ok, st.activity[-5:] if st.activity else "")
             self.assertEqual(captured_env.get("TMIN"), "395")
             self.assertEqual(captured_env.get("TSTART"), "410")
+
+
+class TestTelemetryDrivenFixes20261211(unittest.TestCase):
+    """Regression tests for 2-stall slow_cliff escalation, td=56/53 sweep, and short-dip overlap."""
+
+    def test_slow_cliff_escalates_after_two_consecutive_stall01_boots(self):
+        # Reproduce 2-boot stall_01 loop (394 stall -> save/reload -> 388 stall -> escalate to overlap_sweep)
+        pl = TH.TroughPlanner(min_v=338, max_v=406, allow_overlap=True, has_trace=False, rng=random.Random(51))
+        self.assertEqual(pl.phase, "slow_cliff")
+        sh1 = pl.next_shot()
+        self.assertEqual(sh1.v_dip_mv, 394)
+        pl.record(sh1, "lost", crc_byte=0x75, gfw=0x301)  # stall_01 #1
+        self.assertEqual(pl.phase, "slow_cliff")
+        self.assertEqual(pl.slow_stall01_streak, 1)
+
+        # Persist across cold power-cycle reload
+        pl = TH.TroughPlanner.from_dict(pl.to_dict(), min_v=338, max_v=406, has_trace=False)
+        self.assertEqual(pl.slow_stall01_streak, 1)
+        sh2 = pl.next_shot()
+        self.assertEqual(sh2.v_dip_mv, 388)
+        pl.record(sh2, "lost", crc_byte=0x77, gfw=0x301)  # stall_01 #2 -> immediate overlap escalation
+        self.assertEqual(pl.phase, "overlap_sweep")
+        self.assertEqual(pl.slow_stall01_streak, 0)
+        self.assertIn("slow_stall01_streak", pl.last_reason)
+        self.assertTrue(pl.overlap_queue)
+
+        # With allow_overlap=False, 2 consecutive stall_01 hits escalate cleanly to fast_fallback
+        pl_no = TH.TroughPlanner(min_v=338, max_v=406, allow_overlap=False, has_trace=False, rng=random.Random(52))
+        pl_no.record(pl_no.next_shot(), "lost", crc_byte=0x75, gfw=0x301)
+        pl_no.record(pl_no.next_shot(), "lost", crc_byte=0x77, gfw=0x301)
+        self.assertEqual(pl_no.phase, "fast_fallback")
+
+        # With CRC=0x57 (single-block compass), 2 stalls stay in slow_cliff (allowing 375 probe), 3rd escalates
+        pl57 = TH.TroughPlanner(min_v=338, max_v=406, allow_overlap=True, has_trace=False, rng=random.Random(520))
+        pl57.record(pl57.next_shot(), "lost", crc_byte=0x57, gfw=0x301)
+        pl57.record(pl57.next_shot(), "lost", crc_byte=0x57, gfw=0x301)
+        self.assertEqual(pl57.phase, "slow_cliff")
+        self.assertEqual(pl57.slow_stall01_streak, 2)
+        pl57.record(pl57.next_shot(), "lost", crc_byte=0x57, gfw=0x301)
+        self.assertEqual(pl57.phase, "overlap_sweep")
+
+        # Non-stall_01 shot resets slow_stall01_streak
+        pl_rst = TH.TroughPlanner(min_v=338, max_v=406, allow_overlap=True, has_trace=False, rng=random.Random(53))
+        pl_rst.record(pl_rst.next_shot(), "lost", crc_byte=0x75, gfw=0x301)
+        self.assertEqual(pl_rst.slow_stall01_streak, 1)
+        pl_rst.record(pl_rst.next_shot(), "under", crc_byte=0x55, gfw=0x3FF)
+        self.assertEqual(pl_rst.slow_stall01_streak, 0)
+        self.assertEqual(pl_rst.phase, "slow_cliff")
+
+        # Legacy state dict without slow_stall01_streak loads cleanly with default 0
+        leg = pl_rst.to_dict()
+        leg.pop("slow_stall01_streak", None)
+        pl_leg = TH.TroughPlanner.from_dict(leg, min_v=338, max_v=406, has_trace=False)
+        self.assertEqual(pl_leg.slow_stall01_streak, 0)
+
+    def test_slow_edge_td_sweep_includes_56_and_53_after_core_triplet(self):
+        self.assertEqual(TH.SLOW_EDGE_TDS[:5], (62, 60, 64, 56, 53))
+        pl = TH.TroughPlanner(min_v=338, max_v=406, allow_overlap=True, has_trace=False, rng=random.Random(54))
+        pl.slow_outcomes[375] = []
+        seen_tds = []
+        for _ in range(5):
+            seen_tds.append(pl._slow_td_for(375))
+            pl.slow_outcomes[375].append("sent0")
+        self.assertEqual(seen_tds, [62, 60, 64, 56, 53])
+
+    def test_overlap_short_dip_probes_dispatch_correct_td_and_band_aware_boost(self):
+        pl = TH.TroughPlanner(min_v=338, max_v=406, allow_overlap=True, has_trace=False, rng=random.Random(55))
+        pl._build_overlap_queue()
+        v0 = pl.overlap_queue[0][0]
+        pws_v0 = [c[1] for c in pl.overlap_queue if c[0] == v0 and c[2] == 1 and c[3] == 171]
+        for spw in (90, 83, 58):
+            self.assertIn(spw, pws_v0)
+
+        # Dispatch pw=90, 83, 58 and verify exact td_us (-13, -13, 27) and legal bounds
+        for spw, want_td in ((90, -13), (83, -13), (58, 27)):
+            pl.overlap_queue = [(v0, spw, 1, 171, 2)]
+            sh = pl.next_shot()
+            self.assertEqual(sh.regime, "push3_overlap")
+            self.assertEqual(sh.pw_us, spw)
+            self.assertEqual(sh.td_us, want_td)
+            self.assertEqual(sh.tv_us, 171)
+            self.assertTrue(sh.allow_overlap)
+            errs = AS.validate_attempt_bounds(
+                sh.v_dip_mv, sh.td_us, sh.v_restore_mv, -20, sh.pulses, sh.pw_us,
+                sh.gap_us, sh.delay_us, tv_us=sh.tv_us, fast=sh.fast, min_v=338, max_v=406,
+            )
+            self.assertEqual(errs, [], f"bounds error for pw={spw}: {errs}")
+
+        # Hot signal on pw=58 boosts inside [50..66] (56, 60), never jumping to 124..164
+        pl2 = TH.TroughPlanner(min_v=338, max_v=406, allow_overlap=True, has_trace=False, rng=random.Random(56))
+        pl2._build_overlap_queue()
+        pl2.overlap_queue = [(v0, 58, 1, 171, 2)] + [c for c in pl2.overlap_queue if c[:4] != (v0, 58, 1, 171)]
+        sh58 = pl2.next_shot()
+        pl2.record(sh58, "sent0", sent0=True)
+        head_pws = [c[1] for c in pl2.overlap_queue[:4] if c[0] == v0 and c[2] == 1]
+        self.assertIn(56, head_pws)
+        self.assertIn(60, head_pws)
 
 if __name__ == "__main__":
     unittest.main()
