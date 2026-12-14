@@ -3626,6 +3626,15 @@ class UIState:
                 for g in cp.RED_GROUPS:
                     self.groups.pop(g, None)
         self.ext_fuses = cp.inspect_extended_fuses(info, include_red=self.red_unlocked)
+        # Auto-deselect any burnable group already at target on silicon so Stage 2 shows [=] immediately
+        # without requiring the operator to manually toggle off completed Green/Yellow/Red items.
+        for _fi in self.ext_fuses:
+            if _fi.get("burnable") and _fi.get("has_change") is False:
+                self.groups[_fi["key"]] = False
+        if not any(self.groups.values()):
+            for _fi in self.ext_fuses:
+                if _fi.get("key") in cp.PROVEN_GROUPS and _fi.get("burnable") and _fi.get("has_change") is True:
+                    self.groups[_fi["key"]] = True
         if self.ext_fuses:
             self.fuse_cursor = min(self.fuse_cursor, len(self.ext_fuses) - 1)
         prev_gib = self.hbm_vram_gib
@@ -4334,6 +4343,9 @@ class UIState:
         for g in cp.RED_GROUPS:
             self.groups.setdefault(g, False)
         self.ext_fuses = cp.inspect_extended_fuses(self.info, include_red=True)
+        for _fi in self.ext_fuses:
+            if _fi.get("burnable") and _fi.get("has_change") is False:
+                self.groups[_fi["key"]] = False
         if self.ext_fuses:
             self.fuse_cursor = min(self.fuse_cursor, len(self.ext_fuses) - 1)
         self.recompute_preview()
@@ -6698,6 +6710,8 @@ class UIState:
         driver_dir: str = "",
         skip_ofa: bool = False,
         allow_ecc_disabled: bool = False,
+        fetch_ffmpeg: bool = False,
+        confirm_fetch_ffmpeg=None,
         mock_json: str = "",
     ) -> dict:
         """Run in-app NVDEC / NVJPG / OFA / HBM2e ECC functional test and save 0600 receipt."""
@@ -6835,6 +6849,8 @@ class UIState:
                 skip_ofa=bool(skip_ofa),
                 allow_ecc_disabled=bool(allow_ecc_disabled),
                 expect_min_nvdec=expect_min_nvdec,
+                auto_fetch_ffmpeg=bool(fetch_ffmpeg),
+                confirm_fetch_ffmpeg=confirm_fetch_ffmpeg,
                 mock_json=mock_json,
                 eff=self.eff,
                 cards=self.cards,
@@ -10038,12 +10054,12 @@ def _draw_stage2(scr, st: UIState, col: dict[str, int], top: int, bot: int) -> N
             and (item.get("tier") == "red" or already_done)
         )
         if item["burnable"]:
-            if st.groups.get(item["key"], False):
-                box = "[x]"
-            elif ineligible:
+            if ineligible:
                 box = "[!]"
-            elif already_done:
+            elif already_done and not st.groups.get(item["key"], False):
                 box = "[=]"
+            elif st.groups.get(item["key"], False):
+                box = "[x]"
             else:
                 box = "[ ]"
         else:
@@ -12531,8 +12547,8 @@ def _curses_loop(scr, st: UIState) -> int:
             grp_str,
             title="In-App Decode / Image / ECC Test (1/2: Select Groups)",
             explain=[
-                "Available groups: nvdec (5x H264/HEVC bit-exact decode), nvjpg_ofa (NVJPG HW JPEG + OFA flow), ecc (HBM2e ECC sweep).",
-                "Enter comma-separated groups, media, or all (Esc cancels safely).",
+                "Groups: media (nvdec,nvjpg_ofa; recommended on CMP 0x20c2 firmware), ecc (HBM2e + HW ECC), or all.",
+                "If ffmpeg is missing for NVDEC, CiMP will prompt [y/N] before downloading it. Esc cancels safely.",
             ],
         )
         _flush_modal_input()
@@ -12562,8 +12578,41 @@ def _curses_loop(scr, st: UIState) -> int:
             st.log("Media/ECC test cancelled.")
             return
 
+        ff_choice = {"asked": False, "allow": False}
+
+        def _tui_confirm_fetch_ffmpeg(target_desc: str, is_remote: bool) -> bool:
+            if ff_choice["asked"]:
+                return ff_choice["allow"]
+            _flush_modal_input()
+            dest_note = (
+                "and stage it to %s (/opt/cimp-tools/ffmpeg)" % target_desc
+                if is_remote else "and cache it in ~/.config/cimp/tools/ffmpeg/ffmpeg"
+            )
+            ff_ans = _call_prompt(
+                scr,
+                "Download static ffmpeg (~62 MB from GitHub BtbN/FFmpeg-Builds) now? [y/N]",
+                "N",
+                title="Missing ffmpeg (Required for NVDEC Bit-Exact Decode)",
+                explain=[
+                    "ffmpeg was not found on %s." % target_desc,
+                    "Answer y to download the newest Linux x86_64 GPL build from GitHub BtbN/FFmpeg-Builds",
+                    "(integrity-checked against upstream checksums.sha256) %s." % dest_note,
+                    "Default is N (cancel download and run `./cimp media fetch-ffmpeg` manually later).",
+                ],
+            )
+            _flush_modal_input()
+            allow_ff = bool(ff_ans and ff_ans.strip().lower() in ("y", "yes"))
+            ff_choice["asked"] = True
+            ff_choice["allow"] = allow_ff
+            _paint_busy_status(scr, st, col, "Running in-app %s functional test on %s..." % (",".join(chosen_groups), tgt_in))
+            return allow_ff
+
         _paint_busy_status(scr, st, col, "Running in-app %s functional test on %s..." % (",".join(chosen_groups), tgt_in))
-        res = st.run_media_functional_test(groups=chosen_groups, target=tgt_in)
+        res = st.run_media_functional_test(
+            groups=chosen_groups,
+            target=tgt_in,
+            confirm_fetch_ffmpeg=_tui_confirm_fetch_ffmpeg,
+        )
 
         if res.get("driver_not_loaded") and tgt_in.strip().lower() == "bench":
             ds = (res.get("report") or {}).get("driver_state") or {}
@@ -12571,6 +12620,7 @@ def _curses_loop(scr, st: UIState) -> int:
             if (
                 ds.get("dsov") == 1
                 and ds.get("en_sw") == 0
+                and str(ds.get("pci_did") or "").strip().lower() in cm.TEMP_DRIVER_DIDS
                 and drv_src
                 and not st._verify_owed()
                 and not st.has_active_hold()
@@ -12594,7 +12644,11 @@ def _curses_loop(scr, st: UIState) -> int:
                 if td_ans == "TEMP DRIVER":
                     _paint_busy_status(scr, st, col, "Guarded cold-boot %s test on bench (auto-restores pci-stub)..." % ",".join(chosen_groups))
                     res = st.run_media_functional_test(
-                        groups=chosen_groups, target="bench", temp_driver=True, driver_dir=drv_src,
+                        groups=chosen_groups,
+                        target="bench",
+                        temp_driver=True,
+                        driver_dir=drv_src,
+                        confirm_fetch_ffmpeg=_tui_confirm_fetch_ffmpeg,
                     )
                 else:
                     st.log("Temporary driver load cancelled; bench left on pci-stub.")

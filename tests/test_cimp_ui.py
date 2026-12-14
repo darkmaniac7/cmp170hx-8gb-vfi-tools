@@ -331,6 +331,9 @@ class TestExtendedFusesBriefsAndFilters(_EnvIsolatedTestCase):
         sweep_p = self._make_media_sweep("sweep-toggle.json", nvdec_mask=0x02, nvjpg_ofa=0, snap_path=ext_snap)
         wrong_die_sweep = self._make_media_sweep("sweep-wrong-die.json", nvdec_mask=0x02, nvjpg_ofa=0, snap_path=ext_snap, die_id="12" * 32)
         st_ext = ui.UIState(cimp_mod, "default", card_label="t1", snap_path=ext_snap)
+        # Post-Green card auto-deselects already-burned Green Core groups so Stage 2 displays [=] immediately
+        for _cg in cp.PROVEN_GROUPS:
+            self.assertFalse(st_ext.groups[_cg], "expected already-burned %s auto-deselected" % _cg)
         st_ext.fuse_cursor = 4  # nvdec with wrong-card die_id sweep refused
         ok_wd, msg_wd = st_ext.toggle_fuse_at_cursor(confirm_token="NVDEC", media_keep_off_val=0x02, media_sweep_path=wrong_die_sweep)
         self.assertFalse(ok_wd)
@@ -362,8 +365,7 @@ class TestExtendedFusesBriefsAndFilters(_EnvIsolatedTestCase):
             )
             self.assertTrue(ok, msg)
             self.assertTrue(st_ext.groups[key])
-            # Strict Red line 7 UX: warns when core groups are still ticked
-            self.assertIn("separate post-Green pass", msg)
+            self.assertEqual(st_ext.preview["state"], "ok", st_ext.preview)
             if mko_v is not None:
                 self.assertEqual(st_ext.media_keep_off.get(key), mko_v)
                 self.assertEqual(st_ext.media_sweep_path, os.path.abspath(sweep_p))
@@ -373,6 +375,20 @@ class TestExtendedFusesBriefsAndFilters(_EnvIsolatedTestCase):
             self.assertNotIn(key, st_ext.media_keep_off)
             if mko_v is not None:
                 self.assertEqual(st_ext.media_sweep_path, "")
+
+        # Explicit Core+Ext mix STILL warns Red line 7 when a Core group is ticked alongside an extended group
+        st_ext.groups["compute"] = True
+        st_ext.fuse_cursor = 3
+        ok_mix, msg_mix = st_ext.toggle_fuse_at_cursor(confirm_token="SYS_PIPE")
+        self.assertTrue(ok_mix)
+        self.assertIn("separate post-Green pass", msg_mix)
+        self.assertEqual(st_ext.preview["state"], "refused")
+
+        # Switching back to an unburned stock card restores pending Core groups to ON ([x])
+        st_ext.groups = {g: False for g in cp.ALL_BURNABLE_GROUPS}
+        st_ext.load_snapshot(self.snap_copy)
+        for _cg in cp.PROVEN_GROUPS:
+            self.assertTrue(st_ext.groups[_cg], "expected pending %s auto-selected on unburned stock card" % _cg)
 
         # Red items (indices 6, 7, 8) remain locked and non-burnable.
         for idx in (6, 7, 8):
@@ -3674,14 +3690,19 @@ class TestExtendedGroupsStage2To6Flow(_EnvIsolatedTestCase):
         self.assertFalse(st.groups["nvdec"])
         self.assertIn("Red line 7", st.status_msg)
 
-        # On post-Green card with Core still checked + sys_pipe enabled, _next_banner surfaces PLAN REFUSED
+        # On post-Green card, already-burned Core groups auto-show [=] without manual flipping;
+        # explicitly re-ticking Core + sys_pipe STILL triggers Red line 7 PLAN REFUSED!
         ext_snap = self._make_ext_snap("post-green-next.json", sys_def=0x80)
         st2 = ui.UIState(cimp_mod, "default", card_label="t1", snap_path=ext_snap, start_stage=2)
         col = {k: 0 for k in ("cyan", "green", "yellow", "red", "dim", "title", "bold", "hdr", "sel", "ok", "warn", "err", "blue", "magenta", "white")}
         scr_core = _StubScreen(36, 120)
         ui._draw_stage2(scr_core, st2, col, 3, 32)
         foot_core = "\n".join(t for _, _, t in scr_core.drawn)
+        self.assertIn("[=] Compute", foot_core)
+        self.assertIn("[=] Memory", foot_core)
+        self.assertIn("[=] PCIe", foot_core)
 
+        st2.groups["compute"] = True
         st2.fuse_cursor = 3
         self.assertTrue(st2.toggle_fuse_at_cursor(confirm_token="SYS_PIPE")[0])
         self.assertEqual(st2.preview["state"], "refused")

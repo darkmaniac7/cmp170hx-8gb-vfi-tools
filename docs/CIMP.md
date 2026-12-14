@@ -32,6 +32,7 @@ cross-checks and **Node.js on the bench host** for `arm-check` and `burn` cross-
 ./cimp mem diag-snippet       # print temporary read-only HBM_DIAG kernel trace snippet
 ./cimp a100 fetch-kit         # download & SHA-256 verify A100 ROM, OC payload, nvflashk-k4, nvflash
 ./cimp media test --card <label> --groups all  # in-app GA100 NVDEC/NVJPG/OFA + HBM2e ECC sweep
+./cimp media fetch-ffmpeg [--push-bench]       # download static CUDA ffmpeg (integrity-checked via BtbN checksums.sha256)
 ./cimp pico status            # inspect RP2350 Pico 2 firmware, BOOTSEL state, and verified UF2s
 ./cimp observe --logs ./hunt-logs --json  # summarize recorded boot events (--logs optional with --profile)
 ./cimp support-bundle         # export private (0600) redacted .tar.gz support archive
@@ -898,6 +899,22 @@ from a stock CMP 170HX 8 GB (`0x20C2`) to a native A100 80GB PCIe (`0x20B5`):
 
 - Exercises real hardware NVDEC (up to 5 concurrent decode streams across `h264`/`hevc`/`vp9`), NVJPG JPEG decode, OFA
   optical flow (`--skip-ofa` optional), and a multi-pattern HBM2e ECC sweep (`--ecc-gib`, `--ecc-patterns`).
+- **Opt-in static `ffmpeg` fetch & staging:** When `nvdec` is requested and `ffmpeg` is absent on the target host
+  (`PATH`, `/opt/cimp-tools/ffmpeg`, or `~/.config/cimp/tools/ffmpeg/ffmpeg`), interactive `cimp media test` and Stage 7
+  TUI prompt `[y/N]` before downloading the newest static Linux x86_64 GPL `ffmpeg` build from GitHub
+  (`BtbN/FFmpeg-Builds`, selected dynamically from and integrity-checked against the upstream `checksums.sha256` release
+  manifest; override with `--ffmpeg-url` or `CIMP_FFMPEG_URL`, opt in non-interactively with `--fetch-ffmpeg`, or suppress
+  prompting with `--no-fetch-ffmpeg` / `CIMP_NO_FETCH_FFMPEG=1`). Non-interactive runs without `--fetch-ffmpeg` do not
+  download automatically and print the explicit `./cimp media fetch-ffmpeg [--push-bench | --push-host user@host]`
+  command instead.
+- **CMP firmware (`0x20C2` / `0x2082`) & older `nvidia-smi` support:** Automatically falls back to `nvidia-smi -q` when
+  older `nvidia-smi` versions reject CSV `remapped_rows.*` query fields, accepts `N/A` A100 Row Remapper telemetry on
+  CMP firmware (while keeping strict `No`/`0` enforcement on native A100 `0x20B5`/`0x20F1`/`0x20F5`), accepts `N/A` ECC
+  mode on stock CMP firmware for `--groups media` or `--allow-ecc-disabled`, and cross-checks GA100 BAR0 hardware ECC
+  registers (`NV_FUSE_FEATURE_READOUT` `0x823814` bit 16 and unicast `NV_PFB_FBPA_n_ECC_CONTROL` `0x900470 + n*0x4000`
+  bit 0 across every live non-floorswept FBPA unit) whenever HW ECC reports `Enabled`, failing closed on CMP device IDs
+  if BAR0 verification is unavailable. Note: `--temp-driver` supports `0x20C2`, `0x20B5`, `0x20F1`, and `0x20F5`; on
+  `0x2082` (10 GB CMP), load the driver manually and run without `--temp-driver`.
 - Writes private (`0600`) card-bound JSON receipts (`--save-receipt`) and supports `--local`, `--host`, `--mock-json`
   offline replay, and bench `--temp-driver` mode (cold-boot `DSOV=1` / `EN_SW=0` temporary `nvidia`/`nvidia-uvm` load
   with automatic `pci-stub` restoration).

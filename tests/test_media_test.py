@@ -129,6 +129,18 @@ def _good_report(
             "ecc_post_current": ecc_current,
             "ecc_pending": ecc_current,
             "allow_ecc_disabled": False,
+            "bar0_hw_ecc": {
+                "sampled": True,
+                "feature_readout": "0xec8ff233" if str(ecc_current).strip().lower() == "enabled" else "0xec8ef233",
+                "ecc_dram_enabled": (str(ecc_current).strip().lower() == "enabled"),
+                "fbpa_ecc_ctrl": "0x00000041" if str(ecc_current).strip().lower() == "enabled" else "0x00000040",
+                "fbpa_master_en": (str(ecc_current).strip().lower() == "enabled"),
+                "fbpa_live_count": 20,
+                "fbpa_enabled_count": 20 if str(ecc_current).strip().lower() == "enabled" else 0,
+                "fbpa_disabled_units": [] if str(ecc_current).strip().lower() == "enabled" else list(range(20)),
+                "hw_ecc_active": (str(ecc_current).strip().lower() == "enabled"),
+                "reason": "",
+            },
             "pre": {
                 "ecc_current": ecc_current, "ecc_pending": ecc_current,
                 "uncorr_dram": "0", "uncorr_sram": "0", "corr_dram": "0", "corr_sram": "0",
@@ -938,9 +950,15 @@ class TestNvjpgOfaAndHbmSweep(unittest.TestCase):
             # P2 #3: OFA reversed signed motion (-dx, -dy) MUST be rejected even with forged err_px=0
             ("ofa_reversed_signed_motion", ["nvjpg_ofa"], {}, lambda d: d["ofa"]["cases"][0].update({"shift": [8, 4], "median": [-8.0, -4.0], "err_px": 0.0, "ok": True})),
         ]
+        a100_strict_na_cases = {
+            "remapped_fail_na",
+            "remapped_fail_bracket_na",
+            "pre_sweep_remapped_fail_na",
+            "media_only_unreadable_post_health_ecc_mode",
+        }
         for name, grps, kw, mut in cases:
             with self.subTest(case=name):
-                d = _good_report(include_ecc=True)
+                d = _good_report(did="0x20b5" if name in a100_strict_na_cases else "0x20c2", include_ecc=True)
                 mut(d)
                 ok, errs = cm.evaluate_media_test_report(d, grps, expect_bdf="0000:0c:00.0", **kw)
                 self.assertFalse(ok, "expected fail-closed for %s" % name)
@@ -2287,6 +2305,460 @@ class TestAdaptiveAndHunterHardening(unittest.TestCase):
             "errors": ["REFUSED: live bench die-ID check failed (rc=5)"], "report": {},
         })
         self.assertEqual(ref_lines[0], "MEDIA / ECC TEST: REFUSED")
+
+
+
+class TestCmpFirmwareHwEccAndAutoFfmpeg(unittest.TestCase):
+    """CMP firmware (0x20c2/0x2082) telemetry, older nvidia-smi fallback, BAR0 HW ECC, and static ffmpeg fetch."""
+
+    def test_cmp_firmware_media_only_and_hw_ecc_matrix(self):
+        for cmp_did in ("0x20c2", "0x2082"):
+            with self.subTest(cmp_did=cmp_did, mode="media_only_na"):
+                d = _good_report(did=cmp_did, include_ecc=False, ecc_current="[N/A]")
+                d["post_health"]["ecc_current"] = "[N/A]"
+                d["post_health"]["ecc_uncorr_dram_post"] = "[N/A]"
+                d["post_health"]["ecc_uncorr_sram_post"] = "[N/A]"
+                d["post_health"]["remapped_fail_post"] = "[N/A]"
+                ok, errs = cm.evaluate_media_test_report(d, ["nvdec", "nvjpg_ofa"], expect_bdf="0000:0c:00.0", expect_min_nvdec=5)
+                self.assertTrue(ok, errs)
+
+            with self.subTest(cmp_did=cmp_did, mode="media_only_remap_yes"):
+                d = _good_report(did=cmp_did, include_ecc=False, ecc_current="[N/A]")
+                d["post_health"]["ecc_current"] = "[N/A]"
+                d["post_health"]["remapped_fail_post"] = "Yes"
+                ok, _ = cm.evaluate_media_test_report(d, ["nvdec", "nvjpg_ofa"], expect_bdf="0000:0c:00.0")
+                self.assertFalse(ok)
+
+            with self.subTest(cmp_did=cmp_did, mode="hw_ecc_enabled_cmp"):
+                d = _good_report(did=cmp_did, include_ecc=True, ecc_current="Enabled")
+                d["ecc"]["pre"]["remapped_fail"] = "[N/A]"
+                d["ecc"]["pre"]["remapped_uncorr"] = "[N/A]"
+                d["ecc"]["pre"]["remapped_corr"] = "[N/A]"
+                d["ecc"]["post"]["remapped_fail"] = "[N/A]"
+                d["ecc"]["post"]["remapped_uncorr"] = "[N/A]"
+                d["ecc"]["post"]["remapped_corr"] = "[N/A]"
+                d["post_health"]["remapped_fail_post"] = "[N/A]"
+                d["ecc"]["bar0_hw_ecc"] = {
+                    "sampled": True,
+                    "feature_readout": "0xec8ff233",
+                    "ecc_dram_enabled": True,
+                    "fbpa_ecc_ctrl": "0x00000041",
+                    "fbpa_master_en": True,
+                    "hw_ecc_active": True,
+                }
+                ok, errs = cm.evaluate_media_test_report(d, ["nvdec", "nvjpg_ofa", "ecc"], expect_bdf="0000:0c:00.0", expect_min_nvdec=5)
+                self.assertTrue(ok, errs)
+                summary = "\n".join(cm.format_media_summary_lines({"pass": True, "report": d}))
+                self.assertIn("BAR0_HW_ECC=DRAM:1/FBPA:1", summary)
+                self.assertIn("remap_fail=N/A(CMP)", summary)
+
+            with self.subTest(cmp_did=cmp_did, mode="bar0_hw_ecc_mismatch"):
+                d = _good_report(did=cmp_did, include_ecc=True, ecc_current="Enabled")
+                d["ecc"]["pre"]["remapped_fail"] = "[N/A]"
+                d["ecc"]["post"]["remapped_fail"] = "[N/A]"
+                d["post_health"]["remapped_fail_post"] = "[N/A]"
+                d["ecc"]["bar0_hw_ecc"] = {
+                    "sampled": True,
+                    "feature_readout": "0xec8ef233",
+                    "ecc_dram_enabled": False,
+                    "fbpa_ecc_ctrl": "0x00000040",
+                    "fbpa_master_en": False,
+                    "hw_ecc_active": False,
+                }
+                ok, errs = cm.evaluate_media_test_report(d, ["ecc"], expect_bdf="0000:0c:00.0")
+                self.assertFalse(ok)
+                self.assertTrue(any("BAR0 HW ECC mismatch" in e for e in errs), errs)
+
+            with self.subTest(cmp_did=cmp_did, mode="ecc_na_allow_disabled"):
+                d = _good_report(did=cmp_did, include_ecc=True, ecc_current="[N/A]")
+                d["ecc"]["ecc_current"] = "[N/A]"
+                d["ecc"]["ecc_post_current"] = "[N/A]"
+                for side in ("pre", "post"):
+                    d["ecc"][side]["ecc_current"] = "[N/A]"
+                    d["ecc"][side]["uncorr_dram"] = "[N/A]"
+                    d["ecc"][side]["uncorr_sram"] = "[N/A]"
+                    d["ecc"][side]["corr_dram"] = "[N/A]"
+                    d["ecc"][side]["corr_sram"] = "[N/A]"
+                    d["ecc"][side]["remapped_fail"] = "[N/A]"
+                d["post_health"]["ecc_current"] = "[N/A]"
+                d["post_health"]["ecc_uncorr_dram_post"] = "[N/A]"
+                d["post_health"]["ecc_uncorr_sram_post"] = "[N/A]"
+                d["post_health"]["remapped_fail_post"] = "[N/A]"
+                ok_strict, _ = cm.evaluate_media_test_report(d, ["ecc"], expect_bdf="0000:0c:00.0", allow_ecc_disabled=False)
+                self.assertFalse(ok_strict)
+                ok_allow, errs_allow = cm.evaluate_media_test_report(d, ["ecc"], expect_bdf="0000:0c:00.0", allow_ecc_disabled=True)
+                self.assertTrue(ok_allow, errs_allow)
+
+        d_a100 = _good_report(did="0x20b5", include_ecc=True, ecc_current="[N/A]")
+        d_a100["ecc"]["ecc_current"] = "[N/A]"
+        d_a100["ecc"]["ecc_post_current"] = "[N/A]"
+        d_a100["ecc"]["pre"]["ecc_current"] = "[N/A]"
+        d_a100["ecc"]["post"]["ecc_current"] = "[N/A]"
+        d_a100["post_health"]["ecc_current"] = "[N/A]"
+        ok_a100, _ = cm.evaluate_media_test_report(d_a100, ["ecc"], expect_bdf="0000:0c:00.0", allow_ecc_disabled=True)
+        self.assertFalse(ok_a100)
+
+    def test_probe_older_nvidia_smi_fallback_and_monotonic_dmesg(self):
+        self.assertIn('run_cmd(["dmesg"], timeout=15)', cm.MEDIA_PROBE_PY)
+        self.assertIn('for cmd in (["dmesg"], ["dmesg", "--time-format", "iso"]):', cm.TEMP_DRIVER_WRAPPER_SH)
+
+        ns = {"re": __import__("re"), "CMP_DIDS": {"0x20c2", "0x2082"}}
+        m_start = cm.MEDIA_PROBE_PY.index("def is_na_telemetry(")
+        m_end = cm.MEDIA_PROBE_PY.index("report = {")
+        snippet = cm.MEDIA_PROBE_PY[m_start:m_end]
+
+        def _fake_run_cmd(cmd, env=None, timeout=120):
+            joined = " ".join(cmd)
+            if "remapped_rows.failure" in joined:
+                return 2, "", 'Field "remapped_rows.failure" is not a valid field to query.'
+            if "--query-gpu=" in joined:
+                return 0, "Enabled, Enabled, 0, 0, 0, 0\n", ""
+            if "-q" in cmd:
+                mode = ns.get("_q_mode")
+                if mode == "cmp_na":
+                    return 0, "    Remapped Rows                                      : N/A\n", ""
+                if mode == "cmp_missing":
+                    return 0, "    GPU 00000000:01:00.0\n    Product Name : NVIDIA CMP 170HX\n", ""
+                if mode == "a100_ok":
+                    return 0, (
+                        "    Remapped Rows\n"
+                        "        Correctable Error                              : 0\n"
+                        "        Uncorrectable Error                            : 0\n"
+                        "        Pending                                        : No\n"
+                        "        Remapping Failure Occurred                     : No\n"
+                    ), ""
+                if mode == "a100_fail":
+                    return 0, (
+                        "    Remapped Rows\n"
+                        "        Correctable Error                              : 0\n"
+                        "        Uncorrectable Error                            : 4\n"
+                        "        Pending                                        : No\n"
+                        "        Remapping Failure Occurred                     : Yes\n"
+                    ), ""
+            return 1, "", "unexpected"
+
+        ns["run_cmd"] = _fake_run_cmd
+        exec(compile(snippet, "<probe_helpers>", "exec"), ns)
+
+        ns["_q_mode"] = "cmp_na"
+        ok1, d1, e1 = ns["query_ecc_snapshot"](0, "0x20c2")
+        self.assertTrue(ok1, e1)
+        self.assertEqual(d1["ecc_current"], "Enabled")
+        self.assertEqual(d1["remapped_fail"], "N/A")
+        self.assertEqual(d1["query_fallback"], "nvidia-smi -q")
+        self.assertTrue(ns["is_healthy_remapped_fail"](d1["remapped_fail"], "0x20c2"))
+        self.assertFalse(ns["is_healthy_remapped_fail"](d1["remapped_fail"], "0x20b5"))
+
+        ns["_q_mode"] = "cmp_missing"
+        ok1b, d1b, e1b = ns["query_ecc_snapshot"](0, "0x20c2")
+        self.assertTrue(ok1b, e1b)
+        self.assertEqual(d1b["remapped_fail"], "[N/A]")
+        self.assertTrue(ns["is_healthy_remapped_fail"](d1b["remapped_fail"], "0x20c2"))
+        ok1c, d1c, _ = ns["query_ecc_snapshot"](0, "0x20b5")
+        self.assertTrue(ok1c)
+        self.assertEqual(d1c["remapped_fail"], "")
+        self.assertFalse(ns["is_healthy_remapped_fail"](d1c["remapped_fail"], "0x20b5"))
+
+        ns["_q_mode"] = "a100_ok"
+        ok2, d2, e2 = ns["query_ecc_snapshot"](0, "0x20b5")
+        self.assertTrue(ok2, e2)
+        self.assertEqual(d2["remapped_fail"], "No")
+        self.assertTrue(ns["is_healthy_remapped_fail"](d2["remapped_fail"], "0x20b5"))
+
+        ns["_q_mode"] = "a100_fail"
+        ok3, d3, e3 = ns["query_ecc_snapshot"](0, "0x20b5")
+        self.assertTrue(ok3, e3)
+        self.assertEqual(d3["remapped_fail"], "Yes")
+        self.assertFalse(ns["is_healthy_remapped_fail"](d3["remapped_fail"], "0x20b5"))
+
+    def test_ffmpeg_fetch_verify_extract_security_and_bench_stage(self):
+        import hashlib as _hashlib
+        import tarfile as _tarfile
+
+        with tempfile.TemporaryDirectory() as td:
+            tdp = Path(td)
+            mirror = tdp / "mirror"
+            cache = tdp / "cache"
+            mirror.mkdir()
+
+            elf_payload = b"\x7fELF" + b"\x02\x01\x01\x00" + (b"\x90" * 2048)
+            arch_path = mirror / "ffmpeg-test-linux64-gpl.tar.xz"
+            with _tarfile.open(arch_path, "w:xz") as tf:
+                ti = _tarfile.TarInfo("ffmpeg-test-linux64-gpl/bin/ffmpeg")
+                ti.size = len(elf_payload)
+                ti.mode = 0o755
+                tf.addfile(ti, io.BytesIO(elf_payload))
+            arch_sha = _hashlib.sha256(arch_path.read_bytes()).hexdigest()
+            (mirror / "checksums.sha256").write_text(
+                f"{'0' * 64}  other-file.tar.xz\n{arch_sha}  ffmpeg-test-linux64-gpl.tar.xz\n",
+                encoding="utf-8",
+            )
+
+            self.assertEqual(
+                cm.parse_checksums_sha256((mirror / "checksums.sha256").read_text(), "ffmpeg-test-linux64-gpl.tar.xz"),
+                arch_sha,
+            )
+
+            with self.assertRaises(ValueError):
+                cm.ensure_ffmpeg(cache_dir=cache, url="http://example.com/ffmpeg.tar.xz", expected_sha256=arch_sha)
+
+            with self.assertRaises(ValueError):
+                cm.extract_ffmpeg_from_archive(arch_path, dest_dir=cache, expected_archive_sha256="a" * 64)
+
+            evil_arch = mirror / "evil.tar.xz"
+            with _tarfile.open(evil_arch, "w:xz") as tf:
+                ti = _tarfile.TarInfo("../bin/ffmpeg")
+                ti.size = len(elf_payload)
+                tf.addfile(ti, io.BytesIO(elf_payload))
+            evil_sha = _hashlib.sha256(evil_arch.read_bytes()).hexdigest()
+            with self.assertRaises(ValueError):
+                cm.extract_ffmpeg_from_archive(evil_arch, dest_dir=cache, expected_archive_sha256=evil_sha)
+
+            bad_elf = mirror / "badelf.tar.xz"
+            with _tarfile.open(bad_elf, "w:xz") as tf:
+                ti = _tarfile.TarInfo("ffmpeg-pkg/bin/ffmpeg")
+                raw_txt = b"#!/bin/sh\necho not-elf\n" + (b"#" * 2048)
+                ti.size = len(raw_txt)
+                tf.addfile(ti, io.BytesIO(raw_txt))
+            bad_sha = _hashlib.sha256(bad_elf.read_bytes()).hexdigest()
+            with self.assertRaises(ValueError):
+                cm.extract_ffmpeg_from_archive(bad_elf, dest_dir=cache, expected_archive_sha256=bad_sha)
+
+            meta1 = cm.ensure_ffmpeg(cache_dir=cache, url=arch_path.as_uri())
+            self.assertFalse(meta1["cached"])
+            self.assertEqual(meta1["sha256"], _hashlib.sha256(elf_payload).hexdigest())
+            self.assertTrue(Path(meta1["path"]).is_file())
+            self.assertEqual(stat.S_IMODE(Path(meta1["path"]).stat().st_mode), 0o755)
+
+            meta2 = cm.ensure_ffmpeg(cache_dir=cache, url="https://unreachable.invalid/ffmpeg.tar.xz")
+            self.assertTrue(meta2["cached"])
+            self.assertEqual(meta2["path"], meta1["path"])
+
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = cm.main(None, "default", ["fetch-ffmpeg", "--cache-dir", str(cache), "--json"])
+            self.assertEqual(rc, 0)
+            cli_out = json.loads(buf.getvalue())
+            self.assertTrue(cli_out["ok"])
+            self.assertTrue(cli_out["cached"])
+
+            fake_cimp = mock.MagicMock()
+            fake_cimp.bench_env.return_value = (None, {}, ["-o", "BatchMode=yes"])
+            eff = {"bench_host": "bench.invalid", "bench_py": "/opt/vfi/venv/bin/python", "card": "t1"}
+            ds_no_ff = {
+                "ok": True, "bdf": "0000:0c:00.0", "pci_did": "0x20c2",
+                "bound_driver": "nvidia", "nvidia_loaded": True, "nvidia_modules": ["nvidia"],
+                "ffmpeg_path": "",
+            }
+            rep_ok = _good_report(did="0x20c2", include_ecc=False)
+            fake_probe_out = cm.PROBE_SENTINEL + json.dumps(rep_ok) + "\n"
+
+            # Default non-interactive run must NOT auto-download or stage ffmpeg silently
+            with mock.patch.object(cm, "probe_target_driver_state", return_value=dict(ds_no_ff)), \
+                 mock.patch.object(cm, "ensure_ffmpeg", return_value=meta1) as m_ens_def, \
+                 mock.patch.object(cm, "stage_ffmpeg_to_bench", return_value=(True, "/opt/cimp-tools/ffmpeg", "")) as m_stg_def, \
+                 mock.patch.object(cm.subprocess, "run", return_value=subprocess.CompletedProcess(["ssh"], 0, stdout=fake_probe_out, stderr="")):
+                res_def = cm.run_media_test(fake_cimp, "default", card_label="t1", groups=["nvdec"], eff=eff, cards={})
+            self.assertTrue(res_def["pass"], res_def["errors"])
+            self.assertEqual(m_ens_def.call_count, 0)
+            self.assertEqual(m_stg_def.call_count, 0)
+
+            # Interactive callback returning False declines download/staging
+            with mock.patch.object(cm, "probe_target_driver_state", return_value=dict(ds_no_ff)), \
+                 mock.patch.object(cm, "ensure_ffmpeg", return_value=meta1) as m_ens_no, \
+                 mock.patch.object(cm, "stage_ffmpeg_to_bench", return_value=(True, "/opt/cimp-tools/ffmpeg", "")) as m_stg_no, \
+                 mock.patch.object(cm.subprocess, "run", return_value=subprocess.CompletedProcess(["ssh"], 0, stdout=fake_probe_out, stderr="")):
+                res_no = cm.run_media_test(
+                    fake_cimp, "default", card_label="t1", groups=["nvdec"], eff=eff, cards={},
+                    confirm_fetch_ffmpeg=lambda _t, _r: False,
+                )
+            self.assertTrue(res_no["pass"], res_no["errors"])
+            self.assertEqual(m_ens_no.call_count, 0)
+            self.assertEqual(m_stg_no.call_count, 0)
+
+            # Interactive callback returning True downloads and stages
+            with mock.patch.object(cm, "probe_target_driver_state", return_value=dict(ds_no_ff)), \
+                 mock.patch.object(cm, "ensure_ffmpeg", return_value=meta1) as m_ens_yes, \
+                 mock.patch.object(cm, "stage_ffmpeg_to_bench", return_value=(True, "/opt/cimp-tools/ffmpeg", "")) as m_stg_yes, \
+                 mock.patch.object(cm.subprocess, "run", return_value=subprocess.CompletedProcess(["ssh"], 0, stdout=fake_probe_out, stderr="")):
+                res_yes = cm.run_media_test(
+                    fake_cimp, "default", card_label="t1", groups=["nvdec"], eff=eff, cards={},
+                    confirm_fetch_ffmpeg=lambda _t, _r: True,
+                )
+            self.assertTrue(res_yes["pass"], res_yes["errors"])
+            self.assertEqual(m_ens_yes.call_count, 1)
+            self.assertEqual(m_stg_yes.call_count, 1)
+
+            # Explicit --fetch-ffmpeg (auto_fetch_ffmpeg=True) downloads and stages without prompting
+            with mock.patch.object(cm, "probe_target_driver_state", return_value=dict(ds_no_ff)), \
+                 mock.patch.object(cm, "ensure_ffmpeg", return_value=meta1) as m_ens, \
+                 mock.patch.object(cm, "stage_ffmpeg_to_bench", return_value=(True, "/opt/cimp-tools/ffmpeg", "")) as m_stg, \
+                 mock.patch.object(cm.subprocess, "run", return_value=subprocess.CompletedProcess(["ssh"], 0, stdout=fake_probe_out, stderr="")):
+                res_stage = cm.run_media_test(
+                    fake_cimp, "default", card_label="t1", groups=["nvdec"], eff=eff, cards={},
+                    auto_fetch_ffmpeg=True,
+                )
+            self.assertTrue(res_stage["pass"], res_stage["errors"])
+            self.assertEqual(m_ens.call_count, 1)
+            self.assertEqual(m_stg.call_count, 1)
+
+            # CIMP_NO_FETCH_FFMPEG=1 blocks even when auto_fetch_ffmpeg=True
+            with mock.patch.dict(os.environ, {"CIMP_NO_FETCH_FFMPEG": "1"}), \
+                 mock.patch.object(cm, "probe_target_driver_state", return_value=dict(ds_no_ff)), \
+                 mock.patch.object(cm, "ensure_ffmpeg", return_value=meta1) as m_ens_off, \
+                 mock.patch.object(cm.subprocess, "run", return_value=subprocess.CompletedProcess(["ssh"], 0, stdout=fake_probe_out, stderr="")):
+                res_off = cm.run_media_test(
+                    fake_cimp, "default", card_label="t1", groups=["nvdec"], eff=eff, cards={},
+                    auto_fetch_ffmpeg=True,
+                )
+            self.assertTrue(res_off["pass"], res_off["errors"])
+            self.assertEqual(m_ens_off.call_count, 0)
+
+    def test_select_latest_btbn_archive_and_dynamic_fetch(self):
+        import hashlib as _hashlib
+        import tarfile as _tarfile
+
+        manifest = "\n".join([
+            "11" * 32 + "  ffmpeg-master-latest-linux64-gpl-shared.tar.xz",
+            "22" * 32 + "  ffmpeg-master-latest-linux64-gpl.tar.xz",
+            "33" * 32 + "  ffmpeg-n8.1-latest-linux64-gpl-8.1.tar.xz",
+            "44" * 32 + "  ffmpeg-n9.1-latest-linux64-gpl-shared-9.1.tar.xz",
+            "55" * 32 + "  ffmpeg-n9.1-latest-linux64-gpl-9.1.tar.xz",
+            "66" * 32 + "  ffmpeg-n10.2-latest-linux64-lgpl-10.2.tar.xz",
+        ]) + "\n"
+        self.assertEqual(
+            cm.select_latest_btbn_archive(manifest),
+            ("ffmpeg-n9.1-latest-linux64-gpl-9.1.tar.xz", "55" * 32),
+        )
+        master_only = "22" * 32 + "  ffmpeg-master-latest-linux64-gpl.tar.xz\n"
+        self.assertEqual(
+            cm.select_latest_btbn_archive(master_only),
+            ("ffmpeg-master-latest-linux64-gpl.tar.xz", "22" * 32),
+        )
+        with self.assertRaises(ValueError):
+            cm.select_latest_btbn_archive("44" * 32 + "  ffmpeg-n9.1-latest-linux64-gpl-shared-9.1.tar.xz\n")
+
+        with tempfile.TemporaryDirectory() as td:
+            tdp = Path(td)
+            mirror = tdp / "mirror"
+            cache = tdp / "cache"
+            mirror.mkdir()
+            elf_payload = b"\x7fELF" + b"\x02\x01\x01\x00" + (b"\x90" * 2048)
+            arch_n91 = mirror / "ffmpeg-n9.1-latest-linux64-gpl-9.1.tar.xz"
+            with _tarfile.open(arch_n91, "w:xz") as tf:
+                ti = _tarfile.TarInfo("ffmpeg-n9.1-latest-linux64-gpl-9.1/bin/ffmpeg")
+                ti.size = len(elf_payload)
+                ti.mode = 0o755
+                tf.addfile(ti, io.BytesIO(elf_payload))
+            sha_n91 = _hashlib.sha256(arch_n91.read_bytes()).hexdigest()
+            cs_path = mirror / "checksums.sha256"
+            cs_path.write_text(
+                f"{'33' * 32}  ffmpeg-n8.1-latest-linux64-gpl-8.1.tar.xz\n"
+                f"{sha_n91}  ffmpeg-n9.1-latest-linux64-gpl-9.1.tar.xz\n",
+                encoding="utf-8",
+            )
+            meta = cm.ensure_ffmpeg(cache_dir=cache, checksums_url=cs_path.as_uri())
+            self.assertFalse(meta["cached"])
+            self.assertTrue(meta["source_url"].endswith("ffmpeg-n9.1-latest-linux64-gpl-9.1.tar.xz"))
+            self.assertEqual(meta["archive_sha256"], sha_n91)
+
+    def test_bar0_per_fbpa_unicast_scan_and_cmp_fail_closed(self):
+        import mmap as _mmap
+        import struct as _struct
+
+        ns = {"mmap": _mmap, "os": os, "struct": _struct}
+        p_start = cm.MEDIA_PROBE_PY.index("def probe_bar0_hw_ecc(")
+        p_end = cm.MEDIA_PROBE_PY.index("def query_ecc_snapshot(")
+        exec(cm.MEDIA_PROBE_PY[p_start:p_end], ns)
+
+        with tempfile.TemporaryDirectory() as td:
+            bdf = "0000:0c:00.0"
+            dev_dir = Path(td) / "devices" / bdf
+            dev_dir.mkdir(parents=True)
+            res0 = dev_dir / "resource0"
+            ns["SYSFS_PCI_ROOT"] = td
+
+            def _write_bar0(ro0: int, fbpa_vals: list[int]):
+                buf = bytearray(16 << 20)
+                _struct.pack_into("<I", buf, 0x00823814, ro0)
+                for idx, val in enumerate(fbpa_vals):
+                    _struct.pack_into("<I", buf, 0x00900470 + idx * 0x4000, val)
+                res0.write_bytes(buf)
+
+            # Case 1: FBPA 0..3 floorswept (0xBADF2000), FBPA 4..23 live with MASTER_EN|SIDEBAND_EN (0x41)
+            _write_bar0(0xEC8FF233, [0xBADF2000] * 4 + [0x00000041] * 20)
+            r1 = ns["probe_bar0_hw_ecc"](bdf)
+            self.assertTrue(r1["sampled"], r1)
+            self.assertTrue(r1["hw_ecc_active"], r1)
+            self.assertEqual(r1["fbpa_live_count"], 20)
+            self.assertEqual(r1["fbpa_enabled_count"], 20)
+            self.assertEqual(r1["fbpa_disabled_units"], [])
+
+            # Case 2: One live FBPA (unit 12) missing bit 0 (0x40) -> hw_ecc_active MUST be False
+            vals2 = [0xBADF2000] * 4 + [0x00000041] * 20
+            vals2[12] = 0x00000040
+            _write_bar0(0xEC8FF233, vals2)
+            r2 = ns["probe_bar0_hw_ecc"](bdf)
+            self.assertTrue(r2["sampled"], r2)
+            self.assertFalse(r2["fbpa_master_en"])
+            self.assertFalse(r2["hw_ecc_active"])
+            self.assertEqual(r2["fbpa_live_count"], 20)
+            self.assertEqual(r2["fbpa_enabled_count"], 19)
+            self.assertEqual(r2["fbpa_disabled_units"], [12])
+
+            # Case 3: All 24 FBPAs floorswept -> sampled=False
+            _write_bar0(0xEC8FF233, [0xBADF2000] * 24)
+            r3 = ns["probe_bar0_hw_ecc"](bdf)
+            self.assertFalse(r3["sampled"])
+            self.assertEqual(r3["reason"], "bar0_no_live_fbpa_units")
+
+        for cmp_did in ("0x20c2", "0x2082"):
+            for case_name, b0 in (
+                ("floorswept_unsampled", {"sampled": False, "reason": "bar0_no_live_fbpa_units"}),
+                ("eperm_unsampled", {"sampled": False, "reason": "[Errno 1] Operation not permitted"}),
+                ("key_absent", None),
+                ("partial_fbpa_disabled", {
+                    "sampled": True, "feature_readout": "0xec8ff233", "ecc_dram_enabled": True,
+                    "fbpa_ecc_ctrl": "0x00000040", "fbpa_master_en": True,
+                    "fbpa_live_count": 20, "fbpa_enabled_count": 19, "fbpa_disabled_units": [12],
+                    "hw_ecc_active": True,
+                }),
+            ):
+                with self.subTest(cmp_did=cmp_did, case=case_name):
+                    d = _good_report(did=cmp_did, include_ecc=True, ecc_current="Enabled")
+                    for side in ("pre", "post"):
+                        for k in ("remapped_fail", "remapped_uncorr", "remapped_corr"):
+                            d["ecc"][side][k] = "[N/A]"
+                    d["post_health"]["remapped_fail_post"] = "[N/A]"
+                    if b0 is None:
+                        d["ecc"].pop("bar0_hw_ecc", None)
+                    else:
+                        d["ecc"]["bar0_hw_ecc"] = b0
+                    ok, errs = cm.evaluate_media_test_report(d, ["ecc"], expect_bdf="0000:0c:00.0")
+                    self.assertFalse(ok, f"{cmp_did} {case_name} unexpectedly passed: {errs}")
+
+    def test_temp_driver_refuses_0x2082_and_no_private_driver_option_hint(self):
+        self.assertNotIn("0x2082", cm.TEMP_DRIVER_DIDS)
+        self.assertNotIn('"0x2082"', cm.TEMP_DRIVER_WRAPPER_SH)
+        self.assertNotIn("CmpEccEnable", cm.MEDIA_PROBE_PY)
+
+        fake_cimp = mock.MagicMock()
+        fake_cimp.bench_env.return_value = (None, {}, ["-o", "BatchMode=yes"])
+        eff = {"bench_host": "bench.invalid", "bench_py": "/opt/vfi/venv/bin/python", "card": "t10g"}
+        ds_2082 = {
+            "ok": True, "bdf": "0000:0c:00.0", "pci_did": "0x2082",
+            "bound_driver": "pci-stub", "nvidia_loaded": False, "nvidia_modules": [],
+            "dsov": 1, "en_sw": 0, "staged_driver_dir": "/opt/a1-media-test/mods",
+            "ffmpeg_path": "/usr/bin/ffmpeg",
+        }
+        with mock.patch.object(cp, "enforce_bench_gate", return_value={"ok": True, "error": "", "live_macs": ["aa:bb:cc:dd:ee:ff"]}), \
+             mock.patch.object(cm, "probe_target_driver_state", return_value=ds_2082):
+            res = cm.run_media_test(
+                fake_cimp, "default", card_label="t10g", groups=["nvdec"],
+                temp_driver=True, eff=eff, cards={},
+            )
+        self.assertFalse(res["pass"])
+        self.assertTrue(any("REFUSED:" in e and "0x2082" in e for e in res["errors"]), res["errors"])
 
 if __name__ == "__main__":
     unittest.main()

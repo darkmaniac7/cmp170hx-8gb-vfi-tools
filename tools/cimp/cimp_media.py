@@ -25,15 +25,22 @@ import ctypes
 import hashlib
 import io
 import json
+import lzma
 import math
 import os
 from pathlib import Path
+import platform
 import re
 import shlex
+import shutil
 import subprocess
 import sys
 import tarfile
+import tempfile
 import time
+import urllib.error
+import urllib.parse
+import urllib.request
 
 TOOLS_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 CIMP_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -50,7 +57,20 @@ ALLOWED_TEST_GROUPS: tuple[str, ...] = ("nvdec", "nvjpg_ofa", "ecc")
 DEFAULT_MEDIA_GROUPS: tuple[str, ...] = ("nvdec", "nvjpg_ofa")
 DEFAULT_NVDEC_CODECS: tuple[str, ...] = ("h264", "hevc")
 ALLOWED_NVDEC_CODECS: tuple[str, ...] = ("h264", "hevc", "vp9")
-ALLOWED_GA100_DIDS: tuple[str, ...] = ("0x20c2", "0x20b5", "0x20f1", "0x20f5")
+CMP_FIRMWARE_DIDS: tuple[str, ...] = ("0x20c2", "0x2082")
+A100_FIRMWARE_DIDS: tuple[str, ...] = ("0x20b5", "0x20f1", "0x20f5")
+TEMP_DRIVER_DIDS: tuple[str, ...] = ("0x20c2", "0x20b5", "0x20f1", "0x20f5")
+ALLOWED_GA100_DIDS: tuple[str, ...] = ("0x20c2", "0x20b5", "0x20f1", "0x20f5", "0x2082")
+
+# Official BtbN static Linux x86_64 GPL FFmpeg builds (includes cuda/nvdec, libx264, libx265, libvpx-vp9)
+FFMPEG_BTBN_BASE_URL = "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest"
+FFMPEG_DEFAULT_CHECKSUMS_URL = FFMPEG_BTBN_BASE_URL + "/checksums.sha256"
+FFMPEG_MAX_ARCHIVE_BYTES = 150 * 1024 * 1024
+FFMPEG_MAX_BINARY_BYTES = 260 * 1024 * 1024
+FFMPEG_REMOTE_STAGE_PATHS: tuple[str, ...] = (
+    "/opt/cimp-tools/ffmpeg",
+    "~/.config/cimp/tools/ffmpeg/ffmpeg",
+)
 DEFAULT_STAGED_DRIVER_DIRS: tuple[str, ...] = (
     "/opt/a1-media-test/mods",
     "/opt/cimp-media-mods",
@@ -395,7 +415,7 @@ infer_media_groups = infer_test_groups
 # ------------------------------------------------------------------ passive driver pre-check (never mutates drivers)
 
 DRIVER_STATE_PY = r'''
-import glob, json, mmap, os, re, struct, subprocess, sys
+import glob, json, mmap, os, re, shutil, struct, subprocess, sys
 
 bdf_filter = (sys.argv[1] if len(sys.argv) > 1 else "").strip().lower()
 staged_dirs = [d for d in sys.argv[2:] if d]
@@ -410,7 +430,7 @@ def _norm_bdf(s):
     return (s or "").strip().lower()
 
 want_bdf = _norm_bdf(bdf_filter) if bdf_filter else ""
-allowed_dids = {"0x20c2", "0x20b5", "0x20f1", "0x20f5"}
+allowed_dids = {"0x20c2", "0x20b5", "0x20f1", "0x20f5", "0x2082"}
 
 matched = []
 for dev_path in sorted(glob.glob("/sys/bus/pci/devices/*")):
@@ -460,6 +480,7 @@ out = {
     "bar1_gib": None,
     "staged_driver_dir": "",
     "system_nvidia_available": False,
+    "ffmpeg_path": "",
     "error": "",
 }
 
@@ -531,6 +552,18 @@ try:
 except (OSError, subprocess.SubprocessError):
     pass
 
+_ff = os.environ.get("CIMP_FFMPEG_BIN", "").strip()
+if _ff and not (os.path.isfile(_ff) and os.access(_ff, os.X_OK)):
+    _ff = ""
+if not _ff:
+    _ff = shutil.which("ffmpeg") or ""
+if not _ff:
+    for _cand in ("/opt/cimp-tools/ffmpeg", os.path.expanduser("~/.config/cimp/tools/ffmpeg/ffmpeg")):
+        if os.path.isfile(_cand) and os.access(_cand, os.X_OK):
+            _ff = _cand
+            break
+out["ffmpeg_path"] = _ff
+
 print(json.dumps(out))
 '''
 
@@ -552,7 +585,8 @@ codecs_arg = [c.strip().lower() for c in (sys.argv[9] if len(sys.argv) > 9 else 
 embedded_jpg_b64 = sys.argv[10] if len(sys.argv) > 10 else ""
 
 PROBE_SENTINEL = "__CIMP_MEDIA_PROBE_JSON__:"
-ALLOWED_DIDS = {"0x20c2", "0x20b5", "0x20f1", "0x20f5"}
+CMP_DIDS = {"0x20c2", "0x2082"}
+ALLOWED_DIDS = {"0x20c2", "0x20b5", "0x20f1", "0x20f5", "0x2082"}
 NV_OF_API_VERSION_2_0 = 0x20
 
 def run_cmd(cmd, env=None, timeout=120):
@@ -582,9 +616,9 @@ def norm_did(s):
     return s
 
 def read_xids():
-    rc, out, err = run_cmd(["dmesg", "--time-format", "iso"], timeout=15)
+    rc, out, err = run_cmd(["dmesg"], timeout=15)
     if rc != 0:
-        rc, out, err = run_cmd(["dmesg"], timeout=15)
+        rc, out, err = run_cmd(["dmesg", "--time-format", "iso"], timeout=15)
     if rc != 0:
         return False, [], (err or out or ("rc=%d" % rc)).strip()
     xids = [ln.strip() for ln in out.splitlines() if "NVRM: Xid" in ln]
@@ -631,8 +665,19 @@ def read_framemd5(path):
                 hashes.append(parts[-1])
     return hashes
 
-def is_healthy_remapped_fail(val):
-    return str(val or "").strip().lower() in ("no", "0")
+def is_na_telemetry(val):
+    return str(val or "").strip().lower() in ("n/a", "[n/a]", "not supported", "[not supported]")
+
+def is_cmp_did(did):
+    return str(did or "").strip().lower() in CMP_DIDS
+
+def is_healthy_remapped_fail(val, did=""):
+    s = str(val or "").strip().lower()
+    if s in ("no", "0"):
+        return True
+    if is_cmp_did(did) and is_na_telemetry(val):
+        return True
+    return False
 
 def parse_uint_str(val):
     if isinstance(val, bool) or val is None:
@@ -651,32 +696,172 @@ def is_negative_int_str(val):
         return val < 0
     return bool(re.fullmatch(r"-[0-9]+", str(val).strip()))
 
-def query_ecc_snapshot(gpu_idx):
-    fields = (
+def is_invalid_field_err(msg):
+    s = str(msg or "").lower()
+    return ("not a valid field" in s) or ("invalid field" in s) or ("not supported" in s and "field" in s)
+
+def parse_remapped_rows_from_q(text):
+    in_sec = False
+    sec_indent = -1
+    uncorr = ""
+    corr = ""
+    fail = ""
+    found = False
+    for raw_ln in (text or "").splitlines():
+        if not raw_ln.strip():
+            continue
+        indent = len(raw_ln) - len(raw_ln.lstrip(" "))
+        s = raw_ln.strip()
+        if not in_sec:
+            m_top = re.match(r"^Remapped Rows\s*:\s*(.*)$", s, re.I)
+            if m_top:
+                val = m_top.group(1).strip()
+                if val:
+                    return True, val, val, val
+                in_sec = True
+                sec_indent = indent
+                found = True
+            elif s.lower() == "remapped rows":
+                in_sec = True
+                sec_indent = indent
+                found = True
+            continue
+        if indent <= sec_indent:
+            break
+        if ":" in s:
+            k, v = [p.strip() for p in s.split(":", 1)]
+            kl = k.lower()
+            if kl == "uncorrectable error":
+                uncorr = v
+            elif kl == "correctable error":
+                corr = v
+            elif kl == "remapping failure occurred":
+                fail = v
+    return found, uncorr, corr, fail
+
+def query_remapped_rows_q(gpu_idx, did=""):
+    rc, out, err = run_cmd(["nvidia-smi", "-i", str(gpu_idx), "-q"], timeout=25)
+    if rc != 0 or not out.strip():
+        return False, "", "", "", (err or out or ("rc=%d" % rc)).strip()
+    found, ru, rco, rf = parse_remapped_rows_from_q(out)
+    if not found:
+        if is_cmp_did(did):
+            return True, "[N/A]", "[N/A]", "[N/A]", ""
+        return False, "", "", "", "Remapped Rows section not found in nvidia-smi -q"
+    return True, ru, rco, rf, ""
+
+def probe_bar0_hw_ecc(bdf):
+    res0_path = os.path.join(SYSFS_PCI_ROOT, "devices", bdf, "resource0")
+    info = {
+        "sampled": False,
+        "feature_readout": "",
+        "ecc_dram_enabled": None,
+        "fbpa_ecc_ctrl": "",
+        "fbpa_master_en": None,
+        "fbpa_live_count": 0,
+        "fbpa_enabled_count": 0,
+        "fbpa_disabled_units": [],
+        "hw_ecc_active": None,
+        "reason": "",
+    }
+    if not os.path.exists(res0_path):
+        info["reason"] = "resource0_absent"
+        return info
+    try:
+        fd = os.open(res0_path, os.O_RDONLY)
+    except OSError as e:
+        info["reason"] = str(e)
+        return info
+    try:
+        mm = mmap.mmap(fd, 16 << 20, mmap.MAP_SHARED, mmap.PROT_READ)
+        try:
+            ro0 = struct.unpack_from("<I", mm, 0x00823814)[0]
+            fbpa_raw = [struct.unpack_from("<I", mm, 0x00900470 + n * 0x4000)[0] for n in range(24)]
+        finally:
+            mm.close()
+        if ro0 == 0xFFFFFFFF or (ro0 & 0xFFFF0000) == 0xBADF0000:
+            info["reason"] = "bar0_unreadable_ro0=0x%08x" % ro0
+            return info
+        live_fbpas = []
+        for idx, val in enumerate(fbpa_raw):
+            if (val & 0xFFFF0000) == 0xBADF0000:
+                continue
+            if val == 0xFFFFFFFF:
+                info["reason"] = "bar0_unreadable_fbpa%d=0xffffffff" % idx
+                return info
+            live_fbpas.append((idx, val))
+        if not live_fbpas:
+            info["reason"] = "bar0_no_live_fbpa_units"
+            return info
+        disabled_units = [idx for idx, val in live_fbpas if not (val & 1)]
+        dram_en = bool((ro0 >> 16) & 1)
+        fbpa_en = (len(disabled_units) == 0)
+        rep_val = live_fbpas[0][1] if fbpa_en else next(val for _idx, val in live_fbpas if not (val & 1))
+        info["sampled"] = True
+        info["feature_readout"] = "0x%08x" % ro0
+        info["ecc_dram_enabled"] = dram_en
+        info["fbpa_ecc_ctrl"] = "0x%08x" % rep_val
+        info["fbpa_master_en"] = fbpa_en
+        info["fbpa_live_count"] = len(live_fbpas)
+        info["fbpa_enabled_count"] = len(live_fbpas) - len(disabled_units)
+        info["fbpa_disabled_units"] = disabled_units
+        info["hw_ecc_active"] = bool(dram_en and fbpa_en)
+    except (OSError, ValueError) as e:
+        info["reason"] = str(e)
+    finally:
+        os.close(fd)
+    return info
+
+def query_ecc_snapshot(gpu_idx, did=""):
+    core_fields = (
         "ecc.mode.current,ecc.mode.pending,"
         "ecc.errors.uncorrected.volatile.dram,ecc.errors.uncorrected.volatile.sram,"
-        "ecc.errors.corrected.volatile.dram,ecc.errors.corrected.volatile.sram,"
-        "remapped_rows.uncorrectable,remapped_rows.correctable,remapped_rows.failure"
+        "ecc.errors.corrected.volatile.dram,ecc.errors.corrected.volatile.sram"
     )
+    fields = core_fields + ",remapped_rows.uncorrectable,remapped_rows.correctable,remapped_rows.failure"
     rc, out, err = run_cmd(
         ["nvidia-smi", "-i", str(gpu_idx), "--query-gpu=" + fields, "--format=csv,noheader,nounits"],
         timeout=20,
     )
-    if rc != 0 or not out.strip():
-        return False, {}, (err or out or ("rc=%d" % rc)).strip()
-    cols = [c.strip() for c in out.strip().splitlines()[0].split(",")]
-    if len(cols) < 9:
+    if rc == 0 and out.strip():
+        cols = [c.strip() for c in out.strip().splitlines()[0].split(",")]
+        if len(cols) >= 9:
+            return True, {
+                "ecc_current": cols[0],
+                "ecc_pending": cols[1],
+                "uncorr_dram": cols[2],
+                "uncorr_sram": cols[3],
+                "corr_dram": cols[4],
+                "corr_sram": cols[5],
+                "remapped_uncorr": cols[6],
+                "remapped_corr": cols[7],
+                "remapped_fail": cols[8],
+            }, ""
         return False, {}, "expected 9 ECC columns, got %d" % len(cols)
+    first_err = (err or out or ("rc=%d" % rc)).strip()
+    if not is_invalid_field_err(first_err):
+        return False, {}, first_err
+    rc2, out2, err2 = run_cmd(
+        ["nvidia-smi", "-i", str(gpu_idx), "--query-gpu=" + core_fields, "--format=csv,noheader,nounits"],
+        timeout=20,
+    )
+    if rc2 != 0 or not out2.strip():
+        return False, {}, (err2 or out2 or ("rc=%d" % rc2)).strip()
+    cols2 = [c.strip() for c in out2.strip().splitlines()[0].split(",")]
+    if len(cols2) < 6:
+        return False, {}, "expected 6 core ECC columns, got %d" % len(cols2)
+    q_ok, ru, rco, rf, _q_err = query_remapped_rows_q(gpu_idx, did)
     return True, {
-        "ecc_current": cols[0],
-        "ecc_pending": cols[1],
-        "uncorr_dram": cols[2],
-        "uncorr_sram": cols[3],
-        "corr_dram": cols[4],
-        "corr_sram": cols[5],
-        "remapped_uncorr": cols[6],
-        "remapped_corr": cols[7],
-        "remapped_fail": cols[8],
+        "ecc_current": cols2[0],
+        "ecc_pending": cols2[1],
+        "uncorr_dram": cols2[2],
+        "uncorr_sram": cols2[3],
+        "corr_dram": cols2[4],
+        "corr_sram": cols2[5],
+        "remapped_uncorr": ru if q_ok else "",
+        "remapped_corr": rco if q_ok else "",
+        "remapped_fail": rf if q_ok else "",
+        "query_fallback": "nvidia-smi -q",
     }, ""
 
 report = {
@@ -881,7 +1066,32 @@ if rc_sc != 0:
 
 tmpdir = tempfile.mkdtemp(prefix="cimp-media-")
 os.chmod(tmpdir, 0o700)
-ffmpeg_bin = shutil.which("ffmpeg") or ""
+def _select_ffmpeg_bin(req_codecs):
+    cands = []
+    env_ff = os.environ.get("CIMP_FFMPEG_BIN", "").strip()
+    if env_ff:
+        cands.append(env_ff)
+    path_ff = shutil.which("ffmpeg") or ""
+    if path_ff:
+        cands.append(path_ff)
+    for _c in ("/opt/cimp-tools/ffmpeg", os.path.expanduser("~/.config/cimp/tools/ffmpeg/ffmpeg")):
+        if _c not in cands:
+            cands.append(_c)
+    valid = [c for c in cands if c and os.path.isfile(c) and os.access(c, os.X_OK)]
+    if not valid:
+        return ""
+    if len(valid) == 1:
+        return valid[0]
+    enc_need = {"h264": "libx264", "hevc": "libx265", "vp9": "libvpx-vp9"}
+    need_list = [enc_need[c] for c in (req_codecs or ["h264", "hevc"]) if c in enc_need]
+    for cand in valid:
+        rc_e, out_e, _ = run_cmd([cand, "-hide_banner", "-encoders"], timeout=15)
+        rc_h, out_h, _ = run_cmd([cand, "-hide_banner", "-hwaccels"], timeout=15)
+        if rc_e == 0 and rc_h == 0 and re.search(r"\bcuda\b", out_h or "") and all(re.search(r"\b" + re.escape(n) + r"\b", out_e or "") for n in need_list):
+            return cand
+    return valid[0]
+
+ffmpeg_bin = _select_ffmpeg_bin(codecs_arg)
 ff_env = dict(os.environ)
 if gpu_info.get("uuid"):
     ff_env["CUDA_VISIBLE_DEVICES"] = gpu_info["uuid"]
@@ -967,7 +1177,10 @@ try:
                 )
 
         if not ffmpeg_bin:
-            nvdec_res["errors"].append("ffmpeg not found in PATH (required for bit-exact NVDEC decode)")
+            nvdec_res["errors"].append(
+                "ffmpeg not found in PATH, /opt/cimp-tools/ffmpeg, or ~/.config/cimp/tools/ffmpeg/ffmpeg "
+                "(required for bit-exact NVDEC decode; run `./cimp media fetch-ffmpeg` or install ffmpeg)"
+            )
         else:
             rc_enc, enc_out, _ = run_cmd([ffmpeg_bin, "-hide_banner", "-encoders"], timeout=15)
             avail_enc = enc_out if rc_enc == 0 else ""
@@ -1633,6 +1846,7 @@ try:
 
     # -------------------------------------------------------------- HBM2e ECC sweep test
     if "ecc" in groups_arg:
+        bar0_hw_ecc = probe_bar0_hw_ecc(target_bdf)
         ecc_res = {
             "ok": False,
             "ecc_pre_ok": False,
@@ -1641,21 +1855,27 @@ try:
             "ecc_post_current": "",
             "ecc_pending": "",
             "allow_ecc_disabled": bool(allow_ecc_disabled),
+            "bar0_hw_ecc": bar0_hw_ecc,
             "pre": {},
             "post": {},
             "sweep": None,
             "errors": [],
         }
-        pre_ok, pre_ecc, pre_e_err = query_ecc_snapshot(gpu_info["index"])
+        pre_ok, pre_ecc, pre_e_err = query_ecc_snapshot(gpu_info["index"], target_did)
         ecc_res["ecc_pre_ok"] = bool(pre_ok)
         ecc_res["pre"] = pre_ecc
         pre_mode_l = ""
+        pre_off_allowed = False
         if not pre_ok:
             ecc_res["errors"].append("pre-sweep ECC telemetry failed: %s" % pre_e_err)
         else:
             ecc_res["ecc_current"] = pre_ecc.get("ecc_current", "")
             ecc_res["ecc_pending"] = pre_ecc.get("ecc_pending", "")
             pre_mode_l = ecc_res["ecc_current"].strip().lower()
+            pre_off_allowed = bool(
+                allow_ecc_disabled
+                and (pre_mode_l == "disabled" or (is_cmp_did(target_did) and is_na_telemetry(ecc_res["ecc_current"])))
+            )
             if pre_mode_l == "enabled":
                 for k in ("uncorr_dram", "uncorr_sram"):
                     v_raw = pre_ecc.get(k, "")
@@ -1665,23 +1885,52 @@ try:
                 for k in ("corr_dram", "corr_sram"):
                     if parse_uint_str(pre_ecc.get(k, "")) is None:
                         ecc_res["errors"].append("pre-sweep %s=%r unreadable" % (k, pre_ecc.get(k, "")))
-            elif allow_ecc_disabled and pre_mode_l == "disabled":
+                if bar0_hw_ecc.get("sampled"):
+                    if not bar0_hw_ecc.get("hw_ecc_active") or int(bar0_hw_ecc.get("fbpa_live_count") or 0) < 1:
+                        ecc_res["errors"].append(
+                            "BAR0 HW ECC mismatch while NVML reports Enabled (FEATURE_READOUT=%s DRAM=%s, FBPA_ECC_CTRL=%s MASTER_EN=%s live=%s/%s)"
+                            % (
+                                bar0_hw_ecc.get("feature_readout"),
+                                bar0_hw_ecc.get("ecc_dram_enabled"),
+                                bar0_hw_ecc.get("fbpa_ecc_ctrl"),
+                                bar0_hw_ecc.get("fbpa_master_en"),
+                                bar0_hw_ecc.get("fbpa_enabled_count"),
+                                bar0_hw_ecc.get("fbpa_live_count"),
+                            )
+                        )
+                elif is_cmp_did(target_did):
+                    ecc_res["errors"].append(
+                        "BAR0 HW ECC verification unavailable on CMP %s while NVML reports Enabled (%s)"
+                        % (target_did, bar0_hw_ecc.get("reason") or "unsampled")
+                    )
+            elif pre_off_allowed:
                 for k in ("uncorr_dram", "uncorr_sram"):
                     v_raw = pre_ecc.get(k, "")
                     v_i = parse_uint_str(v_raw)
                     if is_negative_int_str(v_raw) or (v_i is not None and v_i != 0):
                         ecc_res["errors"].append("pre-sweep %s=%r (expected 0)" % (k, v_raw))
             else:
+                bar0_note = ""
+                if bar0_hw_ecc.get("sampled"):
+                    bar0_note = " [BAR0 DRAM_ECC=%d FBPA_EN=%d]" % (
+                        1 if bar0_hw_ecc.get("ecc_dram_enabled") else 0,
+                        1 if bar0_hw_ecc.get("fbpa_master_en") else 0,
+                    )
                 hint_cmp = (
-                    " (on 0x20c2 CMP VBIOS, HW ECC activates after InfoROM EEN patch / nvidia-smi -e 1 + cold reboot, or after A100 VBIOS flash)"
-                    if target_did == "0x20c2" else ""
+                    " (on %s CMP firmware, HW ECC is off on stock fuses%s; use --groups media to test NVDEC/NVJPG/OFA only, "
+                    "pass --allow-ecc-disabled for a non-ECC HBM2e sweep, or enable HW ECC via col_ecc + A100 VBIOS/InfoROM)"
+                    % (target_did, bar0_note)
+                    if is_cmp_did(target_did) else bar0_note
                 )
                 ecc_res["errors"].append(
                     "pre-sweep HW ECC mode is %r, expected %s%s"
                     % (ecc_res["ecc_current"] or "unknown", "Enabled or Disabled" if allow_ecc_disabled else "Enabled", hint_cmp)
                 )
-            if not is_healthy_remapped_fail(pre_ecc.get("remapped_fail")):
-                ecc_res["errors"].append("pre-sweep remapped_rows.failure=%r (expected No/0)" % pre_ecc.get("remapped_fail"))
+            if not is_healthy_remapped_fail(pre_ecc.get("remapped_fail"), target_did):
+                ecc_res["errors"].append(
+                    "pre-sweep remapped_rows.failure=%r (expected %s)"
+                    % (pre_ecc.get("remapped_fail"), "No/0 or N/A on CMP" if is_cmp_did(target_did) else "No/0")
+                )
 
         # Allocate HBM2e slab and run multi-pattern write + distinct-sentinel DtoD copy + host word verify
         free_b = ctypes.c_size_t(0)
@@ -1760,7 +2009,7 @@ try:
                 finally:
                     cu.cuMemFree_v2(dptr.value)
 
-        post_ok, post_ecc, post_e_err = query_ecc_snapshot(gpu_info["index"])
+        post_ok, post_ecc, post_e_err = query_ecc_snapshot(gpu_info["index"], target_did)
         ecc_res["ecc_post_ok"] = bool(post_ok)
         ecc_res["post"] = post_ecc
         post_mode_l = ""
@@ -1786,7 +2035,7 @@ try:
                         ecc_res["errors"].append("new corrected ECC errors during sweep: %s %d -> %d" % (k, v1, v2))
                     elif v2 < v1:
                         ecc_res["errors"].append("ECC counter %s decreased during sweep (%d -> %d)" % (k, v1, v2))
-            elif allow_ecc_disabled and post_mode_l == "disabled":
+            elif allow_ecc_disabled and (post_mode_l == "disabled" or (is_cmp_did(target_did) and is_na_telemetry(ecc_res["ecc_post_current"]))):
                 for k in ("uncorr_dram", "uncorr_sram"):
                     v_raw = post_ecc.get(k, "")
                     v_i = parse_uint_str(v_raw)
@@ -1802,10 +2051,17 @@ try:
                         ecc_res["errors"].append("ECC counter %s decreased during sweep (%d -> %d)" % (k, v1, v2))
                     elif k == "remapped_uncorr" and v2 > v1:
                         ecc_res["errors"].append("new uncorrectable remapped rows during sweep: %d -> %d" % (v1, v2))
-            if not is_healthy_remapped_fail(post_ecc.get("remapped_fail")):
-                ecc_res["errors"].append("post-sweep remapped_rows.failure=%r (expected No/0)" % post_ecc.get("remapped_fail"))
+            if not is_healthy_remapped_fail(post_ecc.get("remapped_fail"), target_did):
+                ecc_res["errors"].append(
+                    "post-sweep remapped_rows.failure=%r (expected %s)"
+                    % (post_ecc.get("remapped_fail"), "No/0 or N/A on CMP" if is_cmp_did(target_did) else "No/0")
+                )
 
-        mode_ok = (pre_mode_l == "enabled" and post_mode_l == "enabled") or (allow_ecc_disabled and pre_mode_l == "disabled" and post_mode_l == "disabled")
+        post_off_allowed = bool(
+            allow_ecc_disabled
+            and (post_mode_l == "disabled" or (is_cmp_did(target_did) and is_na_telemetry(ecc_res["ecc_post_current"])))
+        )
+        mode_ok = (pre_mode_l == "enabled" and post_mode_l == "enabled") or (pre_off_allowed and post_off_allowed and pre_mode_l == post_mode_l)
         ecc_res["ok"] = (
             ecc_res["ecc_pre_ok"]
             and ecc_res["ecc_post_ok"]
@@ -1827,17 +2083,38 @@ try:
         if new_xids:
             report["errors"].append("detected %d new NVRM Xid(s) during test" % len(new_xids))
 
+    ph_core_fields = "pci.bus_id,temperature.gpu,ecc.mode.current,ecc.errors.uncorrected.volatile.dram,ecc.errors.uncorrected.volatile.sram"
     rc_p, out_p, err_p = run_cmd(
         ["nvidia-smi", "-i", str(gpu_info["index"]),
-         "--query-gpu=pci.bus_id,temperature.gpu,ecc.mode.current,ecc.errors.uncorrected.volatile.dram,ecc.errors.uncorrected.volatile.sram,remapped_rows.failure",
+         "--query-gpu=" + ph_core_fields + ",remapped_rows.failure",
          "--format=csv,noheader,nounits"],
         timeout=20,
     )
+    ph_fallback_q = False
+    pcols = []
+    if rc_p == 0 and out_p.strip():
+        pcols = [c.strip() for c in out_p.strip().splitlines()[0].split(",")]
+    else:
+        first_ph_err = (err_p or out_p or "rc=%d" % rc_p).strip()
+        if is_invalid_field_err(first_ph_err):
+            rc_p2, out_p2, err_p2 = run_cmd(
+                ["nvidia-smi", "-i", str(gpu_info["index"]),
+                 "--query-gpu=" + ph_core_fields,
+                 "--format=csv,noheader,nounits"],
+                timeout=20,
+            )
+            if rc_p2 == 0 and out_p2.strip():
+                pcols = [c.strip() for c in out_p2.strip().splitlines()[0].split(",")]
+                q_ok_p, _ru_p, _rco_p, rf_p, _q_err_p = query_remapped_rows_q(gpu_info["index"], target_did)
+                pcols.append(rf_p if q_ok_p else "")
+                ph_fallback_q = True
+                rc_p, out_p, err_p = rc_p2, out_p2, err_p2
+            else:
+                rc_p, out_p, err_p = rc_p2, out_p2, err_p2
     if rc_p != 0 or not out_p.strip():
         report["post_health"] = {"ok": False, "error": (err_p or out_p or "rc=%d" % rc_p).strip()}
         report["errors"].append("post-test nvidia-smi health check failed")
     else:
-        pcols = [c.strip() for c in out_p.strip().splitlines()[0].split(",")]
         p_bdf = norm_bdf(pcols[0]) if len(pcols) >= 1 else ""
         p_ecc = pcols[2] if len(pcols) >= 3 else ""
         p_ud = pcols[3] if len(pcols) >= 4 else ""
@@ -1849,7 +2126,8 @@ try:
         if p_bdf != target_bdf:
             ph_errs.append("post-test nvidia-smi BDF mismatch (%s != %s)" % (p_bdf, target_bdf))
         p_ecc_l = p_ecc.strip().lower()
-        if p_ecc_l not in ("enabled", "disabled"):
+        p_ecc_na_ok = bool(is_cmp_did(target_did) and is_na_telemetry(p_ecc))
+        if p_ecc_l not in ("enabled", "disabled") and not p_ecc_na_ok:
             ph_errs.append("post-test ecc.mode.current=%r invalid (expected Enabled or Disabled)" % p_ecc)
         ud_i = parse_uint_str(p_ud)
         us_i = parse_uint_str(p_us)
@@ -1862,13 +2140,13 @@ try:
                 ph_errs.append("post-test ecc_uncorr_dram=%r unreadable while ECC Enabled" % p_ud)
             if us_i is None:
                 ph_errs.append("post-test ecc_uncorr_sram=%r unreadable while ECC Enabled" % p_us)
-            if not is_healthy_remapped_fail(p_rf):
+            if not is_healthy_remapped_fail(p_rf, target_did):
                 ph_errs.append("post-test remapped_rows.failure=%r" % p_rf)
         elif p_rf and str(p_rf).strip().lower() in ("yes", "1", "true"):
             ph_errs.append("post-test remapped_rows.failure=%r" % p_rf)
         if "ecc" in groups_arg and report.get("ecc"):
             exp_ecc_m = str(report["ecc"].get("ecc_post_current") or "").strip().lower()
-            if exp_ecc_m in ("enabled", "disabled") and p_ecc_l != exp_ecc_m:
+            if (exp_ecc_m in ("enabled", "disabled") or (is_cmp_did(target_did) and is_na_telemetry(exp_ecc_m))) and p_ecc_l != exp_ecc_m:
                 ph_errs.append("post-test ecc.mode.current=%r != sweep mode %r" % (p_ecc, exp_ecc_m))
         report["post_health"] = {
             "ok": (len(ph_errs) == 0),
@@ -1878,6 +2156,7 @@ try:
             "ecc_uncorr_dram_post": p_ud,
             "ecc_uncorr_sram_post": p_us,
             "remapped_fail_post": p_rf,
+            "query_fallback": "nvidia-smi -q" if ph_fallback_q else "",
             "error": "; ".join(ph_errs),
         }
         for pe in ph_errs:
@@ -2099,7 +2378,7 @@ if pre_ok:
     except OSError:
         pre_ok = False
 def _read_x():
-    for cmd in (["dmesg", "--time-format", "iso"], ["dmesg"]):
+    for cmd in (["dmesg"], ["dmesg", "--time-format", "iso"]):
         try:
             p = subprocess.run(cmd, capture_output=True, text=True, timeout=15)
             if p.returncode == 0:
@@ -2404,7 +2683,7 @@ import subprocess, sys
 out_path = sys.argv[1]
 ok = False
 lines = []
-for cmd in (["dmesg", "--time-format", "iso"], ["dmesg"]):
+for cmd in (["dmesg"], ["dmesg", "--time-format", "iso"]):
     try:
         p = subprocess.run(cmd, capture_output=True, text=True, timeout=15)
         if p.returncode == 0:
@@ -2545,8 +2824,21 @@ def _is_finite_num(v) -> bool:
     return isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(float(v))
 
 
-def _is_healthy_remapped_fail(val) -> bool:
-    return str(val or "").strip().lower() in ("no", "0")
+def _is_na_telemetry(val) -> bool:
+    return str(val or "").strip().lower() in ("n/a", "[n/a]", "not supported", "[not supported]")
+
+
+def _is_cmp_did(did: str) -> bool:
+    return str(did or "").strip().lower() in CMP_FIRMWARE_DIDS
+
+
+def _is_healthy_remapped_fail(val, pci_did: str = "") -> bool:
+    s = str(val or "").strip().lower()
+    if s in ("no", "0"):
+        return True
+    if _is_cmp_did(pci_did) and _is_na_telemetry(val):
+        return True
+    return False
 
 
 def _parse_uint_str(val) -> int | None:
@@ -2672,7 +2964,8 @@ def evaluate_media_test_report(
         if not ph_bdf or (got_bdf and ph_bdf != got_bdf):
             errs.append("post_health.bdf=%r != gpu.bdf=%r" % (ph_bdf, got_bdf))
         ph_ecc = str(ph.get("ecc_current") or "").strip().lower()
-        if ph_ecc not in ("enabled", "disabled"):
+        ph_ecc_na_ok = bool(_is_cmp_did(got_did) and _is_na_telemetry(ph.get("ecc_current")))
+        if ph_ecc not in ("enabled", "disabled") and not ph_ecc_na_ok:
             errs.append("post_health.ecc_current=%r invalid (expected Enabled or Disabled)" % (ph.get("ecc_current"),))
         ud_raw = ph.get("ecc_uncorr_dram_post") if "ecc_uncorr_dram_post" in ph else ph.get("ecc_uncorr_dram")
         us_raw = ph.get("ecc_uncorr_sram_post") if "ecc_uncorr_sram_post" in ph else ph.get("ecc_uncorr_sram")
@@ -2688,8 +2981,11 @@ def evaluate_media_test_report(
                 errs.append("post_health.ecc_uncorr_dram_post=%r unreadable while ECC Enabled" % (ud_raw,))
             if us_i is None:
                 errs.append("post_health.ecc_uncorr_sram_post=%r unreadable while ECC Enabled" % (us_raw,))
-            if not _is_healthy_remapped_fail(rf_raw):
-                errs.append("post_health.remapped_fail_post=%r (expected No/0)" % (rf_raw,))
+            if not _is_healthy_remapped_fail(rf_raw, got_did):
+                errs.append(
+                    "post_health.remapped_fail_post=%r (expected %s)"
+                    % (rf_raw, "No/0 or N/A on CMP" if _is_cmp_did(got_did) else "No/0")
+                )
         elif str(rf_raw or "").strip().lower() in ("yes", "1", "true"):
             errs.append("post_health.remapped_fail_post=%r" % (rf_raw,))
 
@@ -2825,15 +3121,63 @@ def evaluate_media_test_report(
                 errs.append("ecc: ecc_current (%r) disagrees with pre.ecc_current (%r)" % (ec.get("ecc_current"), pre_d.get("ecc_current")))
             if top_post_mode and post_mode and top_post_mode != post_mode:
                 errs.append("ecc: ecc_post_current (%r) disagrees with post.ecc_current (%r)" % (ec.get("ecc_post_current"), post_d.get("ecc_current")))
+            pre_cmp_na = bool(_is_cmp_did(got_did) and _is_na_telemetry(pre_d.get("ecc_current")))
+            post_cmp_na = bool(_is_cmp_did(got_did) and _is_na_telemetry(post_d.get("ecc_current")))
             if pre_mode == "enabled" and post_mode == "enabled":
                 exp_final_ecc = "enabled"
-            elif allow_ecc_disabled and pre_mode == "disabled" and post_mode == "disabled":
-                exp_final_ecc = "disabled"
+                b0_ecc = ec.get("bar0_hw_ecc")
+                if isinstance(b0_ecc, dict) and b0_ecc.get("sampled") is True:
+                    fbpa_live = b0_ecc.get("fbpa_live_count")
+                    fbpa_en_cnt = b0_ecc.get("fbpa_enabled_count")
+                    fbpa_dis_u = b0_ecc.get("fbpa_disabled_units")
+                    fbpa_counts_ok = True
+                    if fbpa_live is not None:
+                        if isinstance(fbpa_live, bool) or not isinstance(fbpa_live, int) or fbpa_live < 1:
+                            fbpa_counts_ok = False
+                    if fbpa_en_cnt is not None:
+                        if isinstance(fbpa_en_cnt, bool) or not isinstance(fbpa_en_cnt, int) or (fbpa_live is not None and fbpa_en_cnt != fbpa_live):
+                            fbpa_counts_ok = False
+                    if fbpa_dis_u is not None:
+                        if not isinstance(fbpa_dis_u, list) or len(fbpa_dis_u) > 0:
+                            fbpa_counts_ok = False
+                    if (
+                        b0_ecc.get("ecc_dram_enabled") is not True
+                        or b0_ecc.get("fbpa_master_en") is not True
+                        or b0_ecc.get("hw_ecc_active") is not True
+                        or not fbpa_counts_ok
+                    ):
+                        errs.append(
+                            "ecc: BAR0 HW ECC mismatch while NVML reports Enabled (FEATURE_READOUT=%r DRAM=%r, FBPA_ECC_CTRL=%r MASTER_EN=%r, live=%r/%r)"
+                            % (
+                                b0_ecc.get("feature_readout"),
+                                b0_ecc.get("ecc_dram_enabled"),
+                                b0_ecc.get("fbpa_ecc_ctrl"),
+                                b0_ecc.get("fbpa_master_en"),
+                                fbpa_en_cnt,
+                                fbpa_live,
+                            )
+                        )
+                elif _is_cmp_did(got_did):
+                    b0_why = (b0_ecc.get("reason") if isinstance(b0_ecc, dict) else "bar0_hw_ecc_missing") or "unsampled"
+                    errs.append(
+                        "ecc: BAR0 HW ECC verification required on CMP %s while NVML reports Enabled (%s)"
+                        % (got_did, b0_why)
+                    )
+            elif allow_ecc_disabled and (
+                (pre_mode == "disabled" and post_mode == "disabled")
+                or (pre_cmp_na and post_cmp_na and pre_mode == post_mode)
+            ):
+                exp_final_ecc = post_mode
             else:
                 exp_final_ecc = ""
                 errs.append(
                     "ecc: invalid ECC mode pre=%r post=%r (expected %s)"
-                    % (pre_mode or "missing", post_mode or "missing", "enabled/enabled or disabled/disabled" if allow_ecc_disabled else "enabled/enabled")
+                    % (
+                        pre_mode or "missing",
+                        post_mode or "missing",
+                        "enabled/enabled or disabled/disabled" + (" (or N/A on CMP)" if _is_cmp_did(got_did) else "")
+                        if allow_ecc_disabled else "enabled/enabled",
+                    )
                 )
             if exp_final_ecc and isinstance(ph, dict) and ph_ecc != exp_final_ecc:
                 errs.append(
@@ -2904,10 +3248,16 @@ def evaluate_media_test_report(
                         errs.append("ecc: %s decreased during sweep (%d -> %d)" % (k, v1, v2))
                     elif k == "remapped_uncorr" and v2 > v1:
                         errs.append("ecc: %s increased during sweep (%d -> %d)" % (k, v1, v2))
-            if not _is_healthy_remapped_fail(pre_d.get("remapped_fail")):
-                errs.append("ecc: pre.remapped_fail=%r (expected No/0)" % (pre_d.get("remapped_fail"),))
-            if not _is_healthy_remapped_fail(post_d.get("remapped_fail")):
-                errs.append("ecc: post.remapped_fail=%r (expected No/0)" % (post_d.get("remapped_fail"),))
+            if not _is_healthy_remapped_fail(pre_d.get("remapped_fail"), got_did):
+                errs.append(
+                    "ecc: pre.remapped_fail=%r (expected %s)"
+                    % (pre_d.get("remapped_fail"), "No/0 or N/A on CMP" if _is_cmp_did(got_did) else "No/0")
+                )
+            if not _is_healthy_remapped_fail(post_d.get("remapped_fail"), got_did):
+                errs.append(
+                    "ecc: post.remapped_fail=%r (expected %s)"
+                    % (post_d.get("remapped_fail"), "No/0 or N/A on CMP" if _is_cmp_did(got_did) else "No/0")
+                )
             if ec.get("ok") is not True:
                 errs.append("ecc: overall ecc.ok is not True")
 
@@ -2992,6 +3342,430 @@ def _run_ssh_host(host: str, remote_cmd: str, timeout: int = 240) -> tuple[int, 
         return p.returncode, p.stdout, p.stderr
     except (OSError, subprocess.SubprocessError) as e:
         return -1, "", str(e)
+
+
+
+# ------------------------------------------------------------------ automatic static ffmpeg fetch & remote staging
+
+def default_ffmpeg_cache_dir() -> Path:
+    """Return the controller-side cache directory for the verified static ffmpeg binary."""
+    env_dir = os.environ.get("CIMP_FFMPEG_CACHE_DIR", "").strip()
+    if env_dir:
+        return Path(os.path.abspath(os.path.expanduser(env_dir)))
+    return Path(os.path.abspath(os.path.expanduser("~/.config/cimp/tools/ffmpeg")))
+
+
+def find_local_ffmpeg(cache_dir: str | Path | None = None) -> str:
+    """Find an executable ffmpeg binary on this machine (env, PATH, /opt/cimp-tools, or CiMP cache)."""
+    env_ff = os.environ.get("CIMP_FFMPEG_BIN", "").strip()
+    if env_ff and os.path.isfile(env_ff) and os.access(env_ff, os.X_OK):
+        return env_ff
+    path_ff = shutil.which("ffmpeg") or ""
+    if path_ff:
+        return path_ff
+    cdir = Path(cache_dir) if cache_dir is not None else default_ffmpeg_cache_dir()
+    for cand in ("/opt/cimp-tools/ffmpeg", str(cdir / "ffmpeg")):
+        if os.path.isfile(cand) and os.access(cand, os.X_OK):
+            return cand
+    return ""
+
+
+def _validate_download_url(url: str, *, allow_file: bool = False) -> str:
+    s = str(url or "").strip()
+    if not s:
+        raise ValueError("empty download URL")
+    parsed = urllib.parse.urlparse(s)
+    scheme = (parsed.scheme or "").lower()
+    if scheme == "https":
+        if not parsed.netloc:
+            raise ValueError("invalid HTTPS URL: %r" % (s,))
+        return s
+    if allow_file and scheme == "file":
+        return s
+    raise ValueError("REFUSED: only https:// URLs are allowed for automatic ffmpeg download (got %r)" % (s,))
+
+
+def parse_checksums_sha256(text: str, filename: str) -> str:
+    """Extract the 64-hex lowercase SHA-256 digest matching exact filename from a checksums.sha256 manifest."""
+    want = os.path.basename(str(filename or "").strip())
+    if not want:
+        raise ValueError("empty archive filename for checksum lookup")
+    for raw_ln in (text or "").splitlines():
+        ln = raw_ln.strip()
+        if not ln or ln.startswith("#"):
+            continue
+        parts = ln.split(None, 1)
+        if len(parts) != 2:
+            continue
+        digest, name = parts[0].strip().lower(), parts[1].strip().lstrip("*")
+        if os.path.basename(name) == want:
+            if not re.fullmatch(r"[0-9a-f]{64}", digest):
+                raise ValueError("malformed SHA-256 digest %r for %s" % (digest, want))
+            return digest
+    raise ValueError("SHA-256 entry for %r not found in checksums manifest" % (want,))
+
+
+def select_latest_btbn_archive(text: str) -> tuple[str, str]:
+    """Select the newest static Linux x86_64 GPL ffmpeg archive (name, sha256) from a BtbN checksums.sha256 manifest."""
+    release_cands: list[tuple[tuple[int, int], str, str]] = []
+    master_cand: tuple[str, str] | None = None
+    for raw_ln in (text or "").splitlines():
+        ln = raw_ln.strip()
+        if not ln or ln.startswith("#"):
+            continue
+        parts = ln.split(None, 1)
+        if len(parts) != 2:
+            continue
+        digest, name = parts[0].strip().lower(), os.path.basename(parts[1].strip().lstrip("*"))
+        if not re.fullmatch(r"[0-9a-f]{64}", digest):
+            continue
+        m = re.fullmatch(r"ffmpeg-n(\d+)\.(\d+)-latest-linux64-gpl-\d+\.\d+\.tar\.xz", name)
+        if m:
+            release_cands.append(((int(m.group(1)), int(m.group(2))), name, digest))
+        elif name == "ffmpeg-master-latest-linux64-gpl.tar.xz":
+            master_cand = (name, digest)
+    if release_cands:
+        release_cands.sort(key=lambda item: item[0])
+        _ver, best_name, best_sha = release_cands[-1]
+        return best_name, best_sha
+    if master_cand is not None:
+        return master_cand
+    raise ValueError("no static Linux x86_64 GPL ffmpeg archive found in checksums manifest")
+
+
+def _download_bounded(url: str, dest_path: Path, *, max_bytes: int, timeout: int = 180) -> int:
+    req = urllib.request.Request(url, headers={"User-Agent": "cimp-media/2.2"})
+    total = 0
+    with urllib.request.urlopen(req, timeout=timeout) as resp, open(dest_path, "wb") as out_fh:
+        while True:
+            chunk = resp.read(1 << 20)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > max_bytes:
+                raise ValueError("download exceeded maximum allowed size (%d bytes)" % max_bytes)
+            out_fh.write(chunk)
+    return total
+
+
+def extract_ffmpeg_from_archive(
+    archive_path: str | Path,
+    dest_dir: str | Path | None = None,
+    *,
+    expected_archive_sha256: str = "",
+    archive_url: str = "",
+) -> dict:
+    """Verify archive SHA-256, safely extract bin/ffmpeg only, verify ELF header, and install atomically."""
+    arch = Path(os.path.abspath(os.path.expanduser(str(archive_path))))
+    if not arch.is_file():
+        raise ValueError("ffmpeg archive not found: %s" % arch)
+    want_sha = str(expected_archive_sha256 or "").strip().lower()
+    if not re.fullmatch(r"[0-9a-f]{64}", want_sha):
+        raise ValueError("REFUSED: valid 64-hex expected_archive_sha256 is required before extracting ffmpeg")
+    got_arch_sha = ca.sha256_file(str(arch)).lower()
+    if got_arch_sha != want_sha:
+        raise ValueError(
+            "REFUSED: ffmpeg archive SHA-256 mismatch (got %s, expected %s)" % (got_arch_sha, want_sha)
+        )
+
+    cdir = Path(os.path.abspath(os.path.expanduser(str(dest_dir)))) if dest_dir is not None else default_ffmpeg_cache_dir()
+    cdir.mkdir(parents=True, exist_ok=True)
+
+    target_bin = cdir / "ffmpeg"
+    tmp_fd, tmp_name = tempfile.mkstemp(prefix=".ffmpeg.tmp.", dir=str(cdir))
+    os.close(tmp_fd)
+    tmp_p = Path(tmp_name)
+    try:
+        matched_member = None
+        with tarfile.open(str(arch), mode="r:xz") as tf:
+            for mem in tf.getmembers():
+                nm = mem.name.replace("\\", "/")
+                if nm.startswith("/") or ".." in Path(nm).parts:
+                    raise ValueError("REFUSED: unsafe tar member path %r in ffmpeg archive" % (mem.name,))
+                parts = [pt for pt in Path(nm).parts if pt not in ("", ".")]
+                is_bin = (
+                    (len(parts) >= 2 and parts[-2] == "bin" and parts[-1] == "ffmpeg")
+                    or (len(parts) == 1 and parts[0] == "ffmpeg")
+                )
+                if not is_bin:
+                    continue
+                if not mem.isreg():
+                    raise ValueError("REFUSED: ffmpeg member %r is not a regular file" % (mem.name,))
+                if mem.size < 1024 or mem.size > FFMPEG_MAX_BINARY_BYTES:
+                    raise ValueError("REFUSED: ffmpeg binary size %d out of allowed bounds" % mem.size)
+                if matched_member is not None:
+                    raise ValueError("REFUSED: multiple ffmpeg binaries found in archive")
+                matched_member = mem
+            if matched_member is None:
+                raise ValueError("REFUSED: bin/ffmpeg not found in archive")
+            src_fh = tf.extractfile(matched_member)
+            if src_fh is None:
+                raise ValueError("REFUSED: failed to read bin/ffmpeg from archive")
+            h = hashlib.sha256()
+            written = 0
+            first4 = b""
+            with open(tmp_p, "wb") as out_fh:
+                while True:
+                    buf = src_fh.read(1 << 20)
+                    if not buf:
+                        break
+                    if len(first4) < 4:
+                        first4 += buf[: 4 - len(first4)]
+                    written += len(buf)
+                    if written > FFMPEG_MAX_BINARY_BYTES:
+                        raise ValueError("REFUSED: extracted ffmpeg binary exceeded max size")
+                    h.update(buf)
+                    out_fh.write(buf)
+            if first4 != b"\x7fELF":
+                raise ValueError("REFUSED: extracted ffmpeg is not an ELF binary")
+        os.chmod(tmp_p, 0o755)
+        os.replace(tmp_p, target_bin)
+        bin_sha = h.hexdigest().lower()
+        ver_line = ""
+        if platform.system().lower() == "linux" and platform.machine().lower() in ("x86_64", "amd64"):
+            try:
+                pv = subprocess.run([str(target_bin), "-hide_banner", "-version"], capture_output=True, text=True, timeout=15)
+                if pv.returncode == 0 and pv.stdout.strip():
+                    ver_line = pv.stdout.strip().splitlines()[0]
+            except (OSError, subprocess.SubprocessError):
+                pass
+        meta = {
+            "path": str(target_bin),
+            "sha256": bin_sha,
+            "size": written,
+            "archive_sha256": got_arch_sha,
+            "source_url": archive_url,
+            "version": ver_line,
+            "fetched_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        }
+        meta_fd, meta_tmp = tempfile.mkstemp(prefix=".ffmpeg.meta.", dir=str(cdir))
+        try:
+            with os.fdopen(meta_fd, "w", encoding="utf-8") as mfh:
+                json.dump(meta, mfh, indent=2, sort_keys=True)
+                mfh.write("\n")
+            os.chmod(meta_tmp, 0o644)
+            os.replace(meta_tmp, cdir / "ffmpeg.json")
+        except OSError:
+            try:
+                os.unlink(meta_tmp)
+            except OSError:
+                pass
+        return meta
+    except Exception:
+        try:
+            tmp_p.unlink()
+        except OSError:
+            pass
+        raise
+
+
+def ensure_ffmpeg(
+    *,
+    cache_dir: str | Path | None = None,
+    url: str = "",
+    checksums_url: str = "",
+    expected_sha256: str = "",
+    force: bool = False,
+    timeout: int = 180,
+    log=None,
+) -> dict:
+    """Return a verified local static ffmpeg binary, downloading and SHA-256-verifying it if needed."""
+    _log = log or (lambda _m: None)
+    cdir = Path(os.path.abspath(os.path.expanduser(str(cache_dir)))) if cache_dir is not None else default_ffmpeg_cache_dir()
+    cached_bin = cdir / "ffmpeg"
+    if not force and cached_bin.is_file() and os.access(str(cached_bin), os.X_OK):
+        meta_p = cdir / "ffmpeg.json"
+        meta = {}
+        if meta_p.is_file():
+            try:
+                meta = json.loads(meta_p.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                meta = {}
+        return {
+            "path": str(cached_bin),
+            "sha256": meta.get("sha256") or ca.sha256_file(str(cached_bin)).lower(),
+            "size": cached_bin.stat().st_size,
+            "cached": True,
+            "source_url": meta.get("source_url", ""),
+            "version": meta.get("version", ""),
+        }
+
+    custom_url = (url or os.environ.get("CIMP_FFMPEG_URL", "")).strip()
+    want_sha = (expected_sha256 or os.environ.get("CIMP_FFMPEG_SHA256", "")).strip().lower()
+    cdir.mkdir(parents=True, exist_ok=True)
+
+    if not custom_url:
+        cs_url = (checksums_url or os.environ.get("CIMP_FFMPEG_CHECKSUMS_URL", "") or FFMPEG_DEFAULT_CHECKSUMS_URL).strip()
+        _validate_download_url(cs_url, allow_file=cs_url.lower().startswith("file://"))
+        _log("Fetching ffmpeg manifest from %s..." % cs_url)
+        req_cs = urllib.request.Request(cs_url, headers={"User-Agent": "cimp-media/2.2"})
+        with urllib.request.urlopen(req_cs, timeout=min(timeout, 60)) as resp_cs:
+            cs_bytes = resp_cs.read(512 * 1024)
+        arch_name, manifest_sha = select_latest_btbn_archive(cs_bytes.decode("utf-8", errors="replace"))
+        dl_url = cs_url.rsplit("/", 1)[0] + "/" + arch_name
+        _validate_download_url(dl_url, allow_file=dl_url.lower().startswith("file://"))
+        if not want_sha:
+            want_sha = manifest_sha
+    else:
+        dl_url = custom_url
+        _validate_download_url(dl_url, allow_file=dl_url.lower().startswith("file://"))
+        arch_name = os.path.basename(urllib.parse.urlparse(dl_url).path)
+        if not arch_name:
+            raise ValueError("cannot determine archive filename from URL: %r" % (dl_url,))
+        if not want_sha:
+            cs_url = (checksums_url or os.environ.get("CIMP_FFMPEG_CHECKSUMS_URL", "")).strip()
+            if not cs_url:
+                cs_url = dl_url.rsplit("/", 1)[0] + "/checksums.sha256"
+            _validate_download_url(cs_url, allow_file=cs_url.lower().startswith("file://"))
+            _log("Fetching ffmpeg manifest from %s..." % cs_url)
+            req_cs = urllib.request.Request(cs_url, headers={"User-Agent": "cimp-media/2.2"})
+            with urllib.request.urlopen(req_cs, timeout=min(timeout, 60)) as resp_cs:
+                cs_bytes = resp_cs.read(512 * 1024)
+            want_sha = parse_checksums_sha256(cs_bytes.decode("utf-8", errors="replace"), arch_name)
+
+    fd_a, tmp_arch_s = tempfile.mkstemp(prefix=".ffmpeg-arch.", suffix=".tar.xz", dir=str(cdir))
+    os.close(fd_a)
+    tmp_arch = Path(tmp_arch_s)
+    try:
+        _log("Downloading static CUDA-capable ffmpeg (%s)..." % arch_name)
+        _download_bounded(dl_url, tmp_arch, max_bytes=FFMPEG_MAX_ARCHIVE_BYTES, timeout=timeout)
+        _log("Verifying SHA-256 and extracting static ffmpeg binary...")
+        res = extract_ffmpeg_from_archive(
+            tmp_arch,
+            dest_dir=cdir,
+            expected_archive_sha256=want_sha,
+            archive_url=dl_url,
+        )
+        res["cached"] = False
+        _log("Cached verified static ffmpeg at %s (%s MiB)" % (res["path"], round(res["size"] / (1024 * 1024), 1)))
+        return res
+    finally:
+        try:
+            tmp_arch.unlink()
+        except OSError:
+            pass
+
+
+def _stage_ffmpeg_ssh_cmd(ssh_prefix: list[str], env: dict | None, local_bin: str | Path, *, log=None) -> tuple[bool, str, str]:
+    """Push a verified x86_64 static ffmpeg binary over SSH to /opt/cimp-tools/ffmpeg (or ~/.config/cimp/tools/ffmpeg/ffmpeg)."""
+    _log = log or (lambda _m: None)
+    lp = Path(str(local_bin))
+    if not lp.is_file():
+        return False, "", "local ffmpeg binary not found: %s" % lp
+    want_sha = ca.sha256_file(str(lp)).lower()
+    remote_sh = (
+        "set -euo pipefail; "
+        "OS=$(uname -s); ARCH=$(uname -m); "
+        "if [ \"$OS\" != Linux ] || [ \"$ARCH\" != x86_64 ]; then "
+        "  echo \"UNSUPPORTED_PLATFORM:$OS/$ARCH\" >&2; exit 2; "
+        "fi; "
+        "if [ -w /opt ] || ([ -d /opt/cimp-tools ] && [ -w /opt/cimp-tools ]); then "
+        "  DEST_DIR=/opt/cimp-tools; "
+        "else "
+        "  DEST_DIR=\"$HOME/.config/cimp/tools/ffmpeg\"; "
+        "fi; "
+        "mkdir -p \"$DEST_DIR\"; "
+        "TMP=$(mktemp \"$DEST_DIR/.ffmpeg.stage.XXXXXX\"); "
+        "trap 'rm -f \"$TMP\"' ERR EXIT; "
+        "cat > \"$TMP\"; "
+        "GOT=$(sha256sum \"$TMP\" | awk '{print $1}'); "
+        "if [ \"$GOT\" != %s ]; then "
+        "  echo \"SHA_MISMATCH:$GOT\" >&2; exit 3; "
+        "fi; "
+        "chmod 755 \"$TMP\"; "
+        "mv -f \"$TMP\" \"$DEST_DIR/ffmpeg\"; "
+        "trap - ERR EXIT; "
+        "printf '%%s\\n' \"$DEST_DIR/ffmpeg\""
+    ) % shlex.quote(want_sha)
+    _log("Staging verified static ffmpeg to remote target (%s MiB)..." % round(lp.stat().st_size / (1024 * 1024), 1))
+    try:
+        with open(lp, "rb") as fh:
+            p = subprocess.run(
+                ssh_prefix + [remote_sh],
+                env=env,
+                stdin=fh,
+                capture_output=True,
+                timeout=240,
+            )
+    except (OSError, subprocess.SubprocessError) as e:
+        return False, "", "ffmpeg SSH staging failed: %s" % e
+    out_s = (p.stdout or b"").decode("utf-8", errors="replace").strip()
+    err_s = (p.stderr or b"").decode("utf-8", errors="replace").strip()
+    if p.returncode != 0 or not out_s:
+        return False, "", err_s or out_s or ("rc=%d" % p.returncode)
+    remote_path = out_s.splitlines()[-1].strip()
+    _log("Staged static ffmpeg at %s (sha256=%s...)" % (remote_path, want_sha[:12]))
+    return True, remote_path, ""
+
+
+def stage_ffmpeg_to_bench(batch_b: list[str], env_b: dict, local_bin: str | Path, *, log=None) -> tuple[bool, str, str]:
+    return _stage_ffmpeg_ssh_cmd(["ssh"] + list(batch_b) + ["cimp-bench"], env_b, local_bin, log=log)
+
+
+def stage_ffmpeg_to_host(host: str, local_bin: str | Path, *, log=None) -> tuple[bool, str, str]:
+    clean_host = validate_host_arg(host)
+    return _stage_ffmpeg_ssh_cmd(
+        ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=15", clean_host],
+        None,
+        local_bin,
+        log=log,
+    )
+
+
+def _auto_fetch_disabled() -> bool:
+    return os.environ.get("CIMP_NO_FETCH_FFMPEG", "").strip().lower() in ("1", "true", "yes")
+
+
+def _prompt_cli_fetch_ffmpeg(target_desc: str, is_remote: bool) -> bool:
+    dest_note = (
+        "stage to %s (/opt/cimp-tools/ffmpeg or ~/.config/cimp/tools/ffmpeg/ffmpeg)" % target_desc
+        if is_remote else "cache in ~/.config/cimp/tools/ffmpeg/ffmpeg"
+    )
+    print(
+        "ffmpeg is not installed on %s (required for NVDEC bit-exact decode)." % target_desc,
+        file=sys.stderr,
+    )
+    print(
+        "Download static Linux x86_64 GPL ffmpeg (~62 MB) from GitHub (BtbN/FFmpeg-Builds, "
+        "integrity-checked against upstream checksums.sha256) and %s? [y/N]: " % dest_note,
+        end="",
+        flush=True,
+        file=sys.stderr,
+    )
+    try:
+        ans = input()
+    except (EOFError, KeyboardInterrupt):
+        return False
+    return ans.strip().lower() in ("y", "yes")
+
+
+def _resolve_ffmpeg_fetch_consent(
+    target_desc: str,
+    *,
+    is_remote: bool,
+    host_arg: str = "",
+    auto_fetch_ffmpeg: bool = False,
+    confirm_fetch_ffmpeg=None,
+    log=None,
+) -> bool:
+    _log = log or (lambda _m: None)
+    if _auto_fetch_disabled():
+        return False
+    if auto_fetch_ffmpeg:
+        return True
+    if confirm_fetch_ffmpeg is not None:
+        return bool(confirm_fetch_ffmpeg(target_desc, is_remote))
+    if host_arg:
+        cmd_hint = "./cimp media fetch-ffmpeg --push-host %s" % shlex.quote(host_arg)
+    elif is_remote:
+        cmd_hint = "./cimp media fetch-ffmpeg --push-bench"
+    else:
+        cmd_hint = "./cimp media fetch-ffmpeg"
+    _log(
+        "ffmpeg not found on %s; run `%s` (or re-run with `--fetch-ffmpeg`) to download static CUDA ffmpeg (~62 MB from GitHub BtbN/FFmpeg-Builds)."
+        % (target_desc, cmd_hint)
+    )
+    return False
 
 
 def probe_target_driver_state(
@@ -3206,6 +3980,9 @@ def run_media_test(
     ecc_patterns: int = 4,
     allow_ecc_disabled: bool = False,
     expect_min_nvdec: int = 1,
+    auto_fetch_ffmpeg: bool = False,
+    confirm_fetch_ffmpeg=None,
+    ffmpeg_url: str = "",
     mock_json: str = "",
     eff: dict | None = None,
     cards: dict | None = None,
@@ -3238,6 +4015,7 @@ def run_media_test(
     transport_err = ""
     target_desc = "mock" if mock_json else ("local" if local else (host or ("bench:%s" % profile)))
 
+    need_ffmpeg_check = bool(("nvdec" in want_groups) and not mock_json and not _auto_fetch_disabled())
     if mock_json:
         with open(mock_json, encoding="utf-8") as fh:
             data = json.load(fh)
@@ -3258,6 +4036,18 @@ def run_media_test(
         if local:
             if temp_driver:
                 raise ValueError("REFUSED: --temp-driver is only supported on a configured bench profile, not --local")
+            if need_ffmpeg_check and not find_local_ffmpeg():
+                if _resolve_ffmpeg_fetch_consent(
+                    "local",
+                    is_remote=False,
+                    auto_fetch_ffmpeg=bool(auto_fetch_ffmpeg),
+                    confirm_fetch_ffmpeg=confirm_fetch_ffmpeg,
+                    log=_log,
+                ):
+                    try:
+                        ensure_ffmpeg(url=ffmpeg_url, log=_log)
+                    except (OSError, ValueError, urllib.error.URLError, tarfile.TarError, lzma.LZMAError) as e:
+                        _log("Warning: ffmpeg download failed (%s); continuing to probe" % e)
             _log("Running local media/ECC functional test (%s)..." % ", ".join(want_groups))
             p = subprocess.run(
                 [sys.executable, "-c", MEDIA_PROBE_PY] + probe_args,
@@ -3271,6 +4061,27 @@ def run_media_test(
         elif host:
             if temp_driver:
                 raise ValueError("REFUSED: --temp-driver is only supported on a configured bench profile, not --host")
+            if need_ffmpeg_check:
+                rc_ff, _, _ = _run_ssh_host(
+                    host,
+                    "command -v ffmpeg >/dev/null 2>&1 || [ -x /opt/cimp-tools/ffmpeg ] || [ -x \"$HOME/.config/cimp/tools/ffmpeg/ffmpeg\" ]",
+                    timeout=20,
+                )
+                if rc_ff != 0 and _resolve_ffmpeg_fetch_consent(
+                    host,
+                    is_remote=True,
+                    host_arg=host,
+                    auto_fetch_ffmpeg=bool(auto_fetch_ffmpeg),
+                    confirm_fetch_ffmpeg=confirm_fetch_ffmpeg,
+                    log=_log,
+                ):
+                    try:
+                        ff_meta = ensure_ffmpeg(url=ffmpeg_url, log=_log)
+                        ok_st_ff, _rpath, why_st_ff = stage_ffmpeg_to_host(host, ff_meta["path"], log=_log)
+                        if not ok_st_ff:
+                            _log("Warning: failed to stage ffmpeg to %s (%s)" % (host, why_st_ff))
+                    except (OSError, ValueError, urllib.error.URLError, tarfile.TarError, lzma.LZMAError) as e:
+                        _log("Warning: ffmpeg download failed (%s); continuing to probe" % e)
             _log("Running remote media/ECC functional test on %s (%s)..." % (host, ", ".join(want_groups)))
             py_cmd = "python3 -c %s %s" % (
                 shlex.quote(MEDIA_PROBE_PY),
@@ -3329,6 +4140,25 @@ def run_media_test(
                     live_bdf = ds.get("bdf") or norm_bdf
                     bound = str(ds.get("bound_driver") or "")
                     nv_loaded = bool(ds.get("nvidia_loaded")) and (bound == "nvidia")
+                    def _maybe_stage_bench_ffmpeg() -> None:
+                        if need_ffmpeg_check and ("ffmpeg_path" in ds) and not str(ds.get("ffmpeg_path") or "").strip():
+                            bench_label = str(eff.get("bench_host") or ("bench:%s" % profile))
+                            if _resolve_ffmpeg_fetch_consent(
+                                bench_label,
+                                is_remote=True,
+                                auto_fetch_ffmpeg=bool(auto_fetch_ffmpeg),
+                                confirm_fetch_ffmpeg=confirm_fetch_ffmpeg,
+                                log=_log,
+                            ):
+                                try:
+                                    ff_meta = ensure_ffmpeg(url=ffmpeg_url, log=_log)
+                                    ok_st_ff, r_ff, why_st_ff = stage_ffmpeg_to_bench(batch_b, env_b, ff_meta["path"], log=_log)
+                                    if ok_st_ff:
+                                        ds["ffmpeg_path"] = r_ff
+                                    else:
+                                        _log("Warning: failed to stage ffmpeg to bench (%s)" % why_st_ff)
+                                except (OSError, ValueError, urllib.error.URLError, tarfile.TarError, lzma.LZMAError) as e:
+                                    _log("Warning: ffmpeg download failed (%s); continuing to probe" % e)
                     if not nv_loaded and not temp_driver:
                         hint = (
                             "Bench GPU %s (%s) is bound to %r (nvidia driver not loaded). "
@@ -3348,6 +4178,7 @@ def run_media_test(
                             "errors": [hint],
                         }
                     elif nv_loaded:
+                        _maybe_stage_bench_ffmpeg()
                         _log("Running media/ECC test on bench %s (%s, nvidia already loaded)..." % (eff.get("bench_host"), live_bdf))
                         run_args = [probe_args[0], live_bdf] + probe_args[2:]
                         py_cmd = "python3 -c %s %s" % (
@@ -3365,8 +4196,19 @@ def run_media_test(
                             data = {"ok": False, "errors": [transport_err or "bench probe produced no report"]}
                         data["driver_state"] = ds
                     else:
+                        ds_did = str(ds.get("pci_did") or "").strip().lower()
                         use_drv_dir = clean_drv_dir or str(ds.get("staged_driver_dir") or "") or ("system" if ds.get("system_nvidia_available") else "")
-                        if not use_drv_dir:
+                        if ds_did and ds_did not in TEMP_DRIVER_DIDS:
+                            data = {
+                                "ok": False,
+                                "driver_not_loaded": True,
+                                "driver_state": ds,
+                                "errors": [
+                                    "REFUSED: --temp-driver is not supported on PCI device %s (supported: %s); load the driver manually and run without --temp-driver"
+                                    % (ds_did, ", ".join(TEMP_DRIVER_DIDS))
+                                ],
+                            }
+                        elif not use_drv_dir:
                             data = {
                                 "ok": False,
                                 "driver_not_loaded": True,
@@ -3387,6 +4229,7 @@ def run_media_test(
                                 ],
                             }
                         else:
+                            _maybe_stage_bench_ffmpeg()
                             probe_b64 = base64.b64encode(MEDIA_PROBE_PY.encode("utf-8")).decode("ascii")
                             with cp.bench_locked(cimp_mod, profile, cfg=eff, live_macs=gate_live_macs):
                                 ok_gate, why_gate = _check_temp_driver_controller_gates(
@@ -3616,17 +4459,40 @@ def format_media_summary_lines(res: dict) -> list[str]:
         if isinstance(ec, dict):
             sw = ec.get("sweep") or {}
             post_d = ec.get("post") or {}
+            b0_e = ec.get("bar0_hw_ecc") if isinstance(ec.get("bar0_hw_ecc"), dict) else {}
+            if b0_e.get("sampled"):
+                if isinstance(b0_e.get("fbpa_live_count"), int) and b0_e.get("fbpa_live_count", 0) > 0:
+                    b0_tag = " | BAR0_HW_ECC=DRAM:%d/FBPA:%d/%d" % (
+                        1 if b0_e.get("ecc_dram_enabled") else 0,
+                        int(b0_e.get("fbpa_enabled_count") or 0),
+                        int(b0_e.get("fbpa_live_count") or 0),
+                    )
+                else:
+                    b0_tag = " | BAR0_HW_ECC=DRAM:%d/FBPA:%d" % (
+                        1 if b0_e.get("ecc_dram_enabled") else 0,
+                        1 if b0_e.get("fbpa_master_en") else 0,
+                    )
+            elif _is_cmp_did(str(gpu.get("pci_device_id") or "")) and str(ec.get("ecc_current") or "").strip().lower() == "enabled":
+                b0_tag = " | BAR0_HW_ECC=UNSAMPLED"
+            else:
+                b0_tag = ""
+            rm_val = post_d.get("remapped_fail", "?")
+            if _is_cmp_did(str(gpu.get("pci_device_id") or "")) and _is_na_telemetry(rm_val):
+                rm_disp = "N/A(CMP)"
+            else:
+                rm_disp = str(rm_val)
             lines.append(
-                "  ECC:   %s | mode=%s->%s | sweep=%s GiB (%sx%s GiB) in %ss -> %s GiB/s | uncorr=%s/%s corr=%s/%s remap_fail=%s"
+                "  ECC:   %s | mode=%s->%s%s | sweep=%s GiB (%sx%s GiB) in %ss -> %s GiB/s | uncorr=%s/%s corr=%s/%s remap_fail=%s"
                 % (
                     "PASS" if ec.get("ok") else "FAIL",
                     ec.get("ecc_current") or "?",
                     ec.get("ecc_post_current") or post_d.get("ecc_current") or "?",
+                    b0_tag,
                     sw.get("total_gib", 0), sw.get("patterns", 0), sw.get("gib_per_pattern", 0),
                     sw.get("elapsed_s", "?"), sw.get("bandwidth_gibs", "?"),
                     post_d.get("uncorr_dram", "?"), post_d.get("uncorr_sram", "?"),
                     post_d.get("corr_dram", "?"), post_d.get("corr_sram", "?"),
-                    post_d.get("remapped_fail", "?"),
+                    rm_disp,
                 )
             )
         outer_note = ""
@@ -3665,13 +4531,26 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--duration", type=float, default=2.0, help="synthetic test clip duration in seconds (1..10, default 2.0)")
     p.add_argument("--ecc-gib", type=int, default=0, help="GiB per pattern for HBM2e ECC sweep (0 = auto up to 75 GiB)")
     p.add_argument("--ecc-patterns", type=int, default=4, help="number of HBM2e sweep patterns (1..6, default 4)")
-    p.add_argument("--allow-ecc-disabled", action="store_true", help="allow HBM2e sweep to pass when HW ECC mode is explicitly Disabled")
+    p.add_argument("--allow-ecc-disabled", action="store_true", help="allow HBM2e sweep to pass when HW ECC mode is Disabled (or N/A on CMP firmware)")
     p.add_argument("--expect-min-nvdec", type=int, default=0, help="minimum NVDEC engines required (0 = derive from --plan/--snapshot, else 1)")
+    p.add_argument("--fetch-ffmpeg", action="store_true", help="download and stage static CUDA ffmpeg from GitHub BtbN/FFmpeg-Builds if missing (skips y/N prompt)")
+    p.add_argument("--no-fetch-ffmpeg", action="store_true", help="never prompt to download or stage static ffmpeg when missing")
+    p.add_argument("--ffmpeg-url", default="", help="optional HTTPS mirror URL for static Linux x86_64 ffmpeg .tar.xz archive")
     p.add_argument("--snapshot", default="", help="optional post-burn snapshot path for live bench die-ID authentication")
     p.add_argument("--plan", default="", help="optional locked plan path to derive required NVDEC engines and bind plan_sha256")
     p.add_argument("--save-receipt", default="", help="explicit path for mode-0600 JSON receipt")
     p.add_argument("--mock-json", default="", help="evaluate a saved probe JSON offline (for testing)")
     p.add_argument("--json", action="store_true", help="print full JSON result")
+
+    pf = sub.add_parser("fetch-ffmpeg", help="download static CUDA-capable Linux x86_64 ffmpeg (integrity-checked against upstream checksums.sha256) and optionally stage")
+    pf.add_argument("--cache-dir", default="", help="local cache directory (default ~/.config/cimp/tools/ffmpeg)")
+    pf.add_argument("--url", default="", help="HTTPS URL of static ffmpeg .tar.xz archive (default newest BtbN FFmpeg-Builds static GPL release)")
+    pf.add_argument("--checksums-url", default="", help="HTTPS URL of checksums.sha256 manifest")
+    pf.add_argument("--sha256", default="", help="explicit 64-hex expected archive SHA-256 digest")
+    pf.add_argument("--push-bench", action="store_true", help="also stage the verified binary to the configured bench over SSH")
+    pf.add_argument("--push-host", default="", help="also stage the verified binary to user@host over SSH")
+    pf.add_argument("--force", action="store_true", help="re-download even if already cached")
+    pf.add_argument("--json", action="store_true", help="print JSON result")
     return ap
 
 
@@ -3713,6 +4592,20 @@ def main(cimp_mod=None, profile: str = "default", argv: list[str] | None = None)
                 ecc_patterns=a.ecc_patterns,
                 allow_ecc_disabled=bool(a.allow_ecc_disabled),
                 expect_min_nvdec=min_nv,
+                auto_fetch_ffmpeg=bool(a.fetch_ffmpeg and not a.no_fetch_ffmpeg),
+                confirm_fetch_ffmpeg=(
+                    _prompt_cli_fetch_ffmpeg
+                    if (
+                        not a.fetch_ffmpeg
+                        and not a.no_fetch_ffmpeg
+                        and not a.json
+                        and not _auto_fetch_disabled()
+                        and sys.stdin.isatty()
+                        and sys.stdout.isatty()
+                    )
+                    else None
+                ),
+                ffmpeg_url=a.ffmpeg_url,
                 mock_json=a.mock_json,
                 eff=eff,
                 cards=cards,
@@ -3734,6 +4627,56 @@ def main(cimp_mod=None, profile: str = "default", argv: list[str] | None = None)
             for ln in format_media_summary_lines(res):
                 print(ln)
         return 0 if res.get("pass") else 1
+    if a.media_cmd == "fetch-ffmpeg":
+        try:
+            meta = ensure_ffmpeg(
+                cache_dir=a.cache_dir or None,
+                url=a.url,
+                checksums_url=a.checksums_url,
+                expected_sha256=a.sha256,
+                force=bool(a.force),
+                log=(lambda _m: None) if a.json else (lambda m: print(m, file=sys.stderr)),
+            )
+            if a.push_bench:
+                if cimp_mod is None:
+                    raise ValueError("REFUSED: --push-bench requires cimp profile context")
+                eff, _src, cards = cimp_mod.resolve(profile)
+                _gen_b, env_b, batch_b = cimp_mod.bench_env(profile, eff, cards)
+                ok_s, rpath, why_s = stage_ffmpeg_to_bench(
+                    batch_b, env_b, meta["path"],
+                    log=(lambda _m: None) if a.json else (lambda m: print(m, file=sys.stderr)),
+                )
+                if not ok_s:
+                    raise ValueError("bench staging failed: %s" % why_s)
+                meta["staged_bench_path"] = rpath
+            if a.push_host:
+                ok_s, rpath, why_s = stage_ffmpeg_to_host(
+                    a.push_host, meta["path"],
+                    log=(lambda _m: None) if a.json else (lambda m: print(m, file=sys.stderr)),
+                )
+                if not ok_s:
+                    raise ValueError("host staging failed: %s" % why_s)
+                meta["staged_host_path"] = rpath
+        except (OSError, ValueError, urllib.error.URLError, tarfile.TarError, lzma.LZMAError) as e:
+            if a.json:
+                print(json.dumps({"ok": False, "error": str(e)}, indent=2, sort_keys=True))
+            else:
+                print("FETCH FFMPEG: FAILED")
+                print("  ERROR: %s" % e)
+            return 1
+        meta["ok"] = True
+        if a.json:
+            print(json.dumps(meta, indent=2, sort_keys=True))
+        else:
+            print("FETCH FFMPEG: OK")
+            print("  Path:   %s (%s MiB, sha256=%s...)" % (meta["path"], round(meta["size"] / (1024 * 1024), 1), meta["sha256"][:16]))
+            if meta.get("version"):
+                print("  Build:  %s" % meta["version"])
+            if meta.get("staged_bench_path"):
+                print("  Bench:  %s" % meta["staged_bench_path"])
+            if meta.get("staged_host_path"):
+                print("  Host:   %s" % meta["staged_host_path"])
+        return 0
     return 2
 
 
