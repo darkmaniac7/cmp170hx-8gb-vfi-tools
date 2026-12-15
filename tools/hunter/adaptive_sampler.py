@@ -227,8 +227,21 @@ def validate_warm_shot_dict(shot: dict) -> tuple[dict | None, list[str]]:
             fast=parsed["fast"],
         )
     )
+    explicit_overlap = False
+    if "allow_overlap" in shot and shot["allow_overlap"] is not None:
+        if not isinstance(shot["allow_overlap"], bool):
+            errs.append("warm-start allow_overlap=%r is not a bool" % (shot["allow_overlap"],))
+        else:
+            explicit_overlap = bool(shot["allow_overlap"])
     if errs:
         return None, errs
+    inferred_overlap = (regime == "push3_overlap") or shot_overlaps_release(
+        td_us=parsed["td_us"],
+        delay_us=parsed["delay_us"],
+        pulses=parsed["pulses"],
+        pw_us=parsed["pw_us"],
+        gap_us=parsed["gap_us"],
+    )
     clean = {
         "regime": regime,
         "v_dip_mv": v_dip,
@@ -240,13 +253,31 @@ def validate_warm_shot_dict(shot: dict) -> tuple[dict | None, list[str]]:
         "delay_us": parsed["delay_us"],
         "gap_us": parsed["gap_us"],
         "tv_us": parsed["tv_us"],
-        "allow_overlap": bool(regime == "push3_overlap"),
+        "allow_overlap": bool(explicit_overlap or inferred_overlap),
     }
     return clean, []
 
 
 # Canonical PMBus timing constants (match tools/planner/planner_auto/schedule.py)
 PMBUS_WRITE_US = 47
+
+
+def shot_overlaps_release(
+    td_us: int,
+    delay_us: int,
+    pulses: int,
+    pw_us: int,
+    gap_us: int,
+) -> bool:
+    """Return True if any dip or restore PMBus write is in flight across PEX_RST release (t=0)."""
+    s1 = int(td_us) - int(delay_us)
+    stride = int(pw_us) + int(gap_us)
+    for k in range(max(1, int(pulses))):
+        d_start = s1 + k * stride
+        r_start = d_start + int(pw_us)
+        if (-PMBUS_WRITE_US < d_start <= 0) or (-PMBUS_WRITE_US < r_start <= 0):
+            return True
+    return False
 
 
 @dataclass(frozen=True)

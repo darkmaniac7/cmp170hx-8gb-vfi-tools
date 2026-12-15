@@ -17,11 +17,12 @@ LSB_MV = 6.25
 
 SLOW_TROUGH_TARGETS = (334, 327, 321, 315, 309)
 SLOW_UNTRACED_VIDS = (394, 388, 381, 375, 369, 362, 356)
-SLOW_EDGE_TDS = (62, 60, 64, 56, 53, 58, 66)
+SLOW_EDGE_TDS = (60, 58, 62, 56, 53, 64, 66)
 OVERLAP_TROUGH_TARGET = 334
 OVERLAP_PW_FAST1 = (137, 139, 135, 141, 133, 143, 130, 147, 157)
 OVERLAP_PW_FAST0 = (137, 130, 133, 141, 147, 157)
 OVERLAP_SHORT_PWS = (90, 83, 58)  # td=-13 (s1=-130, pw=90/83) and td=27 (s1=-90, pw=58)
+OVERLAP_SLOW_SHORT_PW = 70        # td=44 (s1=-73, pw=70, fast=0, vr=750, tv=171)
 OVERLAP_BOOST_PW_MIN = 124
 OVERLAP_BOOST_PW_MAX = 164
 OVERLAP_MAX_BOOSTS_PER_VF = 2
@@ -32,8 +33,10 @@ SLOW_STALL01_ESCALATE = 3
 def _overlap_td_for_pw(pw_us: int) -> int:
     """Map overlap pulse width to dip-start td so restore write spans PEX_RST release."""
     pw = int(pw_us)
-    if pw < 75:
+    if pw < 67:
         return 27   # s1 = -90 us (short dip: pw 50..66 puts restore across t=0)
+    if pw < 75:
+        return 44   # s1 = -73 us (slow short dip: pw 67..73 puts restore across t=0)
     if pw < 115:
         return -13  # s1 = -130 us (mid dip: pw 83..105 puts restore across t=0)
     return -60      # s1 = -177 us (Card E/C overlap: pw 124..164)
@@ -41,11 +44,20 @@ def _overlap_td_for_pw(pw_us: int) -> int:
 
 def _overlap_boost_bounds(pw_us: int) -> tuple[int, int]:
     pw = int(pw_us)
-    if pw < 75:
+    if pw < 67:
         return (50, 66)
+    if pw < 75:
+        return (67, 73)
     if pw < 115:
         return (83, 105)
     return (OVERLAP_BOOST_PW_MIN, OVERLAP_BOOST_PW_MAX)
+
+
+def _overlap_vr_for(pw_us: int, fast: int) -> int:
+    """Select restore voltage for overlap cells (750 mV for slow short-dip band, 625 mV otherwise)."""
+    if 67 <= int(pw_us) < 75 and int(fast) == 0:
+        return 750
+    return 625
 
 
 def _mv_to_code(mv: float) -> int:
@@ -244,7 +256,7 @@ class TroughPlanner:
         clean, _errs = AS.validate_warm_shot_dict(shot)
         if clean is None:
             return
-        if clean["regime"] == "push3_overlap" and not self.allow_overlap:
+        if (clean["regime"] == "push3_overlap" or clean.get("allow_overlap")) and not self.allow_overlap:
             return
         v_ws = clean["v_dip_mv"]
         if self.v_closed_mv is not None and v_ws <= self.v_closed_mv:
@@ -352,6 +364,7 @@ class TroughPlanner:
             _push((v, 137, 0, 171, 3))
             for spw in OVERLAP_SHORT_PWS:
                 _push((v, spw, 1, 171, 2))
+            _push((v, OVERLAP_SLOW_SHORT_PW, 0, 171, 2))
             for pw in OVERLAP_PW_FAST1:
                 reps = 3 if pw in (137, 139, 135) else 2
                 _push((v, pw, 1, 171, reps))
@@ -496,7 +509,7 @@ class TroughPlanner:
                 v_cur, pw_cur, fast_cur, tv_cur, _reps = self.overlap_queue[0]
                 return self._make_shot(
                     regime="push3_overlap", v_dip_mv=v_cur, td_us=_overlap_td_for_pw(pw_cur), pulses=1,
-                    pw_us=pw_cur, v_restore_mv=625, fast=fast_cur, delay_us=117,
+                    pw_us=pw_cur, v_restore_mv=_overlap_vr_for(pw_cur, fast_cur), fast=fast_cur, delay_us=117,
                     gap_us=150, tv_us=tv_cur, allow_overlap=True, phase="overlap_sweep",
                     reason=self.last_reason,
                 )
@@ -527,7 +540,7 @@ class TroughPlanner:
                 v_cur, pw_cur, fast_cur, tv_cur, _ = self.overlap_queue[0]
                 return self._make_shot(
                     regime="push3_overlap", v_dip_mv=v_cur, td_us=_overlap_td_for_pw(pw_cur), pulses=1,
-                    pw_us=pw_cur, v_restore_mv=625, fast=fast_cur, delay_us=117,
+                    pw_us=pw_cur, v_restore_mv=_overlap_vr_for(pw_cur, fast_cur), fast=fast_cur, delay_us=117,
                     gap_us=150, tv_us=tv_cur, allow_overlap=True, phase="overlap_sweep",
                     reason=self.last_reason,
                 )
@@ -937,11 +950,13 @@ class TroughPlanner:
             self.last_reason = "overlap_lost@%d_pw%d_advance" % (v, rshot.pw_us)
             return
 
-        # Poison or over in overlap -> after >= 2 hits at (v, fast), prune that too-hot (v, fast)
-        # before poison_streak forces a cold cycle, and pivot to 1 VID shallower + alt_fast.
+        # Poison or over in overlap -> drop remaining reps of this exact poisoned cell immediately
+        # so it cannot repeat back-to-back and trip poison_streak; after >= 2 hits at (v, fast),
+        # prune that too-hot (v, fast) and pivot to 1 VID shallower + alt_fast.
         if sig in ("poison", "over"):
             vst["hot"] += 1
             vst["poison"] += 1
+            self.overlap_queue = [x for x in self.overlap_queue if x[:4] != key]
             self.overlap_cliff_v = max(self.overlap_cliff_v, v) if self.overlap_cliff_v is not None else v
             vf = (v, fast)
             cnt = self.overlap_vf_poisons.get(vf, 0) + 1
@@ -952,7 +967,7 @@ class TroughPlanner:
                 self._prepend_overlap_pivots(v, fast, v_up, alt_fast)
                 self.last_reason = "overlap_poison_prune@%d_f%d_pivot" % (v, fast)
                 return
-            self.last_reason = "overlap_%s@%d_pw%d" % (sig, v, rshot.pw_us)
+            self.last_reason = "overlap_%s@%d_pw%d_drop" % (sig, v, rshot.pw_us)
             return
 
         # Clean under: non-monotonic rebound guard + cold-voltage skip

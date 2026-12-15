@@ -105,7 +105,12 @@ class LegalityTest(unittest.TestCase):
         self.assertEqual(sorted(GH.s1_of(st) for st in all_steps(p))[:2], [40, 45])
         self.assertEqual(max(GH.s1_of(st) for st in all_steps(p)), 160)
         p = plan_of("dwell", "--v", "375", "--s1", "-55", "--fast", "0", "--reps", "2")
-        self.assertEqual(all_steps(p), [[375, 62, 1, 198, 750, 0, 2, 0, -20, 0, 117, 150]])   # card H's hit
+        self.assertEqual(p["columns"][0]["steps"], [[375, 62, 1, 198, 750, 0, 2, 0, -20, 0, 117, 150]])   # card H's hit
+        self.assertEqual(p["warmup"], [400, -60, 1, 198, 750, 1, 1, 0, -20, 0, 117, 150])
+        self.assertFalse(p["extra_first_rep"])
+        p_extra = plan_of("dwell", "--v", "375", "--s1", "-55", "--fast", "0", "--reps", "2", "--warmup", "extra")
+        self.assertEqual(all_steps(p_extra), [[375, 62, 1, 198, 750, 0, 2, 0, -20, 0, 117, 150]])
+        self.assertTrue(p_extra["extra_first_rep"])
 
     def test_random_scans_never_emit_an_illegal_step(self):
         rng = random.Random(7)
@@ -648,6 +653,80 @@ class EndToEndTest(unittest.TestCase):
                     t = json.loads(text)
                     self.assertEqual(t["shots"], sum(st[6] for st in seq))
                     self.assertEqual(sum(c["counted"] for c in t["cells"]), t["shots"] - 1)
+
+
+
+class FirstShotTrapTest(unittest.TestCase):
+    def test_shallow_warmup_clamping_and_legality(self):
+        p_deep = plan_of("dwell", "--v", "356", "--td", "-60", "--np", "3", "--pw", "198", "--fast", "1", "--reps", "10")
+        self.assertEqual(GH.check_plan(p_deep), [])
+        self.assertEqual(p_deep["warmup"][0], 400)
+        self.assertFalse(p_deep["extra_first_rep"])
+
+        p_high = plan_of("dwell", "--v", "412", "--td", "-60", "--np", "1", "--pw", "198", "--fast", "1", "--reps", "3")
+        self.assertEqual(GH.check_plan(p_high), [])
+        self.assertEqual(p_high["warmup"][0], 425)  # 2 VID codes shallower than 412 mV
+
+        p_floor = plan_of("dwell", "--v", "450", "--floor", "450", "--td", "-60", "--np", "1", "--pw", "198", "--fast", "1")
+        self.assertEqual(GH.check_plan(p_floor), [])
+        self.assertGreaterEqual(p_floor["warmup"][0], 450)
+
+        p_train = plan_of("train", "--warmup", "shallow")
+        self.assertEqual(GH.check_plan(p_train), [])
+        self.assertEqual(p_train["warmup"][0], 412)  # train starts at 400 mV -> 2 VID codes shallower
+        self.assertFalse(p_train["extra_first_rep"])
+
+    def test_first_shot_trap_detected_in_tally_and_next_step(self):
+        # Synthetic log: every boot fires v=356 as unparked first=1 and stalls/drops before any counted shot runs.
+        trap_log = (
+            "pico: fw=lab-psr1-push3\n"
+            "SHOT n=1 step=0 v=356 td=-60 np=3 pw=198 vr=750 fast=1 delay=117 gap=150 s1=-177 "
+            "first=1 after_park=0 stall=1 tv=0 kind=stall GFW=0x00000001 DSOV=0x00000001 CRC=0x00000055 SENTINEL=0x00000000 | booting GFW=0x00000001\n"
+            "pico: fw=lab-psr1-push3\n"
+            "SHOT n=1 step=0 v=356 td=-60 np=3 pw=198 vr=750 fast=1 delay=117 gap=150 s1=-177 "
+            "first=1 after_park=0 stall=0 tv=0 kind=lost | lost\n"
+        )
+        with tempfile.TemporaryDirectory() as td:
+            lp = os.path.join(td, "trap.log")
+            with open(lp, "w", encoding="utf-8") as fh:
+                fh.write(trap_log)
+            rc_j, out_j = hunt("tally", "--json", lp)
+            self.assertEqual(rc_j, 0, out_j)
+            data = json.loads(out_j)
+            self.assertEqual(len(data["cells"]), 1)
+            cell = data["cells"][0]
+            self.assertEqual(cell["counted"], 0)
+            self.assertTrue(any("first-shot trap" in f for f in cell["flags"]), cell["flags"])
+
+            rc_t, out_t = hunt("tally", lp)
+            self.assertEqual(rc_t, 0, out_t)
+            self.assertIn("WARNING:", out_t)
+            self.assertIn("--warmup shallow", out_t)
+
+            nxt = data.get("next", {})
+            next_blob = "\n".join([str(nxt.get("headline", ""))] + list(nxt.get("details", [])) + list(nxt.get("commands", [])))
+            self.assertIn("first-shot trap", next_blob.lower())
+            self.assertIn("--warmup shallow", next_blob)
+            self.assertNotIn("Start with the community train", next_blob)
+            # Verify the suggested dwell command itself parses and builds a legal plan
+            cmd_tokens = nxt["commands"][0].split()
+            self.assertEqual(cmd_tokens[0], "goldilocks_hunt.py")
+            p_rec = plan_of(*cmd_tokens[1:])
+            self.assertEqual(GH.check_plan(p_rec), [])
+            self.assertEqual(p_rec["warmup"][0], 400)
+
+            # Once counted shots exist at that cell, no false first-shot trap flag is emitted.
+            ok_log = trap_log + (
+                "SHOT n=2 step=0 v=356 td=-60 np=3 pw=198 vr=750 fast=1 delay=117 gap=150 s1=-177 "
+                "first=0 after_park=0 stall=0 tv=0 kind=under GFW=0x000003ff DSOV=0x00000001 CRC=0x00000055 | under\n"
+            )
+            lp_ok = os.path.join(td, "ok.log")
+            with open(lp_ok, "w", encoding="utf-8") as fh:
+                fh.write(ok_log)
+            rc_ok, out_ok = hunt("tally", "--json", lp_ok)
+            self.assertEqual(rc_ok, 0, out_ok)
+            data_ok = json.loads(out_ok)
+            self.assertFalse(any("first-shot trap" in f for f in data_ok["cells"][0]["flags"]))
 
 
 if __name__ == "__main__":

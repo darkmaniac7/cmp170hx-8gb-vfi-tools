@@ -197,16 +197,29 @@ def base_env(a):
     return env
 
 
+def shallow_warmup_step(floor, columns=()):
+    """Benign shallow parking shot (default 400 mV, 1x198, fast=1, vr=750) so deep cells run parked."""
+    step_vs = [int(st[0]) for c in columns for st in c.get("steps", []) if st]
+    max_target_v = max(step_vs) if step_vs else 375
+    warm_code = max(mv_to_code(400), mv_to_code(floor))
+    if max_target_v >= 400:
+        warm_code = max(warm_code, mv_to_code(max_target_v) + 2)
+    v_warm = min(725, lab_mv(warm_code))
+    return make_step(v_warm, -177, 1, DEFAULT_PW, DEFAULT_VR, 1, 1)
+
+
 def new_plan(a, phase, label, columns, on_poison, notes):
     warm = None
     extra = False
     if a.warmup == "extra":
         extra = True
+    elif a.warmup == "shallow":
+        warm = shallow_warmup_step(a.floor, columns)
     elif a.warmup != "none":
         try:
             warm = S.to_list(S.from_list(json.loads(a.warmup)))   # all 12 fields; one shot unless field 7 says more
         except (ValueError, TypeError):
-            raise SystemExit("--warmup takes extra, none or a step as JSON, e.g. '[369,-60,3,198,750,1,1]'")
+            raise SystemExit("--warmup takes extra, shallow, none or a step as JSON, e.g. '[400,-60,1,198,750,1,1]'")
     plan = {"tool": "goldilocks_hunt", "version": 1, "phase": phase, "label": label,
             "created": _dt.datetime.now().strftime("%Y-%m-%dT%H:%M:%S"),
             "env": base_env(a), "warmup": warm, "extra_first_rep": extra, "on_poison": on_poison,
@@ -891,6 +904,8 @@ def tally_cells(shots, skip_after_park=False):
             c["flags"].add("mixed: near an edge")
         if c["counts"]["latch"]:
             c["flags"].add("controller latch")
+        if c["n"] == 0 and sum(c["first"][k] for k in ("stall", "lost", "poison", "latch")) > 0:
+            c["flags"].add("first-shot trap: unparked shot 1 tipped boot before any counted shot ran")
     return list(cells.values())
 
 
@@ -1043,6 +1058,10 @@ def next_step(cells, shots, holds, edge_list, nonmono):
                          "(owner's OK first)."],
                 ["%s dwell %s --continue-partials" % (me, cmd_args(v=v, s1=s1, np=np_, pw=pw, fast=fast, vr=vr, gap=gap if (np_ or 1) > 1 else None,
                                                                    reps=20, boots=3, pw_min=pw if pw < W else None))])
+    trapped = [c for c in cells if c["n"] == 0 and sum(c["first"][k] for k in ("stall", "lost", "poison", "latch")) > 0]
+    if trapped:
+        tvs = ", ".join("%d mV (%s)" % (c["key"][5], ",".join("%s:%d" % kv for kv in sorted(c["first"].items()))) for c in trapped[:4])
+        lines.append("First-shot trap: %d cell(s) had 0 counted shots because unparked shot 1 tipped the boot (%s); re-run with --warmup shallow." % (len(trapped), tvs))
     phases = collections.defaultdict(list)
     for c in cells:
         if c["n"]:
@@ -1053,6 +1072,15 @@ def next_step(cells, shots, holds, edge_list, nonmono):
             return fn(sl, lines, me)
     if phases.get("train"):
         return _next_train(phases["train"], nonmono, lines, me)
+    if trapped:
+        c = trapped[0]
+        np_, pw, gap, vr, fast, v, s1 = c["key"]
+        return ("First-shot trap at %d mV (%sx%d s1 %+d fast %d): unparked shot 1 tipped the boot before any parked shot ran; dwell with --warmup shallow."
+                % (v, "?" if np_ is None else np_, pw, s1, fast),
+                lines,
+                ["%s dwell %s --warmup shallow" % (me, cmd_args(v=v, s1=s1, np=np_ or 1, pw=pw, fast=fast, vr=vr,
+                                                                 gap=gap if (np_ or 1) > 1 else None, reps=10, boots=2,
+                                                                 pw_min=pw if pw < W else None))])
     return ("Start with the community train (phase 2).", lines, ["%s train --out plan-train.json" % me])
 
 
@@ -1241,6 +1269,10 @@ def cmd_tally(a):
     print("Read %d shots in %d runs from %d files (%d duplicate runs skipped). Not counted: %d first shots of a run%s."
           % (len(shots), stats["runs"], stats["files"], stats["dup_runs"], nfirst,
              (", %d shots right after a park" % sum(1 for s in shots if s["after_park"] and not s["first"])) if a.skip_after_park else ""))
+    trapped_cells = [c for c in cells if c["n"] == 0 and sum(c["first"][k] for k in ("stall", "lost", "poison", "latch")) > 0]
+    if trapped_cells:
+        print("WARNING: %d cell(s) had 0 counted shots because unparked shot 1 tipped the boot (first-shot trap). "
+              "Re-run with --warmup shallow so deep cells execute parked." % len(trapped_cells))
     for h in holds:
         print("HOLD %s: %s" % (h["src"], h["text"]))
     geo = None
@@ -2056,7 +2088,8 @@ def main(argv=None):
         sp.add_argument("--floor", type=int, default=338, help="lowest dip any step may command, mV; the plan's FLOOR (default 338)")
         sp.add_argument("--pw-min", type=int, default=W, help="shortest pulse allowed, us (default 47, one PMBus write; 36 is the firmware floor)")
         sp.add_argument("--max-shots-per-boot", type=int, default=120, help="split boots above this many shots (default 120)")
-        sp.add_argument("--warmup", default="extra", help="extra (default: the first step of every boot gets one more shot), "
+        sp.add_argument("--warmup", default="extra", help="extra (first step of every boot gets one extra shot), "
+                        "shallow (benign 400 mV parking shot; default for dwell to avoid the first-shot trap), "
                         "none, or a warm-up step as JSON fired at the start of every boot, once unless its reps field says "
                         "more (use a setting that reads under on this card)")
         sp.add_argument("--shoot-through", action="store_true", help="SHOOT_THROUGH_STALLS=1 (breaks upstream rule 2; ask the owner first)")
@@ -2150,7 +2183,7 @@ def main(argv=None):
     sp.add_argument("--tv", type=int, default=0, help="stock VOUT write time, us (13th step field; default 0)")
     sp.add_argument("--allow-overlap", action="store_true", help="push3: allow a write in flight across the release")
     plan_opts(sp, 10)
-    sp.set_defaults(func=cmd_dwell)
+    sp.set_defaults(func=cmd_dwell, warmup="shallow")
 
     sp = sub.add_parser("overlap", help="phase 6, push3 only: one long dip, restore write in flight across the release", allow_abbrev=False)
     sp.add_argument("--v", default="388,381,375,369", help="depths, mV, shallow first (default 388,381,375,369)")

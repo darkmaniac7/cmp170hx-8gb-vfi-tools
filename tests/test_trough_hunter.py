@@ -2002,6 +2002,14 @@ class TestB279QuantizeAndProblemCardSpeed(unittest.TestCase):
         pl2._build_overlap_queue()
         sh_a = pl2.next_shot()
         pl2.record(sh_a, "poison")
+        # Single poison drops remaining reps of that exact cell instead of repeating it back-to-back
+        sh_next = pl2.next_shot()
+        self.assertNotEqual(
+            (sh_next.v_dip_mv, sh_next.pw_us, sh_next.fast, sh_next.tv_us),
+            (sh_a.v_dip_mv, sh_a.pw_us, sh_a.fast, sh_a.tv_us),
+        )
+        # Second poison on the same (v, fast) at another cell prunes (v, fast) and pivots shallower
+        pl2.overlap_queue = [(sh_a.v_dip_mv, 139, sh_a.fast, 171, 2)] + pl2.overlap_queue
         sh_b = pl2.next_shot()
         pl2.record(sh_b, "poison")
         self.assertIn((sh_a.v_dip_mv, sh_a.fast), pl2.overlap_vf_pruned)
@@ -2561,14 +2569,14 @@ class TestTelemetryDrivenFixes20261211(unittest.TestCase):
         self.assertEqual(pl_leg.slow_stall01_streak, 0)
 
     def test_slow_edge_td_sweep_includes_56_and_53_after_core_triplet(self):
-        self.assertEqual(TH.SLOW_EDGE_TDS[:5], (62, 60, 64, 56, 53))
+        self.assertEqual(TH.SLOW_EDGE_TDS[:5], (60, 58, 62, 56, 53))
         pl = TH.TroughPlanner(min_v=338, max_v=406, allow_overlap=True, has_trace=False, rng=random.Random(54))
         pl.slow_outcomes[375] = []
         seen_tds = []
         for _ in range(5):
             seen_tds.append(pl._slow_td_for(375))
             pl.slow_outcomes[375].append("sent0")
-        self.assertEqual(seen_tds, [62, 60, 64, 56, 53])
+        self.assertEqual(seen_tds, [60, 58, 62, 56, 53])
 
     def test_overlap_short_dip_probes_dispatch_correct_td_and_band_aware_boost(self):
         pl = TH.TroughPlanner(min_v=338, max_v=406, allow_overlap=True, has_trace=False, rng=random.Random(55))
@@ -2602,6 +2610,168 @@ class TestTelemetryDrivenFixes20261211(unittest.TestCase):
         head_pws = [c[1] for c in pl2.overlap_queue[:4] if c[0] == v0 and c[2] == 1]
         self.assertIn(56, head_pws)
         self.assertIn(60, head_pws)
+
+
+
+class TestTelemetryFixes20261214(unittest.TestCase):
+    def test_deep_train_warm_start_preserves_allow_overlap_and_gates_on_push3(self):
+        # Overlap geometry detector matches PMBus write window across t=0
+        self.assertTrue(AS.shot_overlaps_release(td_us=-60, delay_us=330, pulses=3, pw_us=198, gap_us=150))
+        self.assertFalse(AS.shot_overlaps_release(td_us=-60, delay_us=117, pulses=3, pw_us=198, gap_us=150))
+        self.assertFalse(AS.shot_overlaps_release(td_us=60, delay_us=117, pulses=1, pw_us=198, gap_us=150))
+        self.assertTrue(AS.shot_overlaps_release(td_us=44, delay_us=117, pulses=1, pw_us=70, gap_us=150))
+
+        # Both explicit allow_overlap=True and legacy saved warm-start dicts without the key infer allow_overlap=True
+        base_deep = {
+            "regime": "train", "v_dip_mv": 375, "td_us": -60, "pulses": 3,
+            "pw_us": 198, "v_restore_mv": 750, "fast": 1, "delay_us": 330,
+            "gap_us": 150, "tv_us": 0,
+        }
+        for label, raw in (
+            ("explicit_true", dict(base_deep, allow_overlap=True)),
+            ("omitted_legacy", dict(base_deep)),
+        ):
+            with self.subTest(case=label):
+                clean, errs = AS.validate_warm_shot_dict(raw)
+                self.assertEqual(errs, [])
+                self.assertIsNotNone(clean)
+                self.assertTrue(clean["allow_overlap"])
+
+        # Non-bool allow_overlap is rejected fail-closed
+        bad_clean, bad_errs = AS.validate_warm_shot_dict(dict(base_deep, allow_overlap="yes"))
+        self.assertIsNone(bad_clean)
+        self.assertTrue(bad_errs)
+
+        # Push3 planner emits warm deep-train with allow_overlap=True and runner release_check accepts it
+        pl_ok = TH.TroughPlanner(
+            min_v=338, max_v=406, allow_overlap=True, has_trace=False,
+            warm_start={"shot": dict(base_deep, allow_overlap=True)}, rng=random.Random(71),
+        )
+        sh = pl_ok.next_shot()
+        self.assertEqual(sh.phase, "warm")
+        self.assertEqual(sh.regime, "train")
+        self.assertEqual(sh.delay_us, 330)
+        self.assertEqual(sh.pulses, 3)
+        self.assertTrue(sh.allow_overlap)
+        self.assertEqual(AS.validate_regime_shot(sh, floor_mv=338, min_v=338, max_v=406), [])
+
+        # End-to-end runner test: deep-train warm-start with overlap warning ('W') is NOT rejected as MISTIMED
+        drive = os.path.join(ROOT, "tests", "fake", "drive.py")
+        runner = os.path.join(ROOT, "tools", "runner", "adaptive_shots.py")
+        with tempfile.TemporaryDirectory() as td:
+            die_sha = "e" * 64
+            win_p = os.path.join(td, "win.json")
+            env = {
+                k: v for k, v in os.environ.items()
+                if not k.startswith(("FAKE_", "VFI_", "FLOOR", "SHOTCAP", "ADAPT_", "POISON_", "TRACE"))
+            }
+            env.update({
+                "FAKE_LOG": os.path.join(td, "events"),
+                "FAKE_SHOTS": "u,W,g",
+                "FAKE_V": "clk=400 MHz  nvvdd=0.7180 V  sample_ns=240.0  last reset: power-on  fw=lab-psr1-push3",
+                "FLOOR": "338",
+                "SHOTCAP": "6",
+                "VFI_BDF": "0000:05:00.0",
+                "VFI_PORT": "/dev/null",
+                "VFI_PICO_LOCK": os.path.join(td, "pico.lock"),
+                "ADAPT_STATE": os.path.join(td, "state.json"),
+                "ADAPT_WIN": win_p,
+                "CIMP_BOOT_BUDGET_PATH": os.path.join(td, "boot-budget.json"),
+                "VERIFIED_DIE_SHA256": die_sha,
+            })
+            cfg = {
+                "mode": "trough",
+                "min_v": 338,
+                "max_v": 406,
+                "allow_overlap": True,
+                "die_id_sha256": die_sha,
+                "seed": 71,
+                "warm_start": {"shot": dict(base_deep)},  # omitted allow_overlap (legacy warm-start file)
+            }
+            pr = subprocess.run(
+                [sys.executable, "-I", drive, runner, "card_deep_warm", json.dumps(cfg)],
+                env=env, cwd=td, capture_output=True, text=True, timeout=30,
+            )
+            out_r = pr.stdout + pr.stderr
+            self.assertEqual(pr.returncode, 0, out_r)
+            self.assertNotIn("MISTIMED", out_r)
+            self.assertIn(">>> GOLDILOCKS HELD", out_r)
+            win_obj = json.load(open(win_p, encoding="utf-8"))
+            self.assertTrue(win_obj["shot"]["allow_overlap"])
+            self.assertEqual(win_obj["shot"]["delay_us"], 330)
+
+        # Non-push3 planner (allow_overlap=False) refuses the overlapping deep-train warm-start fail-closed
+        pl_no = TH.TroughPlanner(
+            min_v=338, max_v=406, allow_overlap=False, has_trace=False,
+            warm_start={"shot": dict(base_deep, allow_overlap=True)}, rng=random.Random(72),
+        )
+        self.assertIsNone(pl_no.warm_shot_cfg)
+        self.assertEqual(pl_no.warm_remaining, 0)
+        sh_no = pl_no.next_shot()
+        self.assertFalse(sh_no.allow_overlap)
+
+    def test_overlap_single_poison_drops_cell_reps_before_poison_streak(self):
+        pl = TH.TroughPlanner(min_v=338, max_v=406, allow_overlap=True, has_trace=False, rng=random.Random(73))
+        pl.sent0_v = 388
+        pl._build_overlap_queue()
+        # Simulate v=394 already cold-skipped so v=388 runs next with pw=137 f=1, pw=137 f=0, pw=90 f=1
+        pl.overlap_vf_pruned.update({(394, 0), (394, 1)})
+        pl.overlap_queue = [c for c in pl.overlap_queue if c[0] != 394]
+
+        sh1 = pl.next_shot()
+        self.assertEqual((sh1.v_dip_mv, sh1.pw_us, sh1.fast), (388, 137, 1))
+        pl.record(sh1, "poison")
+
+        # Must immediately leave (388, 137, 1) rather than repeating the poisoned cell
+        sh2 = pl.next_shot()
+        self.assertEqual((sh2.v_dip_mv, sh2.pw_us, sh2.fast), (388, 137, 0))
+        pl.record(sh2, "poison")
+
+        # Must immediately leave (388, 137, 0) too and try a shorter dip (pw=90) instead of repeating pw=137
+        sh3 = pl.next_shot()
+        self.assertEqual((sh3.v_dip_mv, sh3.pw_us, sh3.fast), (388, 90, 1))
+        pl.record(sh3, "poison")
+        # Second poison on (388, 1) now prunes all remaining (388, 1) cells
+        self.assertIn((388, 1), pl.overlap_vf_pruned)
+        self.assertFalse(any(c[0] == 388 and c[2] == 1 for c in pl.overlap_queue))
+
+    def test_overlap_slow_short_dip_pw70_probe_geometry_boost_and_legacy_state(self):
+        pl = TH.TroughPlanner(min_v=338, max_v=406, allow_overlap=True, has_trace=False, rng=random.Random(74))
+        pl._build_overlap_queue()
+        v0 = pl.overlap_queue[0][0]
+        self.assertIn((v0, 70, 0, 171), [c[:4] for c in pl.overlap_queue])
+
+        pl.overlap_queue = [(v0, 70, 0, 171, 2)] + [c for c in pl.overlap_queue if c[:4] != (v0, 70, 0, 171)]
+        sh = pl.next_shot()
+        self.assertEqual(sh.regime, "push3_overlap")
+        self.assertEqual(sh.pw_us, 70)
+        self.assertEqual(sh.td_us, 44)
+        self.assertEqual(sh.v_restore_mv, 750)
+        self.assertEqual(sh.fast, 0)
+        self.assertEqual(sh.tv_us, 171)
+        self.assertTrue(sh.allow_overlap)
+        self.assertTrue(AS.shot_overlaps_release(sh.td_us, sh.delay_us, sh.pulses, sh.pw_us, sh.gap_us))
+        self.assertEqual(AS.validate_regime_shot(sh, floor_mv=338, min_v=338, max_v=406), [])
+
+        # Every pulse width in the boost band [67..73] overlaps t=0 and maps to vr=750 for fast=0
+        lo, hi = TH._overlap_boost_bounds(70)
+        self.assertEqual((lo, hi), (67, 73))
+        for pw_b in range(lo, hi + 1):
+            self.assertEqual(TH._overlap_td_for_pw(pw_b), 44)
+            self.assertEqual(TH._overlap_vr_for(pw_b, 0), 750)
+            self.assertTrue(AS.shot_overlaps_release(44, 117, 1, pw_b, 150))
+
+        # Hot signal on pw=70 boosts 68 and 72 inside [67..73]
+        pl.record(sh, "sent0", sent0=True)
+        head_pws = [c[1] for c in pl.overlap_queue[:4] if c[0] == v0 and c[2] == 0]
+        self.assertIn(68, head_pws)
+        self.assertIn(72, head_pws)
+
+        # Round-trip and legacy 5-tuple saved state compatibility
+        snap = pl.to_dict()
+        restored = TH.TroughPlanner.from_dict(snap, min_v=338, max_v=406, has_trace=False)
+        self.assertEqual(restored.overlap_queue[:4], pl.overlap_queue[:4])
+
 
 if __name__ == "__main__":
     unittest.main()

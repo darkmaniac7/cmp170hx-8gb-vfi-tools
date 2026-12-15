@@ -951,6 +951,9 @@ Keep an eye on `TEMP` and `FAN`. `FAN: OK, in band` is what you want.
 - To stop cleanly, press `P` (it stops after the current boot). Never pull power during a hunt.
 - If the hunt ends without a goldilocks, it simply stops; nothing was written. Try another mode or ask the bench
   owner for this card's hunt history.
+- If a manual `./cimp hunt dwell` or sweep looks binary (`under -> lost` with zero counted stalls), make sure shot 1 is
+  a benign shallow warm-up (`--warmup shallow`, now the default for `dwell`) so the deep cell runs on a parked rail
+  instead of tipping the boot on unparked shot 1 (Stage 4 adaptive modes already do this automatically).
 
 When the hunt holds a goldilocks window, CiMP moves you to Stage 5 by itself.
 

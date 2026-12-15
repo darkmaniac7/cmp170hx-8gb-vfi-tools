@@ -43,6 +43,14 @@ with no loss that depended on the shot's position. One fresh boot can now carry 
 The planner counts post-park shots as first shots (`equivalent_states` in its family files; remove it to turn that
 off).
 
+**First-shot trap in manual hunts (`--warmup shallow`):** Because the unparked first shot of a boot runs on the GPU's
+own PWM-VID geometry and is excluded from counted tallies, firing a deep target cell as shot 1 (`--warmup extra`) can
+stall or drop the link before any parked, counted shot runs at that cell, making a card look binary (`under -> lost`)
+with zero disturbed frames in the tally. Stage 4 adaptive modes (`trough`, `turbo`, `fast3d`) already fire a shallow
+conditioning shot first automatically; for manual `goldilocks_hunt.py` / `./cimp hunt dwell` campaigns, `dwell` now
+defaults to `--warmup shallow` (`[400,-60,1,198,750,1,1]`) and `tally` flags any cell whose unparked shot 1 tipped the
+boot with zero counted shots.
+
 ## 3. Slow slew and a lower restore against PCIe link loss
 
 Below some depth the GPU drops off the bus. On card E the park after such a shot found config space reading
