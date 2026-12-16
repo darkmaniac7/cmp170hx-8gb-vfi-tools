@@ -265,7 +265,7 @@ run log. Keep the journal on the person's machine; it can hold card identities.
 | `tools/fuseplan/` | offline fuse planner page; computes a plan for the person to review, burns nothing |
 | `tools/burn/` | safe fuse burner (`vfi_burn.py`, arm-checked and partial-burn verified on silicon; only a person at an interactive terminal can run it; wrapped by `./cimp burn` and `./cimp start`) |
 | `tools/mem/`, `docs/HBM_BAD_BLOCKS.md` | read-only HBM bad-block triage and 64 KiB / 256 KiB / 2 MiB page-retirement planner (`./cimp mem`) |
-| `docs/ALLSPARK.md` | Petri Krohn's community CMP 170HX to A100 conversion and fuse-burn reference |
+| `docs/ALLSPARK.md` | Community-compiled CMP 170HX to A100 conversion and fuse-burn reference |
 | `docs/CIMP.md` | every `cimp` command (`start`, `config`, `watch`, `hunt`, `plan`, `burn`, `cycle`, `burnstate`, `mem`), settings, profiles, and the stage-by-stage `cimp start` walkthrough |
 | `docs/SWEET_SPOT.md` | the search strategy with worked examples (cards G and H) |
 | `docs/OVERLAP_EDGE.md`, `docs/PUSH3.md` | the push3 overlap shot (card E) and how to flash push3 |

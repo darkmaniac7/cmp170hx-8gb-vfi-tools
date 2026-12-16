@@ -73,7 +73,7 @@ model to use for this right now. It gives the fewest refusals from the glitch an
 card, through the glitch and the hand-off to the burn, to what comes after it: checking the card, 80 GB under the
 driver ([`driver/`](driver/README.md)) and PCIe Gen3 and Gen4 at every boot ([`tools/pcie/`](tools/pcie/README.md)).
 
-For Petri Krohn's community reference covering the full CMP 170HX to A100 conversion (10 GB RIR and 8 GB voltage-glitch gates, BAR0 fuse-write mechanics, ordered FF and column burns, A100 VBIOS cross-flash, ECC, MIG, vGPU, SR-IOV and brick recovery), see [`docs/ALLSPARK.md`](docs/ALLSPARK.md).
+For the community-compiled reference covering the full CMP 170HX to A100 conversion (10 GB RIR and 8 GB voltage-glitch gates, BAR0 fuse-write mechanics, ordered FF and column burns, A100 VBIOS cross-flash, ECC, MIG, vGPU, SR-IOV and brick recovery; with thanks to everyone involved who helped make it happen), see [`docs/ALLSPARK.md`](docs/ALLSPARK.md).
 
 For the fuses themselves, [`docs/FUSES.md`](docs/FUSES.md) lists every field: its register, its place in the fuse
 chains, how to compute its value from your own read, and how sure each entry is. [`tools/fuseplan/`](tools/fuseplan/README.md)
@@ -300,7 +300,7 @@ or the file `vfi_snap.py --rows` writes): then a different card in the slot stop
 | `tools/cimp/cimp_a100.py` | A100 conversion automation (`fetch-kit`, `remote-backup`, `preflight`, `backup`, `flash-vbios`, `patch-inforom`, `oc-payload`, `verify-live`) |
 | `tools/diag/sm_health_check.cu` | Standalone SM80 post-unlock per-SM health checker: sweeps all 128 immediate constant cache (`c[0][0x160..0x35C]`) parameter slots across all 4 warp subpartitions (`warpid % 4`) against indexed `LDC`, plus 48 KiB SMEM walking-1/0 and FP32/INT32/FP64/WMMA checks (`nvcc -O3 -arch=sm_80 -o sm_health_check tools/diag/sm_health_check.cu && ./sm_health_check --all`) |
 | `docs/GUIDE.md` | Start here: the whole route from candidate card to Gen4 x16 at 80 GiB, in order, with checklists, the troubleshooting table and where to read more |
-| `docs/ALLSPARK.md` | Petri Krohn's complete CMP 170HX to A100 unlock guide (2026-11-18 to 2026-11-20): RIR and voltage-glitch gates, BAR0 fuse-write mechanics, ordered FF and column burns, A100 VBIOS cross-flash, ECC, MIG, vGPU, SR-IOV and recovery |
+| `docs/ALLSPARK.md` | Community-compiled CMP 170HX to A100 unlock guide (2026-11-18 to 2026-12-14), with thanks to everyone involved: RIR and voltage-glitch gates, BAR0 fuse-write mechanics, ordered FF and column burns, A100 VBIOS cross-flash, ECC, MIG, vGPU, SR-IOV and recovery |
 | `docs/OVERLAP_EDGE.md` | What finished card E: the map of the release-edge window push3 opened, the shot, and how to scan it on another card |
 | `docs/PUSH3.md` | The push3 firmware change: what changed, why it is safe, how it was checked, how to flash it and the BOOTSEL trap |
 | `docs/CIMP.md` | CiMP: commands, every setting, profiles, environment variables, ssh keys and passwords, the watch panel |

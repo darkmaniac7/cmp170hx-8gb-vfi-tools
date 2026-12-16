@@ -14,7 +14,7 @@ each value from a card's own read, and check a plan before anything is burned.
 Field map and record format: [cmp170hx-ffcalc](https://github.com/sayhellotojungle/cmp170hx-ffcalc) (positions checked
 against its master of 2026-11-25, `3d157f2`). Lab results:
 [GUIDE.md](GUIDE.md) and the [results page](https://cmp.wiki/wiki/Voltage-glitch_unlock:_lab_results_and_fuse_findings).
-Community records: [ALLSPARK.md](ALLSPARK.md) (Petri Krohn's A100 conversion guide) and repeaterdroid's
+Community records: [ALLSPARK.md](ALLSPARK.md) (the community-compiled A100 conversion guide) and repeaterdroid's
 [MIG, NVDEC, NVJPG and OFA write-up](https://github.com/repeaterdroid/cmp170hx-mig-nvdec-nvjpg-ofa-unlock).
 
 ## How sure each entry is
