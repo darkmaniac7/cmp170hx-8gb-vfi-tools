@@ -102,6 +102,14 @@ R_NSMI_ECC_UNCORR_LINE = re.compile(
     r"^\s*(?:DRAM|SRAM)\s+Uncorrectable(?:\s+[A-Za-z0-9-]+)*\s*:\s*(\d+)\s*$",
     re.I,
 )
+R_NSMI_ECC_CORR_LINE = re.compile(
+    r"^\s*(DRAM|SRAM)\s+Correctable(?:\s+[A-Za-z0-9-]+)*\s*:\s*(\d+)\s*$",
+    re.I,
+)
+R_NSMI_BANK_HIST_LINE = re.compile(
+    r"^\s*(Max|High|Partial|Low|None)\s*:\s*(\d+)\s+bank\(s\)\s*$",
+    re.I,
+)
 
 
 class LockBusyError(RuntimeError):
@@ -806,6 +814,12 @@ def parse_nsmi_gpu_sections(nsmi_text: str) -> list[dict[str, Any]]:
                 "uuid": hdr_uuid,
                 "fb_total_mib": None,
                 "volatile_ecc_uncorrectable": None,
+                "volatile_ecc_dram_correctable": None,
+                "volatile_ecc_sram_correctable": None,
+                "aggregate_ecc_dram_correctable": None,
+                "aggregate_ecc_sram_correctable": None,
+                "aggregate_ecc_uncorrectable": None,
+                "bank_remap_histogram": None,
                 "lines": [raw],
             }
             sub = ""
@@ -871,6 +885,39 @@ def parse_nsmi_gpu_sections(nsmi_text: str) -> list[dict[str, Any]]:
             if m_eu:
                 val = int(m_eu.group(1))
                 cur["volatile_ecc_uncorrectable"] = (cur["volatile_ecc_uncorrectable"] or 0) + val
+                continue
+            m_ec = R_NSMI_ECC_CORR_LINE.match(raw)
+            if m_ec:
+                kind = m_ec.group(1).lower()
+                val = int(m_ec.group(2))
+                if kind == "dram":
+                    cur["volatile_ecc_dram_correctable"] = (cur["volatile_ecc_dram_correctable"] or 0) + val
+                elif kind == "sram":
+                    cur["volatile_ecc_sram_correctable"] = (cur["volatile_ecc_sram_correctable"] or 0) + val
+            continue
+
+        if sub == "ecc errors" and sub2 == "aggregate":
+            m_eu = R_NSMI_ECC_UNCORR_LINE.match(raw)
+            if m_eu:
+                val = int(m_eu.group(1))
+                cur["aggregate_ecc_uncorrectable"] = (cur["aggregate_ecc_uncorrectable"] or 0) + val
+                continue
+            m_ec = R_NSMI_ECC_CORR_LINE.match(raw)
+            if m_ec:
+                kind = m_ec.group(1).lower()
+                val = int(m_ec.group(2))
+                if kind == "dram":
+                    cur["aggregate_ecc_dram_correctable"] = (cur["aggregate_ecc_dram_correctable"] or 0) + val
+                elif kind == "sram":
+                    cur["aggregate_ecc_sram_correctable"] = (cur["aggregate_ecc_sram_correctable"] or 0) + val
+            continue
+
+        if sub == "remapped rows" and sub2 == "bank remap availability histogram":
+            m_bh = R_NSMI_BANK_HIST_LINE.match(raw)
+            if m_bh:
+                if cur["bank_remap_histogram"] is None:
+                    cur["bank_remap_histogram"] = {}
+                cur["bank_remap_histogram"][m_bh.group(1).lower()] = int(m_bh.group(2))
             continue
 
     _flush()
@@ -1347,6 +1394,20 @@ def reconcile_gpu_identity(
 
     pre_only_nsmi_fallback = bool((not post_nsmi_present) and (pre_match is not None or bool(nsmi_pre.strip())))
     vol_uncorr = post_match.get("volatile_ecc_uncorrectable") if post_match else None
+    vol_dram_corr = post_match.get("volatile_ecc_dram_correctable") if post_match else None
+    vol_dram_pre = pre_match.get("volatile_ecc_dram_correctable") if pre_match else None
+    dram_has_pre = bool(isinstance(vol_dram_corr, int) and isinstance(vol_dram_pre, int) and vol_dram_corr >= vol_dram_pre)
+    vol_dram_run = (vol_dram_corr - vol_dram_pre) if dram_has_pre else vol_dram_corr
+
+    vol_sram_corr = post_match.get("volatile_ecc_sram_correctable") if post_match else None
+    vol_sram_pre = pre_match.get("volatile_ecc_sram_correctable") if pre_match else None
+    sram_has_pre = bool(isinstance(vol_sram_corr, int) and isinstance(vol_sram_pre, int) and vol_sram_corr >= vol_sram_pre)
+    vol_sram_run = (vol_sram_corr - vol_sram_pre) if sram_has_pre else vol_sram_corr
+
+    agg_dram_corr = post_match.get("aggregate_ecc_dram_correctable") if post_match else None
+    agg_sram_corr = post_match.get("aggregate_ecc_sram_correctable") if post_match else None
+    agg_uncorr = post_match.get("aggregate_ecc_uncorrectable") if post_match else None
+    bank_hist = dict(post_match["bank_remap_histogram"]) if (post_match and isinstance(post_match.get("bank_remap_histogram"), dict)) else None
     return {
         "resolved_bdf": resolved_bdf,
         "resolved_uuid": resolved_uuid,
@@ -1360,6 +1421,18 @@ def reconcile_gpu_identity(
         "pre_only_nsmi_fallback": pre_only_nsmi_fallback,
         "fb_total_mib": fb_total_mib,
         "volatile_ecc_uncorrectable": vol_uncorr,
+        "volatile_ecc_dram_correctable": vol_dram_corr,
+        "volatile_ecc_dram_correctable_pre": vol_dram_pre,
+        "volatile_ecc_dram_correctable_run": vol_dram_run,
+        "volatile_ecc_dram_has_pre": dram_has_pre,
+        "volatile_ecc_sram_correctable": vol_sram_corr,
+        "volatile_ecc_sram_correctable_pre": vol_sram_pre,
+        "volatile_ecc_sram_correctable_run": vol_sram_run,
+        "volatile_ecc_sram_has_pre": sram_has_pre,
+        "aggregate_ecc_dram_correctable": agg_dram_corr,
+        "aggregate_ecc_sram_correctable": agg_sram_corr,
+        "aggregate_ecc_uncorrectable": agg_uncorr,
+        "bank_remap_histogram": bank_hist,
     }
 
 
@@ -1662,6 +1735,16 @@ def evaluate_device_health(
     *,
     xid_info: dict[str, Any] | None = None,
     volatile_ecc_uncorrectable: int | None = None,
+    volatile_ecc_dram_correctable: int | None = None,
+    volatile_ecc_dram_correctable_run: int | None = None,
+    volatile_ecc_dram_has_pre: bool = False,
+    volatile_ecc_sram_correctable: int | None = None,
+    volatile_ecc_sram_correctable_run: int | None = None,
+    volatile_ecc_sram_has_pre: bool = False,
+    aggregate_ecc_dram_correctable: int | None = None,
+    aggregate_ecc_sram_correctable: int | None = None,
+    bank_remap_histogram: dict[str, int] | None = None,
+    bar0_hw_ecc_confirmed: bool | None = None,
     capacity_verified: bool = True,
     geom_gib: float | None = None,
     nsmi_present: bool = True,
@@ -1785,6 +1868,58 @@ def evaluate_device_health(
         and geom_gib > 0
         and not unlock_eligible
     )
+    is_cmp_did = did_norm in ("0x20c2", "0x2082")
+    ecc_sbe_trusted = bool(ecc_mode == "ON" and (not is_cmp_did or bar0_hw_ecc_confirmed is True))
+    ecc_sbe_unmeasured_reason: str | None = None
+    if ecc_mode == "OFF":
+        ecc_sbe_unmeasured_reason = "ECC off, SBEs not measured"
+    elif is_cmp_did and bar0_hw_ecc_confirmed is not True:
+        ecc_sbe_unmeasured_reason = "CMP ECC not BAR0-confirmed, SBEs not measured"
+    elif ecc_mode != "ON":
+        ecc_sbe_unmeasured_reason = "ECC mode unknown, SBEs not measured"
+
+    dram_corr_run = volatile_ecc_dram_correctable_run if volatile_ecc_dram_correctable_run is not None else volatile_ecc_dram_correctable
+    sram_corr_run = volatile_ecc_sram_correctable_run if volatile_ecc_sram_correctable_run is not None else volatile_ecc_sram_correctable
+    dram_scope = "during run" if volatile_ecc_dram_has_pre else "since driver load"
+    sram_scope = "during run" if volatile_ecc_sram_has_pre else "since driver load"
+
+    ecc_warnings: list[str] = []
+    if isinstance(dram_corr_run, int) and dram_corr_run > 0:
+        agg_txt = (", aggregate=%d" % aggregate_ecc_dram_correctable) if isinstance(aggregate_ecc_dram_correctable, int) else ""
+        vol_txt = (", total volatile=%d" % volatile_ecc_dram_correctable) if (isinstance(volatile_ecc_dram_correctable, int) and volatile_ecc_dram_correctable != dram_corr_run) else ""
+        ecc_warnings.append(
+            "HBM DRAM ECC corrected %d volatile single-bit error(s) %s%s%s; not zero-SBE clean (check HBM clock and cooling)"
+            % (dram_corr_run, dram_scope, vol_txt, agg_txt)
+        )
+    if isinstance(sram_corr_run, int) and sram_corr_run > 0:
+        s_agg_txt = (", aggregate=%d" % aggregate_ecc_sram_correctable) if isinstance(aggregate_ecc_sram_correctable, int) else ""
+        s_vol_txt = (", total volatile=%d" % volatile_ecc_sram_correctable) if (isinstance(volatile_ecc_sram_correctable, int) and volatile_ecc_sram_correctable != sram_corr_run) else ""
+        ecc_warnings.append(
+            "On-die SRAM ECC corrected %d volatile single-bit error(s) %s%s%s (L2/register file, not HBM)"
+            % (sram_corr_run, sram_scope, s_vol_txt, s_agg_txt)
+        )
+    bank_hist_clean = dict(bank_remap_histogram) if isinstance(bank_remap_histogram, dict) and bank_remap_histogram else None
+    bank_degraded: list[str] = []
+    if bank_hist_clean:
+        for bk in ("low", "none"):
+            cnt = int(bank_hist_clean.get(bk) or 0)
+            if cnt > 0:
+                bank_degraded.append("%s=%d" % (bk, cnt))
+        if bank_degraded:
+            ecc_warnings.append(
+                "Row Remapper bank headroom degraded (%s bank(s)); check HBM clock and cooling"
+                % ", ".join(bank_degraded)
+            )
+
+    if isinstance(dram_corr_run, int) and dram_corr_run > 0:
+        zero_sbe_clean: bool | None = False
+    elif bank_degraded:
+        zero_sbe_clean = False
+    elif ecc_sbe_trusted and dram_corr_run == 0:
+        zero_sbe_clean = True
+    else:
+        zero_sbe_clean = None
+
     return {
         "status": status,
         "app_passed": app_passed,
@@ -1799,10 +1934,23 @@ def evaluate_device_health(
         "snapshot_already_at_ceiling": snapshot_already_at_ceiling,
         "snapshot_unlockable_gib": snapshot_unlockable_gib,
         "blockers": blockers,
+        "warnings": ecc_warnings,
         "target_xids": list(xi.get("target_xids") or []),
         "other_gpu_xids": list(xi.get("other_gpu_xids") or []),
         "fatal_xids": fatal_xids,
         "volatile_ecc_uncorrectable": volatile_ecc_uncorrectable,
+        "volatile_ecc_dram_correctable": volatile_ecc_dram_correctable,
+        "volatile_ecc_dram_correctable_run": dram_corr_run,
+        "volatile_ecc_dram_has_pre": bool(volatile_ecc_dram_has_pre),
+        "volatile_ecc_sram_correctable": volatile_ecc_sram_correctable,
+        "volatile_ecc_sram_correctable_run": sram_corr_run,
+        "volatile_ecc_sram_has_pre": bool(volatile_ecc_sram_has_pre),
+        "aggregate_ecc_dram_correctable": aggregate_ecc_dram_correctable,
+        "aggregate_ecc_sram_correctable": aggregate_ecc_sram_correctable,
+        "ecc_sbe_trusted": ecc_sbe_trusted,
+        "ecc_sbe_unmeasured_reason": ecc_sbe_unmeasured_reason,
+        "bank_remap_histogram": bank_hist_clean,
+        "zero_sbe_clean": zero_sbe_clean,
     }
 
 
@@ -1862,6 +2010,22 @@ def compute_ifttt_next_step(
     xid64 = any(int(x.get("xid", -1)) == 64 for x in target_xids)
     xid63 = any(int(x.get("xid", -1)) == 63 for x in target_xids)
     vol_uncorr = dh.get("volatile_ecc_uncorrectable")
+    dram_corr_run = dh.get("volatile_ecc_dram_correctable_run")
+    if dram_corr_run is None:
+        dram_corr_run = dh.get("volatile_ecc_dram_correctable")
+    dram_has_pre = bool(dh.get("volatile_ecc_dram_has_pre"))
+    dram_scope = "during run" if dram_has_pre else "since driver load"
+    sram_corr_run = dh.get("volatile_ecc_sram_correctable_run")
+    if sram_corr_run is None:
+        sram_corr_run = dh.get("volatile_ecc_sram_correctable")
+    sram_has_pre = bool(dh.get("volatile_ecc_sram_has_pre"))
+    sram_scope = "during run" if sram_has_pre else "since driver load"
+    ecc_sbe_trusted = bool(dh.get("ecc_sbe_trusted"))
+    ecc_sbe_unmeasured_reason = dh.get("ecc_sbe_unmeasured_reason")
+    bank_hist = dh.get("bank_remap_histogram") if isinstance(dh.get("bank_remap_histogram"), dict) else None
+    bank_degraded = bool(bank_hist and (int(bank_hist.get("low") or 0) > 0 or int(bank_hist.get("none") or 0) > 0))
+    has_hbm_sbe_caution = (isinstance(dram_corr_run, int) and dram_corr_run > 0) or bank_degraded
+    has_sram_sbe_caution = isinstance(sram_corr_run, int) and sram_corr_run > 0
     dmesg_complete = dh.get("dmesg_capture_complete")
     health_complete = dh.get("health_evidence_complete")
     dev_id = dh.get("dev_id")
@@ -2051,6 +2215,26 @@ def compute_ifttt_next_step(
             snapshot_already_at_ceiling=snap_at_ceiling,
             snapshot_unlockable_gib=snap_unlockable_gib,
         ):
+            if has_hbm_sbe_caution or has_sram_sbe_caution:
+                notes_64 = []
+                if isinstance(dram_corr_run, int) and dram_corr_run > 0:
+                    notes_64.append("%d volatile HBM DRAM ECC SBE(s) %s" % (dram_corr_run, dram_scope))
+                if bank_degraded and bank_hist:
+                    notes_64.append("bank headroom low=%d/none=%d" % (int(bank_hist.get("low") or 0), int(bank_hist.get("none") or 0)))
+                if has_sram_sbe_caution:
+                    notes_64.append("%d on-die SRAM ECC SBE(s) %s" % (sram_corr_run, sram_scope))
+                return {
+                    "stage": "unlock_80gb",
+                    "code": "UNLOCK_READY_RETEST_80GB",
+                    "severity": "yellow",
+                    "geom_gib": geom,
+                    "headline": "%s baseline passed with %s (0 DBEs); check HBM clock and cooling before or after 80 GiB / native A100 unlock and re-test." % (geom_label, " and ".join(notes_64)),
+                    "steps": [
+                        "Keep this card-bound private (0600) receipt (including volatile ECC SBE counts) as your pre-unlock 64 GiB baseline.",
+                        "Proceed to the 80 GiB FBP unlock (or full native A100 conversion with col_ecc + col_row_remap + InfoROM EEN/ECC/RRL).",
+                        "After cold-booting on 80 GiB geometry, re-run `cimp mem run` and verify volatile DRAM SBEs settle to 0.",
+                    ],
+                }
             return {
                 "stage": "unlock_80gb",
                 "code": "UNLOCK_READY_RETEST_80GB",
@@ -2064,27 +2248,73 @@ def compute_ifttt_next_step(
                 ],
             }
 
-        # 4f. Clean verified 80 GiB+ with healthy device telemetry -> verified clean 80 GiB!
+        # 4f/4g. Clean verified 80 GiB+ or other verified ceiling geometry.
+        # HBM verdict uses DRAM correctable SBEs only; on-die SRAM SBEs are reported separately.
+        # Only claim "0 volatile DRAM ECC SBEs" when ECC is ON and (on CMP DIDs) BAR0-confirmed.
+        clean_code = "VERIFIED_CLEAN_80GB" if geom >= 76.0 else "VERIFIED_CLEAN"
+        if has_hbm_sbe_caution:
+            caution_parts = []
+            if isinstance(dram_corr_run, int) and dram_corr_run > 0:
+                caution_parts.append("%d volatile HBM DRAM ECC corrected SBE(s) %s" % (dram_corr_run, dram_scope))
+            if bank_degraded and bank_hist:
+                caution_parts.append(
+                    "bank headroom low=%d/none=%d" % (int(bank_hist.get("low") or 0), int(bank_hist.get("none") or 0))
+                )
+            if has_sram_sbe_caution:
+                caution_parts.append("%d on-die SRAM ECC SBE(s) %s" % (sram_corr_run, sram_scope))
+            return {
+                "stage": "complete",
+                "code": clean_code,
+                "severity": "yellow",
+                "geom_gib": geom,
+                "headline": "Memtest passed on %s with %s (0 DBEs, Pending: No); not zero-SBE clean, check HBM clock and cooling or re-test before calling spotless."
+                % (geom_label, " and ".join(caution_parts)),
+                "steps": [
+                    "Run `nvidia-smi -q -d ECC,ROW_REMAPPER,TEMPERATURE,CLOCK` to inspect HBM DRAM SBE counts, HBM clock, bank remap histogram, and thermals.",
+                    "Re-run a 5-minute `cimp mem run` at stock HBM clocks to confirm volatile DRAM SBEs settle to 0 before HBM overclocking or production sign-off.",
+                    "Archive the card-bound private (0600) receipt with the ECC SBE count for provenance.",
+                ],
+            }
+        if has_sram_sbe_caution:
+            dram_note = "0 DRAM SBEs, " if (ecc_sbe_trusted and dram_corr_run == 0) else ""
+            return {
+                "stage": "complete",
+                "code": clean_code,
+                "severity": "yellow",
+                "geom_gib": geom,
+                "headline": "Memtest passed on %s HBM (%s0 DBEs, Pending: No), but on-die SRAM ECC corrected %d volatile SBE(s) %s (L2/register file, not HBM); check GPU core clock/voltage and cooling."
+                % (geom_label, dram_note, sram_corr_run, sram_scope),
+                "steps": [
+                    "On-die SRAM SBEs reflect L2 cache or register-file ECC corrections rather than HBM memory.",
+                    "Inspect GPU core clock/voltage offset and GPU core thermals, then re-run `cimp mem run`.",
+                    "Archive the card-bound private (0600) receipt for provenance.",
+                ],
+            }
+        if ecc_sbe_trusted and dram_corr_run == 0:
+            sbe_note = ", 0 volatile DRAM ECC SBEs"
+        elif ecc_sbe_unmeasured_reason and (rt.get("ecc_mode") is not None or did_norm in ("0x20c2", "0x2082")):
+            sbe_note = ", %s" % ecc_sbe_unmeasured_reason
+        else:
+            sbe_note = ""
         if geom >= 76.0:
             return {
                 "stage": "complete",
                 "code": "VERIFIED_CLEAN_80GB",
                 "severity": "green",
                 "geom_gib": geom,
-                "headline": "Verified CLEAN on %s HBM geometry (0 failing addresses, pass banner confirmed, healthy device telemetry); card cleared for production." % geom_label,
+                "headline": "Verified CLEAN on %s HBM geometry (0 failing addresses%s, pass banner confirmed, healthy device telemetry); card cleared for production." % (geom_label, sbe_note),
                 "steps": [
                     "Archive the card-bound private (0600) receipt for provenance.",
                     "No software page retirement or FBP fuse work is needed.",
                 ],
             }
 
-        # 4g. Other verified geometries (e.g. 40 GiB A100, 48 GiB 10 GB CMP, or 64 GiB already at non-defective ceiling)
         return {
             "stage": "complete",
             "code": "VERIFIED_CLEAN",
             "severity": "green",
             "geom_gib": geom,
-            "headline": "Verified CLEAN on %s HBM geometry (0 failing addresses, pass banner confirmed, healthy device telemetry); card cleared for production (64->80 GiB CMP unlock does not apply)." % geom_label,
+            "headline": "Verified CLEAN on %s HBM geometry (0 failing addresses%s, pass banner confirmed, healthy device telemetry); card cleared for production (64->80 GiB CMP unlock does not apply)." % (geom_label, sbe_note),
             "steps": [
                 "Archive the card-bound private (0600) receipt for provenance.",
                 "No software page retirement or FBP fuse work is needed.",
@@ -3980,6 +4210,15 @@ def run_mem_e2e(
             triage_rep,
             xid_info=xid_info,
             volatile_ecc_uncorrectable=id_info["volatile_ecc_uncorrectable"],
+            volatile_ecc_dram_correctable=id_info.get("volatile_ecc_dram_correctable"),
+            volatile_ecc_dram_correctable_run=id_info.get("volatile_ecc_dram_correctable_run"),
+            volatile_ecc_dram_has_pre=bool(id_info.get("volatile_ecc_dram_has_pre")),
+            volatile_ecc_sram_correctable=id_info.get("volatile_ecc_sram_correctable"),
+            volatile_ecc_sram_correctable_run=id_info.get("volatile_ecc_sram_correctable_run"),
+            volatile_ecc_sram_has_pre=bool(id_info.get("volatile_ecc_sram_has_pre")),
+            aggregate_ecc_dram_correctable=id_info.get("aggregate_ecc_dram_correctable"),
+            aggregate_ecc_sram_correctable=id_info.get("aggregate_ecc_sram_correctable"),
+            bank_remap_histogram=id_info.get("bank_remap_histogram"),
             capacity_verified=cap_verified,
             geom_gib=inferred_vram,
             nsmi_present=id_info["nsmi_present"],
@@ -3990,6 +4229,28 @@ def run_mem_e2e(
             snapshot_unlockable_gib=snap_unlock_g,
         )
         triage_rep["device_health"] = device_health
+        if any(id_info.get(k) is not None for k in (
+            "volatile_ecc_dram_correctable", "volatile_ecc_sram_correctable",
+            "volatile_ecc_uncorrectable", "aggregate_ecc_dram_correctable",
+            "aggregate_ecc_sram_correctable", "aggregate_ecc_uncorrectable",
+        )):
+            triage_rep.setdefault("runtime_context", {})["ecc_counters"] = {
+                "volatile_dram_correctable": id_info.get("volatile_ecc_dram_correctable"),
+                "volatile_dram_correctable_run": id_info.get("volatile_ecc_dram_correctable_run"),
+                "volatile_sram_correctable": id_info.get("volatile_ecc_sram_correctable"),
+                "volatile_sram_correctable_run": id_info.get("volatile_ecc_sram_correctable_run"),
+                "volatile_uncorrectable": id_info.get("volatile_ecc_uncorrectable"),
+                "aggregate_dram_correctable": id_info.get("aggregate_ecc_dram_correctable"),
+                "aggregate_sram_correctable": id_info.get("aggregate_ecc_sram_correctable"),
+                "aggregate_uncorrectable": id_info.get("aggregate_ecc_uncorrectable"),
+            }
+        if id_info.get("bank_remap_histogram"):
+            triage_rep.setdefault("runtime_context", {}).setdefault("hw_remapped_rows", {})["bank_histogram"] = dict(
+                id_info["bank_remap_histogram"]
+            )
+        for w_msg in (device_health.get("warnings") or []):
+            if w_msg not in triage_rep.setdefault("warnings", []):
+                triage_rep["warnings"].append(w_msg)
         return triage_rep, device_health, inferred_vram, cap_verified, cap_source
 
     # If temp-driver restore failed, preserve captured evidence and return ok=False without saving a verified receipt

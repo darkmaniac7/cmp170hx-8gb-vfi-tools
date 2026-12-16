@@ -189,11 +189,28 @@ def cmd_mem_run(cimp_mod=None, profile: str = "default", argv: list[str] | None 
         print("")
     dh = res.get("device_health")
     if isinstance(dh, dict):
-        print("Device Health: status=%s app_passed=%s cleared_for_production=%s" % (
-            dh.get("status", "?"), dh.get("app_passed"), dh.get("cleared_for_production")
+        ecc_s = ""
+        v_dram = dh.get("volatile_ecc_dram_correctable_run")
+        v_sram = dh.get("volatile_ecc_sram_correctable_run")
+        v_dbe = dh.get("volatile_ecc_uncorrectable")
+        if v_dram is not None or v_dbe is not None:
+            ecc_s = " hbm_dram_sbe=%s ecc_dbe=%s" % (
+                v_dram if v_dram is not None else "-",
+                v_dbe if v_dbe is not None else "-",
+            )
+        if v_sram is not None and v_sram > 0:
+            ecc_s += " ondie_sram_sbe=%s" % v_sram
+        bh = dh.get("bank_remap_histogram")
+        if isinstance(bh, dict) and bh:
+            tot_b = sum(int(v) for v in bh.values())
+            ecc_s += " banks_max=%d/%d" % (int(bh.get("max") or 0), tot_b)
+        print("Device Health: status=%s app_passed=%s cleared_for_production=%s%s" % (
+            dh.get("status", "?"), dh.get("app_passed"), dh.get("cleared_for_production"), ecc_s
         ))
         for blk in (dh.get("blockers") or []):
             print("  [!] %s" % blk)
+        for wrn in (dh.get("warnings") or []):
+            print("  [~] %s" % wrn)
         print("")
     if isinstance(res.get("ifttt"), dict):
         for ln in mr.format_ifttt_lines(res["ifttt"]):

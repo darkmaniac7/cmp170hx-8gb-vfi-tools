@@ -88,7 +88,7 @@ With one profile called `default` you can leave `--profile` out.
 - After a fault or a stop, refusals carry the half-taken row rule instead of plain cold-cycle advice, and a second
   session's burn is refused as `another burn is live in another session` (Section 4).
 - Media sweep Mode A (`--log`) needs the same typed `I RAN THE SWEEP <card>` as Mode B (Section 7).
-- Yellow stays a separate pass after Green; a combined Green and Yellow pass is planned for a later release
+- Yellow and Red can now be combined with Green Core in a single-pass 1-shot plan (Stage 2 `[R]` -> `ALL`) or burned in a separate Pass 2 after Green
   (Section 7).
 
 ## Every typed word in one table
@@ -695,7 +695,7 @@ human at a real terminal, never by a script:
 
 | Word | When it appears | Plain meaning |
 |---|---|---|
-| `BURN ALL` | Stage 6 `[A]` BurnAll (Green Core plans only) | "Burn all locked Green Core rows continuously after one `BURN <n>`." |
+| `BURN ALL` | Stage 6 `[A]` BurnAll (Green, Yellow, Red, or Combined plans) | "Burn all locked column writes and FF rows continuously after one `BURN <n>`." |
 | `ABANDON <card>` | Stage 7 `[A]`, after a burn that could not be verified | "Give up on proving this burn; mark the card suspect and require a new plan." |
 | `SUSPECT` | Stage 7 `[S]` or `[U]` after a faulted burn | "I have reviewed the fault record; let me continue." |
 | `MEDIA OK <card>` | Stage 7 `[K]`, only for media groups | "I ran the real video and JPEG decode tests on the bench and they passed." |
@@ -2114,7 +2114,7 @@ changes.
 | `INIT BENCH <id>` | `./cimp --profile <p> config --init-bench-id` | Writes the bench identity file the first time | No |
 | `REANCHOR <profile>` | `./cimp --profile <p> config --reanchor-bench-id` | Owner repairs a missing or damaged bench identity file | No |
 | `REBIND <profile>` | `./cimp burnstate rebind --profile <p>` | Owner moves a profile to a changed bench identity | No |
-| `BURN ALL` | Stage 6 `[A]` BurnAll | Runs continuous Green Core rows after one `BURN <n>` (Green Core only) | No |
+| `BURN ALL` | Stage 6 `[A]` BurnAll | Runs continuous column writes and FF rows after one `BURN <n>` (all tiers) | No |
 | `I RAN THE SWEEP` | Media plans | Confirms the media sweep was run on this card | No |
 | `MEDIA OK <card>` | Stage 7 `[K]` | Owner confirms media decode tests passed after a burn | No |
 
@@ -3571,7 +3571,7 @@ B
 1. `BURN 2`: the number of records.
 2. `GO 266` then `GO 267`: one per row, using the row number on screen.
 
-Press `B` again to launch the step-by-step burn (`[A]` BurnAll is refused for Yellow, Red, and column-write plans):
+Press `B` for step-by-step burn (or `A` for continuous `[A]` BurnAll after typed `BURN ALL` and one `BURN <n>`):
 
 ```
 B
@@ -4247,12 +4247,15 @@ Remapper telemetry, unified activity timeline, and collapsible multi-boot power-
 
 ![Stage 2 memtest_vulkan v0.5.0 Live Pass and VERIFIED_CLEAN_80GB IFTTT](img/10-v22-features/10-v22-features-05-stage2-mem-run.png)
 
-#### Stage 6 `[A]` BurnAll (Green Core Only) & Native A100 Ordering
+#### Stage 6 `[A]` BurnAll (All Tiers) & 1-Shot Native A100 Conversion
 
-- **Stage 6 `[A]` BurnAll (Green Core only)**: burns all locked Green Core rows (`compute`, `memory`, `pcie`)
-  continuously after typed `BURN ALL` in the TUI and a single `BURN <n>` inside `vfi_burn` (verifying OTP read-back
-  and controller health after every row). Explicitly refused for Yellow, Red, or column-write plans, which always use
-  `[B]` StepBurn.
+- **Stage 6 `[A]` BurnAll (all tiers)**: burns all locked column writes and FF rows continuously across Green,
+  Yellow, Red, and Combined 1-shot plans after typed `BURN ALL` in the TUI and a single `BURN <n>` inside `vfi_burn`
+  (verifying OTP read-back and controller health after every write; `--yes` remains forbidden for Yellow and Red).
+- **1-shot Green + Yellow + Red + A100 (`[R]` -> `ALL`)**: on a stock cold `--ext` snapshot (after backing up stock
+  VBIOS + InfoROM with Stage 2 `[K]`), Stage 2 `[R]` -> `ALL` plans every pending Green Core, Yellow MIG/media, and
+  Red A100 fuse (auto-skipping `col_ecc`/`col_row_remap` on `(1,1)` ECC-kill dies and placing `a100_devid` dead last)
+  so a full native A100 conversion completes in a single Goldilocks hold.
 - **`./cimp pico ...`**: verify and flash fresh RP2350 Pico 2 firmware (`lab-psr1-push3`, Stage 1 and Stage 4 `[U]`).
 - **`./cimp a100 ...` & `./cimp media test`**: full software-only native A100 conversion (`fetch-kit`, `remote-backup`,
   `preflight`, `backup`, `flash-vbios`, `patch-inforom`, `oc-payload`, `verify-live`; Stage 2 `[D]`/`[K]`/`[R]` and
@@ -4367,7 +4370,7 @@ words so it can type it, say no.
 |---|---|---|
 | `GO <row>` (for example `GO 251`) | the burn screen, once per row | "Burn exactly this one fuse row now." The number is the real row shown on screen. A typo just asks again. |
 | `BURN <n>` (for example `BURN 15`) | the burn screen, once, before the first row | "Yes, start burning these n rows." |
-| `BURN ALL` | Stage 6 `[A]` BurnAll (Green Core only) | "Burn all locked Green Core rows continuously after one `BURN <n>`." |
+| `BURN ALL` | Stage 6 `[A]` BurnAll (all tiers) | "Burn all locked column writes and FF rows continuously after one `BURN <n>`." |
 | `I RAN THE SWEEP <card>` | the media sweep tool | "I personally ran the media sweep on the bench for this card." |
 | `MEDIA OK <card>` | Stage 7 `[K]` or `./cimp burnstate ack-media --card <card>` | "I tested video and JPEG decode on the bench myself and they work." |
 | `ABANDON <card>` | Stage 7 `[A]` or `./cimp burnstate clear-verify --card <card>` | "I give up proving this burn; mark it suspect and make me plan again." |

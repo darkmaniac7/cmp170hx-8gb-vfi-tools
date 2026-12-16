@@ -67,7 +67,7 @@ Die ID on Stage 1 `[R]` cold read (matching an existing card or minting `die_<8h
 | 3 Brief | read, `S`, then `Enter` | | Every invariant `PASS`, then `Bench plan synced & SHA verified` |
 | 4 Auto-Hunt | `1` (or `3`), `G` | `HUNT` | `RUNNER: RUNNING`, `STARTING (waiting for the first runner log)`; wait for `GOLDILOCKS HELD` (it moves to Stage 5 by itself) |
 | 5 Hold Gate | read the brief, `C`, then `B` | | Four `[PASS]` lines, then `CONFIRMED` and `READY` |
-| 6 Burn | `B` (StepBurn) or `A` (Green Core BurnAll) | `BURN <n>`, then `GO <row>` per row (or `BURN ALL` then one `BURN <n>` for Green Core) | `programmed ..., read back OK` per row, then `BURN COMPLETE (rc=0)`; `Enter` opens Stage 7 |
+| 6 Burn | `B` (StepBurn) or `A` (BurnAll) | `BURN <n>`, then `GO <row>` per row (or `BURN ALL` then one `BURN <n>` for any tier) | `programmed ..., read back OK` per row, then `BURN COMPLETE (rc=0)`; `Enter` opens Stage 7 |
 | 7 Verify | `C` | `CYCLE` | `COLD CYCLE VERIFIED: boot_id changed` |
 | | `V` | | `[COMPLETE] ALL TARGETS VERIFIED ON COLD BOOT!` and `fuseplan no-op check: OK` |
 | | `Q` | | CiMP exits |
@@ -91,7 +91,7 @@ Rules for the stages:
 - **Stage 5:** do **not** press `A` (ArmCheck). It uses up the held window.
 - **Stage 6:** `[B]` burns row by row (`BURN <n>`, then `GO <row>` using the row number printed on screen, not 1, 2,
   3; a typo just asks again; type `STOP` or Ctrl-C between rows to stop cleanly, then go straight to Stage 7). For
-  Green Core plans only, `[A]` BurnAll runs all rows continuously after typed `BURN ALL` and one `BURN <n>` (never
+  Green, Yellow, Red, or Combined 1-shot plans, `[A]` BurnAll runs all column writes and FF rows continuously after typed `BURN ALL` and one `BURN <n>` (never
   available for Yellow/Red/column writes). The burner's last line names `vfi_snap.py` and `vfi_burn.py verify`: Stage
   7 runs those for you.
 - **Stage 7:** never press Ctrl-C while the bench is power cycling. Always `[C]` before `[V]`. After `COMPLETE`,

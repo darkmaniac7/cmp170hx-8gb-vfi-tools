@@ -2553,17 +2553,40 @@ def _normalize_runtime_context(raw: dict | None) -> dict:
     ret_val = int(ret_raw) if (ret_raw is not None and not isinstance(ret_raw, bool)) else None
     corr_raw = hw_in.get("correctable")
     uncorr_raw = hw_in.get("uncorrectable")
-    return {
+    hw_out = {
+        "correctable": int(corr_raw) if (corr_raw is not None and not isinstance(corr_raw, bool)) else None,
+        "uncorrectable": int(uncorr_raw) if (uncorr_raw is not None and not isinstance(uncorr_raw, bool)) else None,
+        "pending": _parse_bool_flag(hw_in.get("pending")) if hw_in.get("pending") is not None else None,
+        "failure_occurred": _parse_bool_flag(hw_in.get("failure_occurred")) if hw_in.get("failure_occurred") is not None else None,
+    }
+    bh_in = hw_in.get("bank_histogram")
+    if isinstance(bh_in, dict) and bh_in:
+        bh_out = {}
+        for bk in ("max", "high", "partial", "low", "none"):
+            v = bh_in.get(bk)
+            if v is not None and not isinstance(v, bool):
+                bh_out[bk] = int(v)
+        if bh_out:
+            hw_out["bank_histogram"] = bh_out
+    out_ctx = {
         "ecc_mode": ecc_val,
         "driver_build": drv_val,
         "driver_retired_pages_64k": ret_val,
-        "hw_remapped_rows": {
-            "correctable": int(corr_raw) if (corr_raw is not None and not isinstance(corr_raw, bool)) else None,
-            "uncorrectable": int(uncorr_raw) if (uncorr_raw is not None and not isinstance(uncorr_raw, bool)) else None,
-            "pending": _parse_bool_flag(hw_in.get("pending")) if hw_in.get("pending") is not None else None,
-            "failure_occurred": _parse_bool_flag(hw_in.get("failure_occurred")) if hw_in.get("failure_occurred") is not None else None,
-        },
+        "hw_remapped_rows": hw_out,
     }
+    ec_in = src.get("ecc_counters")
+    if isinstance(ec_in, dict) and ec_in:
+        ec_out = {}
+        for ek in ("volatile_dram_correctable", "volatile_dram_correctable_run",
+                   "volatile_sram_correctable", "volatile_sram_correctable_run",
+                   "volatile_uncorrectable",
+                   "aggregate_dram_correctable", "aggregate_sram_correctable",
+                   "aggregate_uncorrectable"):
+            v = ec_in.get(ek)
+            ec_out[ek] = int(v) if (v is not None and not isinstance(v, bool)) else None
+        if any(v is not None for v in ec_out.values()):
+            out_ctx["ecc_counters"] = ec_out
+    return out_ctx
 
 
 def save_receipt(rep: dict, path: str) -> str:
@@ -2995,6 +3018,33 @@ def format_report_lines(rep: dict, gran_filter: str = "all") -> list[str]:
                 _fmt_opt(hw.get("pending"), "-"),
                 _fmt_opt(hw.get("failure_occurred"), "-"),
             )
+        )
+    ec = rctx.get("ecc_counters") or {}
+    if any(ec.get(k) is not None for k in ("volatile_dram_correctable", "volatile_dram_correctable_run", "volatile_uncorrectable", "aggregate_dram_correctable")):
+        ctx_parts.append(
+            "hbm_dram_sbe(run=%s,vol=%s,agg=%s) ecc_dbe(vol=%s)"
+            % (
+                _fmt_opt(ec.get("volatile_dram_correctable_run"), "-"),
+                _fmt_opt(ec.get("volatile_dram_correctable"), "-"),
+                _fmt_opt(ec.get("aggregate_dram_correctable"), "-"),
+                _fmt_opt(ec.get("volatile_uncorrectable"), "-"),
+            )
+        )
+    if any(ec.get(k) is not None for k in ("volatile_sram_correctable", "volatile_sram_correctable_run", "aggregate_sram_correctable")):
+        ctx_parts.append(
+            "ondie_sram_sbe(run=%s,vol=%s,agg=%s)"
+            % (
+                _fmt_opt(ec.get("volatile_sram_correctable_run"), "-"),
+                _fmt_opt(ec.get("volatile_sram_correctable"), "-"),
+                _fmt_opt(ec.get("aggregate_sram_correctable"), "-"),
+            )
+        )
+    bh = hw.get("bank_histogram") if isinstance(hw, dict) else None
+    if isinstance(bh, dict) and bh:
+        tot_b = sum(int(v) for v in bh.values())
+        ctx_parts.append(
+            "banks(max=%d/%d,low=%d,none=%d)"
+            % (int(bh.get("max") or 0), tot_b, int(bh.get("low") or 0), int(bh.get("none") or 0))
         )
     if ctx_parts:
         out.append("runtime context: %s" % "  ".join(ctx_parts))

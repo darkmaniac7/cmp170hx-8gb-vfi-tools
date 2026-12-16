@@ -983,20 +983,7 @@
     return out;
   }
 
-  function finalGpcDisableOf(card, groups, current) {
-    var w = card.words || {};
-    if (groups.compute) {
-      var gd = wordOr(w, 'gpc_defective');
-      return gd !== undefined ? (gd & 0xff) : 0;
-    }
-    if (current && current.gpc_disable !== undefined) {
-      return current.gpc_disable & 0xff;
-    }
-    var gl = liveWord(w, 'gpc_disable');
-    return gl !== undefined ? (gl & 0xff) : 0;
-  }
-
-  /* Targets by ffcalc's rule: floorsweep fields target their defective word, SYS_PIPE ORs final GPC_DISABLE, PCIe goes to 0, media uses media_keep_off. */
+  /* Targets by lab rule: floorsweep and SYS_PIPE fields target their defective word directly, PCIe goes to 0, media uses media_keep_off. */
   function resolveTargets(card, groups, current, mediaKeepOff) {
     var targets = {};
     var missing = [];
@@ -1230,10 +1217,6 @@
   function checkGreenComplete(card, groups, current, refusals) {
     var anyExt = EXTENDED_GROUPS.some(function (g) { return groups[g]; });
     if (!anyExt) { return; }
-    var coreSelected = CORE_GROUPS.filter(function (g) { return groups[g]; });
-    if (coreSelected.length) {
-      refusals.push('extended groups must be planned in a separate pass after Green is verified cold (uncheck core groups compute/memory/pcie)');
-    }
     var w = card.words || {};
     FIELDS.forEach(function (f) {
       if (CORE_GROUPS.indexOf(f.group) < 0) { return; }
@@ -1243,7 +1226,7 @@
       } else {
         var def = wordOr(w, f.defectKey);
         if (def === undefined) {
-          refusals.push('extended groups need a completed Green burn verified cold: snapshot lacks ' + f.defectKey + ' for ' + f.key);
+          refusals.push('extended groups require completed Green or core group selected: snapshot lacks ' + f.defectKey + ' for ' + f.key);
           return;
         }
         if (def > fieldMask(f.width)) {
@@ -1252,9 +1235,9 @@
         }
         greenTarget = (def & fieldMask(f.width)) >>> 0;
       }
-      if (current[f.key] !== greenTarget) {
-        refusals.push('extended groups need a completed Green burn verified cold: ' +
-          f.key + ' is ' + pyHex(current[f.key]) + ', Green target ' + pyHex(greenTarget));
+      if (current[f.key] !== greenTarget && !groups[f.group]) {
+        refusals.push('extended groups require ' + f.key + ' already at Green target ' + pyHex(greenTarget) +
+          ' (currently ' + pyHex(current[f.key]) + ') or core group ' + f.group + ' selected in the same plan');
       }
     });
   }
@@ -1397,10 +1380,6 @@
 
   function resolveAndCheckRed(card, groups, redSelected, base, current, devidOpts, targets, refusals, warnings) {
     if (!redSelected.length) { return { columnWrites: [], redCurrent: {} }; }
-    var coreSelected = CORE_GROUPS.filter(function (g) { return groups[g]; });
-    if (coreSelected.length) {
-      refusals.push('Red groups must be planned in a separate pass after Green is verified cold (uncheck core groups compute/memory/pcie).');
-    }
     var w = card.words || {};
     FIELDS.forEach(function (f) {
       if (CORE_GROUPS.indexOf(f.group) < 0) { return; }
@@ -1410,14 +1389,14 @@
       } else {
         var def = wordOr(w, f.defectKey);
         if (def === undefined) {
-          refusals.push('Red groups require a completed Green burn verified cold: snapshot lacks ' + f.defectKey + '.');
+          refusals.push('Red groups require completed Green or core group selected: snapshot lacks ' + f.defectKey + '.');
           return;
         }
         greenTarget = (def & fieldMask(f.width)) >>> 0;
       }
-      if (current[f.key] !== greenTarget) {
-        refusals.push('Red groups require a completed Green burn verified cold: ' +
-          f.key + ' is ' + pyHex(current[f.key]) + ', Green target ' + pyHex(greenTarget) + '.');
+      if (current[f.key] !== greenTarget && !groups[f.group]) {
+        refusals.push('Red groups require ' + f.key + ' already at Green target ' + pyHex(greenTarget) +
+          ' (currently ' + pyHex(current[f.key]) + ') or core group ' + f.group + ' selected in the same plan.');
       }
     });
 
@@ -1818,8 +1797,19 @@
         if (!hasBlock(base, chain, block)) {
           report.refusals.push('Chain ' + chain + ' block ' + block + ' needs a change, but no FF row holds a record for it, so its other bits are unknown (ffcalc would assume 0). Not planning it.');
         }
+        var blkDiff = (ov ^ nv) & 0xffff;
+        var blkStart = block * 16;
+        var blkEnd = blkStart + 16;
         changed.push({ chain: chain, block: block, oldValue: ov, newValue: nv, changes: ch, groups: gs,
-          fields: selected.filter(function (f) { return f.chain === chain && blocksTouched(f).indexOf(block) >= 0; }).map(function (f) { return f.key; }) });
+          fields: selected.filter(function (f) {
+            if (f.chain !== chain) { return false; }
+            var lo = Math.max(f.bit, blkStart);
+            var hi = Math.min(f.bit + f.width, blkEnd);
+            if (lo >= hi) { return false; }
+            var bmask = ((1 << (hi - lo)) - 1) << (lo - blkStart);
+            if (RED_GROUPS.indexOf(f.group) < 0) { return true; }
+            return (blkDiff & bmask) !== 0;
+          }).map(function (f) { return f.key; }) });
       });
     });
     var seq = orderBlocks(changed, activeOrder);

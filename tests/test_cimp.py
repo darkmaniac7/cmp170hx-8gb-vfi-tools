@@ -3792,11 +3792,10 @@ class Burn(_HermeticTestCase):
         with self._patched_env({}):
             cp.clear_burnstate(cimp_mod, "default")
 
-        # Strict Red line 7: mixing core + extended refuses cleanly.
+        # Combined core + extended on post-Green snapshot succeeds cleanly (core already at target).
         rc, out = run(["plan", ext_snap, "--card", "e", "--bdf", "05:00.0", "--compute", "--sys-pipe",
                        "--out", plan_e, "--yes"], self.home)
-        self.assertEqual(rc, 1, out)
-        self.assertIn("separate pass", out.lower())
+        self.assertEqual(rc, 0, out)
 
         # Missing --media-keep-off-nvdec or --media-sweep refuses cleanly for --nvdec.
         rc, out = run(["plan", ext_snap, "--card", "e", "--bdf", "05:00.0", "--sys-pipe", "--nvdec",
@@ -5534,7 +5533,8 @@ class Burn(_HermeticTestCase):
                         self.assertEqual(rc_w, vb.RC_REFUSED, buf.getvalue())
                         self.assertIn(want_frag, buf.getvalue())
 
-            # 2. --no-step is locally refused for any extended plan (sys_pipe or media) before prompt/lock/ssh
+            # 2. --no-step is now allowed for extended plans (passes local ext/media validation and proceeds to lock/burn,
+            #    while still requiring explicit --allow-group and media args and never passing --yes).
             for card_lbl, ext_flags in (
                 ("sp", ["--allow-group", "sys_pipe"]),
                 ("m", ["--allow-group", "sys_pipe", "--allow-group", "nvdec", "--media-keep-off-nvdec", "0x02", "--media-sweep", sweep_p]),
@@ -5543,15 +5543,22 @@ class Burn(_HermeticTestCase):
                     a = cb.build_parser().parse_args(["run", "--card", card_lbl, "--no-step"] + ext_flags)
                     a.profile = "default"
                     buf = _tty_buf()
+                    lock_reached = []
+                    def _stop_at_lock(*args, **kwargs):
+                        lock_reached.append(True)
+                        raise RuntimeError("reached_lock_ok")
                     with redirect_stdout(buf), \
                          mock.patch.object(cb, "_check_clean_burn_tree", return_value=True), \
                          mock.patch.object(sys.stdin, "isatty", return_value=True), \
-                         mock.patch("builtins.input", side_effect=_forbid), \
-                         mock.patch.object(cimp_mod, "acquire_controller_lock", side_effect=_forbid), \
+                         mock.patch("builtins.input", return_value="NO-STEP"), \
+                         mock.patch.object(cimp_mod, "acquire_controller_lock", side_effect=_stop_at_lock), \
                          mock.patch.object(cb.subprocess, "run", side_effect=_forbid_ssh):
-                        rc_ns = cb.cmd_run(cimp_mod, a)
-                    self.assertEqual(rc_ns, vb.RC_REFUSED, buf.getvalue())
-                    self.assertIn("--no-step is forbidden for extended groups", buf.getvalue())
+                        try:
+                            cb.cmd_run(cimp_mod, a)
+                        except RuntimeError as ex:
+                            self.assertEqual(str(ex), "reached_lock_ok")
+                    self.assertTrue(lock_reached, buf.getvalue())
+                    self.assertNotIn("--no-step is forbidden", buf.getvalue())
 
             # 3. Local --complete-partial / --partial-journal validation before prompt/lock/ssh
             core_sha = fc.sha256_file(core_plan_p)

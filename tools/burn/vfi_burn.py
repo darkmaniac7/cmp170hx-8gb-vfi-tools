@@ -6,7 +6,7 @@
     vfi_burn.py arm-check --bdf B --plan plan.json --snapshot cold.json --plan-sha256 P --snapshot-sha256 S
                           [--allow-group G ...] [--media-sweep F]
     vfi_burn.py burn      --bdf B --plan plan.json --snapshot cold.json --plan-sha256 P --snapshot-sha256 S
-                          [--test-row-only] [--step] [--yes] [--complete-partial --partial-journal J]
+                          [--test-row-only] [--step | --no-step] [--yes] [--complete-partial --partial-journal J]
                           [--allow-group G ...] [--media-sweep F]
     vfi_burn.py verify --plan plan.json --snapshot cold.json --after cold-after.json [--allow-group G ...]
                        [--media-sweep F]
@@ -713,6 +713,11 @@ def verify_partial_journal(path: str, plan_sha256: str):
     return row, None
 
 
+def _is_pure_red_ff(rec: dict) -> bool:
+    r_groups = {fc.ALL_BY_KEY[k].group for k in (rec.get("fields") or ()) if k in fc.ALL_BY_KEY}
+    return bool(r_groups) and r_groups.issubset(fc.RED_FF_GROUPS)
+
+
 def session(bar, plan, snap, res, mode, log=print, confirm=None, step_confirm=None, test_row_only=False,
             complete_partial=False, journal=None, guard=None, sleep=None, clock=None, partial_row=None) -> int:
     """arm-check or burn on an open Bar0. Every precondition is checked before the first write that matters.
@@ -894,17 +899,21 @@ def _session(bar, plan, snap, res, mode, log, confirm, step_confirm, test_row_on
             jr("nothing-to-burn")
             return RC_OK
 
+        if test_row_only and not pending and col_pending:
+            log("REFUSED: --test-row-only is not supported on column-write-only plans "
+                "(burning half a column pair leaves rows asymmetric).")
+            jr("refused", why="test-row-only on column-write-only plan")
+            return RC_REFUSED
         to_burn = pending[:1] if (test_row_only or partial) else pending
-        if partial:
+        if partial or test_row_only:
             col_to_burn = []
-        elif test_row_only and col_pending:
-            col_to_burn = col_pending[:1]
-            to_burn = []
         else:
             col_to_burn = list(col_pending)
         ff_to_burn = to_burn
+        pre_col_ff = [r for r in ff_to_burn if not _is_pure_red_ff(r)]
+        red_ff = [r for r in ff_to_burn if _is_pure_red_ff(r)]
         if col_to_burn:
-            to_burn = col_to_burn + ff_to_burn
+            to_burn = pre_col_ff + col_to_burn + red_ff
         if confirm is not None and not confirm(to_burn):
             jr("aborted", programmed=0, armed=False)
             _quiet(lambda: log("aborted: nothing was programmed and the controller was not armed.%s" % state["pnote"]))
@@ -916,6 +925,52 @@ def _session(bar, plan, snap, res, mode, log, confirm, step_confirm, test_row_on
             jr("armed", pending=len(to_burn))
             state["uncertain"] = False
         log("armed")
+
+        def _burn_ff_record(rec, is_test_row):
+            if step_confirm is not None:
+                reason_box = {}
+                sc_fn = globals()["step_confirm"]
+                if step_confirm is sc_fn:
+                    ok = step_confirm(rec, jlog=jr, reason_out=reason_box)
+                else:
+                    sc_fn.last_reason = None
+                    sc_fn.last_why = None
+                    ok = step_confirm(rec)
+                    if sc_fn.last_reason is not None:
+                        reason_box["reason"] = sc_fn.last_reason
+                    if sc_fn.last_why is not None:
+                        reason_box["why"] = sc_fn.last_why
+                if not ok:
+                    ab_kw = dict(before_row=rec["row"], programmed=state["programmed"], armed=True)
+                    if reason_box.get("reason"):
+                        ab_kw["reason"] = reason_box["reason"]
+                    if reason_box.get("why"):
+                        ab_kw["why"] = reason_box["why"]
+                    jr("aborted", **ab_kw)
+                    _quiet(lambda: log("aborted before row %d: %d record(s) programmed this run.%s"
+                                       % (rec["row"], state["programmed"], armed_note())))
+                    return RC_ABORTED
+            jr("program", row=rec["row"], record="%#010x" % rec["word"], expect="%#010x" % live[rec["row"]])
+            state["uncertain"] = True
+            with guard.critical():
+                how = fm.program_row(bar, rec["row"], rec["word"], expect=live[rec["row"]], **kw)
+                state["programmed"] += 1
+                if partial and rec["row"] == partial[0]:
+                    set_pnote("")
+                jr("programmed", row=rec["row"], result=how)
+                state["uncertain"] = False
+            log("row %3d: %s %#010x, read back OK, controller OK (%s)%s"
+                % (rec["row"], how, rec["word"], ",".join(rec["fields"]),
+                   "  <- test row" if is_test_row else ""))
+            return None
+
+        # Burn order: Green FF -> Yellow FF -> column writes (ECC before remap) -> Red FF (DEVIDA dead last).
+        ff_idx = 0
+        for rec in pre_col_ff:
+            rc_ab = _burn_ff_record(rec, is_test_row=(ff_idx == 0 and not done and not partial))
+            if rc_ab is not None:
+                return rc_ab
+            ff_idx += 1
         for cw in col_to_burn:
             st_errs = fc.validate_column_write_static(cw)
             if st_errs:
@@ -964,42 +1019,11 @@ def _session(bar, plan, snap, res, mode, log, confirm, step_confirm, test_row_on
                 state["uncertain"] = False
             log("col row %3d: %s delta %#010x (bit %d, %#010x -> %#010x), read back OK, controller OK (%s)"
                 % (crow, how, cmask, cbit, cur_before, live[crow], cw["group"]))
-        for i, rec in enumerate(ff_to_burn):
-            if step_confirm is not None:
-                reason_box = {}
-                sc_fn = globals()["step_confirm"]
-                if step_confirm is sc_fn:
-                    ok = step_confirm(rec, jlog=jr, reason_out=reason_box)
-                else:
-                    sc_fn.last_reason = None
-                    sc_fn.last_why = None
-                    ok = step_confirm(rec)
-                    if sc_fn.last_reason is not None:
-                        reason_box["reason"] = sc_fn.last_reason
-                    if sc_fn.last_why is not None:
-                        reason_box["why"] = sc_fn.last_why
-                if not ok:
-                    ab_kw = dict(before_row=rec["row"], programmed=state["programmed"], armed=True)
-                    if reason_box.get("reason"):
-                        ab_kw["reason"] = reason_box["reason"]
-                    if reason_box.get("why"):
-                        ab_kw["why"] = reason_box["why"]
-                    jr("aborted", **ab_kw)
-                    _quiet(lambda: log("aborted before row %d: %d record(s) programmed this run.%s"
-                                       % (rec["row"], state["programmed"], armed_note())))
-                    return RC_ABORTED
-            jr("program", row=rec["row"], record="%#010x" % rec["word"], expect="%#010x" % live[rec["row"]])
-            state["uncertain"] = True
-            with guard.critical():
-                how = fm.program_row(bar, rec["row"], rec["word"], expect=live[rec["row"]], **kw)
-                state["programmed"] += 1
-                if partial and rec["row"] == partial[0]:
-                    set_pnote("")
-                jr("programmed", row=rec["row"], result=how)
-                state["uncertain"] = False
-            log("row %3d: %s %#010x, read back OK, controller OK (%s)%s"
-                % (rec["row"], how, rec["word"], ",".join(rec["fields"]),
-                   "  <- test row" if i == 0 and not done and not partial else ""))
+        for rec in red_ff:
+            rc_ab = _burn_ff_record(rec, is_test_row=(ff_idx == 0 and not done and not partial))
+            if rc_ab is not None:
+                return rc_ab
+            ff_idx += 1
         st = fm.status(bar)
         jr("status-after", **{k: "%#x" % v for k, v in st.items()})
         p = fm.window_problems(st, armed=True)
@@ -1257,12 +1281,13 @@ def cmd_card(a, log=print, node=None) -> int:
                 return RC_REFUSED
     ext = [g for g in fc.GROUP_ORDER if g in plan["groups"] and g in fc.EXTENDED_GROUPS]
     ext_confirmed = None
+    step_arg = getattr(a, "step", None)
     if a.cmd == "burn" and ext:
         if getattr(a, "yes", False):
             log("REFUSED: --yes is forbidden for extended groups (%s)" % ", ".join(ext))
             return RC_REFUSED
-        if not getattr(a, "step", False):
-            log("REFUSED: --no-step is forbidden for extended groups (%s); --step is required" % ", ".join(ext))
+        if step_arg is None:
+            log("REFUSED: extended groups (%s) require explicit --step (GO per row) or --no-step (continuous BurnAll after BURN <n>)." % ", ".join(ext))
             return RC_REFUSED
         ms_note = ""
         ms_ev = io.get("media_sweep")
@@ -1279,24 +1304,34 @@ def cmd_card(a, log=print, node=None) -> int:
                     and fc.media_sweep_log_target(ms_ev, sweep_path=getattr(a, "media_sweep", None)) is None):
                 ms_note += (" WARNING: the probe log is not on disk here, so it was NOT re-hashed"
                             " (the sweep file is an unauthenticated record).")
+        step_mode_note = (
+            "The BURN confirmation and GO per row below cover these rows."
+            if getattr(a, "step", False) else
+            "Running in --no-step (BurnAll) mode: the single BURN confirmation below covers all rows continuously with per-row read-back and health checks."
+        )
         log("WARNING: this burn enables opt-in extended group(s) %s.%s Media engines cannot be tested before the "
-            "burn and fuse writes are permanent. The BURN confirmation and GO per row below cover these rows."
-            % (", ".join(ext), ms_note))
-        ext_confirmed = (ext, "BURN confirmation + GO per row")
+            "burn and fuse writes are permanent. %s"
+            % (", ".join(ext), ms_note, step_mode_note))
+        ext_confirmed = (ext, "BURN confirmation + GO per row" if getattr(a, "step", False) else "BURN confirmation (--no-step)")
     red_ordered = [g for g in fc.ALL_GROUP_ORDER + fc.COLUMN_ORDER if g in plan["groups"] and g in fc.RED_GROUPS]
     if a.cmd == "burn" and red_ordered:
         if getattr(a, "yes", False):
             log("REFUSED: --yes is forbidden for Red groups (%s)" % ", ".join(red_ordered))
             return RC_REFUSED
-        if not getattr(a, "step", False):
-            log("REFUSED: --no-step is forbidden for Red groups (%s); --step is required" % ", ".join(red_ordered))
+        if step_arg is None:
+            log("REFUSED: Red groups (%s) require explicit --step (GO per row) or --no-step (continuous BurnAll after BURN <n>)." % ", ".join(red_ordered))
             return RC_REFUSED
         col_n = len(plan.get("column_writes") or ())
-        log("WARNING: this burn enables RED tier group(s): %s%s. "
-            "The BURN confirmation and GO per row below cover these rows." % (
-                ", ".join(red_ordered),
-                (" (%d one-shot column write(s))" % col_n) if col_n else "",
-            ))
+        red_step_note = (
+            "The BURN confirmation and GO per row below cover these rows."
+            if getattr(a, "step", False) else
+            "Running in --no-step (BurnAll) mode: the single BURN confirmation below covers all column writes and FF rows continuously with per-row read-back and health checks."
+        )
+        log("WARNING: this burn enables RED tier group(s): %s%s. %s" % (
+            ", ".join(red_ordered),
+            (" (%d one-shot column write(s))" % col_n) if col_n else "",
+            red_step_note,
+        ))
     if not is_root():
         log("REFUSED: needs root")
         return RC_REFUSED
@@ -1449,8 +1484,11 @@ def main(argv=None) -> int:
         p.add_argument("--log-file", default=None, help=log_file_help)
         if name == "burn":
             p.add_argument("--test-row-only", action="store_true", help="burn only the next record, then stop")
-            p.add_argument("--step", action="store_true",
-                           help="ask GO <row> before every record (use it the first time; required for extended groups)")
+            step_grp = p.add_mutually_exclusive_group()
+            step_grp.add_argument("--step", dest="step", action="store_true", default=None,
+                                  help="ask GO <row> before every record (recommended; explicit --step or --no-step required for Yellow/Red)")
+            step_grp.add_argument("--no-step", dest="step", action="store_false",
+                                  help="continuous BurnAll after single BURN <n> (per-row read-back and health checks still run; explicit flag required for Yellow/Red)")
             p.add_argument("--yes", action="store_true", help="skip the BURN <n> prompt (forbidden for extended groups)")
             p.add_argument("--complete-partial", action="store_true",
                            help="program again the next plan row if it holds part of its record (requires --partial-journal)")

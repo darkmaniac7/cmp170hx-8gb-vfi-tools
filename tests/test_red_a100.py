@@ -1621,14 +1621,18 @@ class TestRedStage2Tui(unittest.TestCase):
                 snap_pg = _make_post_green_ext_synth_snap()
                 Path(p_pg).write_text(json.dumps(snap_pg), encoding="utf-8")
 
-                # 1. Incomplete Green -> silent automated gate refuses Red unlock
+                # 1. Incomplete Green (stock cold snapshot) now allows Red unlock for 1-shot Green+Yellow+Red+A100,
+                #    while a UIState without any snapshot loaded still refuses unlock_red().
+                st_empty = cui.UIState(cimp_mod, "default")
+                self.assertFalse(st_empty.red_unlock_ready()[0])
+                self.assertFalse(st_empty.unlock_red()[0])
                 st_inc = cui.UIState(cimp_mod, "default", snap_path=p_inc)
                 st_inc.load_snapshot(p_inc)
-                self.assertFalse(st_inc.red_unlock_ready()[0])
+                self.assertTrue(st_inc.red_unlock_ready()[0])
                 ok_u, _ = st_inc.unlock_red()
-                self.assertFalse(ok_u)
-                self.assertFalse(st_inc.red_unlocked)
-                self.assertEqual(len(st_inc.ext_fuses), 9)
+                self.assertTrue(ok_u)
+                self.assertTrue(st_inc.red_unlocked)
+                self.assertEqual(st_inc.selected_red_groups(), [])
 
                 # 2. Complete Green -> zero-ceremony unlock_red() unlocks Red directly (no ENABLE RED typed string!)
                 st = cui.UIState(cimp_mod, "default", snap_path=p_pg)
@@ -1668,6 +1672,150 @@ class TestRedStage2Tui(unittest.TestCase):
                 self.assertTrue(os.path.isfile(st.plan_path))
                 self.assertIn("a100_devid", st.prehunt_brief["groups"])
                 self.assertEqual(len(st.prehunt_brief["column_writes"]), 6)
+            finally:
+                if old_xdg is None:
+                    os.environ.pop("XDG_CONFIG_HOME", None)
+                else:
+                    os.environ["XDG_CONFIG_HOME"] = old_xdg
+
+    def test_tui_oneshot_all_a100_preset_on_stock_card_and_b29_skip(self):
+        """Stage 2 [R] -> ALL selects 1-shot Green+Yellow+Red+A100 on a stock pre-Green card,
+        auto-skipping col_ecc/col_row_remap on a b29=1 ECC-kill die."""
+        import subprocess
+        import cimp as cimp_mod
+        import cimp_ui as cui
+
+        def _make_stock_pre_green_ext(b29_kill: bool = False) -> dict:
+            base = json.loads(Path(SYNTH_SNAP_PATH).read_text(encoding="utf-8"))
+            snap_parsed = fc.load_snapshot(base)
+            otp = {r: snap_parsed["rows"][r] for r in range(512)}
+            last_used = max(r for r in range(fc.FF_ROW_MIN, fc.FF_ROW_MAX + 1) if otp[r] != 0)
+            nxt = last_used + 1
+            for w in (_ff_word(2, 78, 0xDB6D), _ff_word(2, 79, (0x2D << 8) | 0xB6), _ff_word(1, 26, 0x0101)):
+                otp[nxt] = w
+                nxt += 1
+            otp[6] = 0xB6500003 if b29_kill else 0x86500003
+            otp[7] = 0xB6500003 if b29_kill else 0x86500003
+            otp[48] = 0x000FDFD6
+            otp[49] = 0xA62FDFD6
+            ext_regs = {
+                "OPT_SYS_PIPE_DISABLE": "0x000000fe",
+                "OPT_SYS_PIPE_DEFECTIVE": "0x00000000",
+                "OPT_SYS_PIPE_STATUS": "0x000000fe",
+                "OPT_NVDEC_DISABLE": "0x0000001f",
+                "OPT_NVDEC_STATUS": "0x0000001f",
+                "OPT_NVJPG_DISABLE": "0x00000001",
+                "OPT_NVJPG_STATUS": "0x00000001",
+                "OPT_OFA_DISABLE": "0x00000001",
+                "OPT_OFA_STATUS": "0x00000001",
+                "OPT_NVLINK_DISABLE": "0x00000007",
+                "OPT_NVLINK_DEFECTIVE": "0x00000000",
+                "OPT_NVLINK_STATUS": "0x00000007",
+            }
+            base["regs"].update(ext_regs)
+            watch = list(base.get("row_read_watch") or [])
+            for k in ext_regs:
+                if k not in watch:
+                    watch.append(k)
+            base["row_read_watch"] = watch
+            base.setdefault("per_gpc", {})["tpc_reconfig"] = ["0x00000000"] * 8
+            return _simulate_cold_boot_snapshot(base, otp)
+
+        with tempfile.TemporaryDirectory() as td:
+            old_xdg = os.environ.get("XDG_CONFIG_HOME")
+            os.environ["XDG_CONFIG_HOME"] = td
+            try:
+                # 1. Clean (0,0) stock card: [R] -> ALL selects all Green + Yellow + Red A100 in 1 shot
+                p_stock = os.path.join(td, "stock-clean.json")
+                Path(p_stock).write_text(json.dumps(_make_stock_pre_green_ext(b29_kill=False)), encoding="utf-8")
+                sw_clean = os.path.join(td, "stock-clean-media-sweep.json")
+                subprocess.run([
+                    sys.executable, os.path.join(REPO, "tools", "burn", "media_sweep.py"),
+                    "--snap", p_stock, "--out", sw_clean,
+                    "--owner-attest", "--selected", "--card", "s1",
+                    "--nvdec-mask", "0", "--nvjpg-ofa", "0",
+                ], check=True, capture_output=True)
+
+                st = cui.UIState(cimp_mod, "default", card_label="s1", snap_path=p_stock)
+                st.load_snapshot(p_stock)
+                self.assertTrue(st.unlock_red()[0])
+                ok_all, msg_all = st.enable_red_a100_preset(include_yellow=True, media_sweep_path=sw_clean)
+                self.assertTrue(ok_all, msg_all)
+                for g in ("compute", "memory", "pcie", "sys_pipe", "nvdec", "nvjpg_ofa",
+                          "speed_select", "reconfig", "col_fp64", "col_ecc", "col_row_remap", "a100_devid"):
+                    self.assertTrue(st.groups.get(g), f"expected {g} selected in 1-shot ALL")
+                self.assertEqual(st.preview["state"], "ok", st.preview.get("detail"))
+                self.assertEqual(len(st.preview["plan"]["column_writes"]), 6)
+                st.plan_path = os.path.join(td, "oneshot-all-plan.json")
+                self.assertTrue(st.lock_plan_and_brief(sync_bench=False), "\n".join(st.activity[-5:]))
+                self.assertIn("a100_devid", st.prehunt_brief["groups"])
+                self.assertIn("compute", st.prehunt_brief["groups"])
+                self.assertIn("sys_pipe", st.prehunt_brief["groups"])
+                # Item 5: (2,39) lists only disable_gen3_speed_bit9, NOT unchanged pcie_devidb
+                rec_239 = [r for r in st.preview["plan"]["records"] if r["chain"] == 2 and r["block"] == 39]
+                self.assertEqual(len(rec_239), 1)
+                self.assertIn("disable_gen3_speed_bit9", rec_239[0]["fields"])
+                self.assertNotIn("pcie_devidb", rec_239[0]["fields"])
+                # Item 1: real FakeCard session burns Green/Yellow FF -> 6 Column writes -> Red FF (DEVIDA dead last!)
+                p_obj = json.loads(Path(st.plan_path).read_text(encoding="utf-8"))
+                p_l = fc.load_plan(p_obj)
+                s_l = fc.load_snapshot(json.loads(Path(p_stock).read_text(encoding="utf-8")))
+                c_res = fc.check_plan(s_l, p_l, allowed_groups=set(p_l["allow_extended_groups"]) | set(p_l["allow_red_groups"]))
+                self.assertEqual(c_res["errors"], [], c_res)
+                f_card = FakeCard({r: s_l["rows"][r] for r in range(512)})
+                j_p = os.path.join(td, "oneshot-a100.jsonl")
+                rc_f = vb.session(fm.Bar0(f_card), p_l, s_l, c_res, "burn",
+                                  log=noop, sleep=noop, clock=Clock(), journal=vb.Journal(j_p))
+                self.assertEqual(rc_f, vb.RC_OK)
+                evs = [json.loads(ln) for ln in Path(j_p).read_text().splitlines() if ln.strip()]
+                seq_ev = [(e["event"], e.get("row")) for e in evs if e["event"] in ("program", "program-column")]
+                col_idxs = [i for i, (ev, _) in enumerate(seq_ev) if ev == "program-column"]
+                self.assertEqual(len(col_idxs), 6)
+                self.assertGreater(col_idxs[0], 0)
+                self.assertLess(col_idxs[-1], len(seq_ev) - 1)
+                # Final 2 programmed records MUST be a100_devid blocks (2,37) and (2,38)
+                devid_rows = [r["row"] for r in p_l["records"] if r["chain"] == 2 and r["block"] in (37, 38)]
+                self.assertEqual([r for _, r in seq_ev[-2:]], devid_rows)
+
+                # Item 6: Unchecking compute then calling preset logs auto-included pending Green group name
+                st.groups["compute"] = False
+                ok_re, msg_re = st.enable_red_a100_preset(include_yellow=False)
+                self.assertTrue(ok_re, msg_re)
+                self.assertIn("auto-included pending Green: compute", msg_re)
+
+                # Item 3: Loading a different physical card die resets red_unlocked and clears Red groups!
+                other_snap = _make_stock_pre_green_ext(b29_kill=False)
+                other_snap["rows"][8] = "0xdeadbeef"
+                p_other = os.path.join(td, "other-card.json")
+                Path(p_other).write_text(json.dumps(other_snap), encoding="utf-8")
+                self.assertTrue(st.red_unlocked)
+                self.assertTrue(st.selected_red_groups())
+                self.assertTrue(st.load_snapshot(p_other))
+                self.assertFalse(st.red_unlocked)
+                self.assertEqual(st.selected_red_groups(), [])
+
+                # 2. b29=1 ECC-kill stock card: [R] -> ALL skips col_ecc & col_row_remap cleanly!
+                p_b29 = os.path.join(td, "stock-b29.json")
+                Path(p_b29).write_text(json.dumps(_make_stock_pre_green_ext(b29_kill=True)), encoding="utf-8")
+                sw_b29 = os.path.join(td, "stock-b29-media-sweep.json")
+                subprocess.run([
+                    sys.executable, os.path.join(REPO, "tools", "burn", "media_sweep.py"),
+                    "--snap", p_b29, "--out", sw_b29,
+                    "--owner-attest", "--selected", "--card", "s2",
+                    "--nvdec-mask", "0", "--nvjpg-ofa", "0",
+                ], check=True, capture_output=True)
+
+                st2 = cui.UIState(cimp_mod, "default", card_label="s2", snap_path=p_b29)
+                st2.load_snapshot(p_b29)
+                self.assertTrue(st2.unlock_red()[0])
+                ok_b29, msg_b29 = st2.enable_red_a100_preset(include_yellow=True, media_sweep_path=sw_b29)
+                self.assertTrue(ok_b29, msg_b29)
+                self.assertFalse(st2.groups.get("col_ecc"))
+                self.assertFalse(st2.groups.get("col_row_remap"))
+                self.assertTrue(st2.groups.get("a100_devid"))
+                self.assertTrue(st2.groups.get("compute"))
+                self.assertEqual(st2.preview["state"], "ok", st2.preview.get("detail"))
+                self.assertEqual(len(st2.preview["plan"]["column_writes"]), 2)  # col_fp64 only
             finally:
                 if old_xdg is None:
                     os.environ.pop("XDG_CONFIG_HOME", None)

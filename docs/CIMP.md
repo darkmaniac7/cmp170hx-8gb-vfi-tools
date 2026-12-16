@@ -343,7 +343,7 @@ Extended groups (`sys_pipe`, `nvdec`, `nvjpg_ofa`) are protected by layered opt-
 5. **Explicit CLI `--allow-group`, `--media-keep-off-*`, `--media-sweep` and `--step` at burn and verify; the same
    typed words as Green**: `cimp burn check`, `arm-check`, `run`, and `verify` enforce `--allow-group <group>` and never
    silently auto-fill `--media-keep-off-*` or `--media-sweep` from the plan JSON on CLI (all required flags must be
-   passed explicitly). `--no-step` and `--yes` are strictly forbidden whenever any extended group is in the plan
+   passed explicitly). `--yes` is strictly forbidden whenever any extended (Yellow) or Red group is in the plan (`--no-step` / Stage 6 `[A]` BurnAll is allowed after typed `NO-STEP` or `BURN ALL` and a single `BURN <n>` on the live TTY)
    (`--step` is required). There is no separate `ENABLE` line: `cimp burn run` / Stage 6 and `vfi_burn.py` on the bench
    print a warning naming the extended groups and the media record (sha256 prefix, mode, utc, source; never the mask
    value), and the owner's `BURN <n>` plus `GO <row>` for every row are the confirmation, exactly as for Green.
@@ -414,8 +414,7 @@ Always pass `--card <label>` explicitly.
   `ABORT`, EOF, or pressing Ctrl-C stops cleanly between rows (`rc=2`).
   - **Owner-only advanced CLI flags (never available in the `cimp start` TUI; never equal choices to default `--step`;
     never run, script, or suggest as an agent):**
-    - `--no-step`: **WARNING:** core Green plans only (strictly **forbidden** for any extended group plan, where
-      `--step` is required). Skips per-row `GO <row>` prompts so all remaining rows program back-to-back without
+    - `--no-step`: **WARNING:** allowed for Green, Yellow, Red, and Combined 1-shot plans (requires typed `NO-STEP` on CLI or `BURN ALL` in Stage 6 plus a single `BURN <n>` on the live `vfi_burn` TTY, with per-row read-back and health checks; `--yes` remains strictly **forbidden** for any Yellow or Red plan). Skips per-row `GO <row>` prompts so all remaining rows program back-to-back without
       stopping once `BURN <n>` is entered. Requires typing `NO-STEP` before the SSH session opens.
     - `--complete-partial --partial-journal PATH`: **WARNING:** programs remaining 1 bits into a half-programmed fuse
       row (unproven on a card). `PATH` is validated locally against `plan_sha256` before SSH (`verify_partial_journal`,
@@ -1019,10 +1018,10 @@ only a person at an interactive terminal can run burns, and `cimp hunt` never bu
 | `HUNT` | Exact uppercase | Stage 4 `[G]` | Launch the selected goldilocks hunt (`NO_ON_HOLD=1`, never burns). |
 | `DISCARD HOLD` | Exact uppercase | Stage 1 `[P]`, Stage 4 `[G]`, Stage 7 `[C]` (active hold) | Explicitly drop the currently held goldilocks frame to power on, launch a new hunt, or cold-cycle the bench. |
 | `ARM-CHECK` | Exact uppercase | Stage 5 `[A]` | Run non-destructive volatile arming on the bench (`vfi_burn.py arm-check`); writes no fuses, but uses up the held window and requires a cold cycle afterward. |
-| `BURN ALL` | Exact unstripped uppercase | Stage 6 `[A]` BurnAll (Green Core plans only) | Confirm continuous Green Core burn without per-row `GO <row>` prompts (still requires one `BURN <n>` inside `vfi_burn`; refused for Yellow, Red, or column-write plans). |
+| `BURN ALL` | Exact unstripped uppercase | Stage 6 `[A]` BurnAll (Green, Yellow, Red, or Combined plans) | Confirm continuous burn of all locked column writes and FF rows without per-row `GO <row>` prompts (still requires one `BURN <n>` inside `vfi_burn`; `--yes` remains forbidden for Yellow and Red). |
 | `BURN <n>` | Exact uppercase | Stage 6 `[B]` / `[A]` / `[X]` or `cimp burn run` | Confirm starting the fuse burn of `<n>` records (where `<n>` is the record count printed on screen). |
 | `GO <row>` | Case-insensitive spacing (`go <row>` / `GO  <row>`) | Stage 6 `[B]` / `[X]` or `cimp burn run --step` | Confirm programming the single fuse row `<row>` printed on screen (the actual fuse row number, for example `GO 251`, not the 1-based list index; typos re-prompt, `STOP`/`ABORT` stops cleanly). |
-| `NO-STEP` | Exact unstripped uppercase | CLI `cimp burn run --no-step` (owner-only; Green Core only; TUI uses Stage 6 `[A]` `BURN ALL` instead) | Confirm skipping per-row `GO <row>` prompts so all remaining Green Core rows program back-to-back after `BURN <n>`. Forbidden for Yellow, Red, or column-write plans. |
+| `NO-STEP` | Exact unstripped uppercase | CLI `cimp burn run --no-step` (owner-only; TUI uses Stage 6 `[A]` `BURN ALL` instead) | Confirm skipping per-row `GO <row>` prompts so all remaining column writes and FF rows program back-to-back after `BURN <n>` (allowed for Green, Yellow, Red, and Combined plans; `--yes` stays forbidden for Yellow/Red). |
 | `TEMP DRIVER` | Exact unstripped uppercase | Stage 7 `[T]` TestMedia or Stage 2/7 `[M]` -> `[R]` RunMemtest on bench | Confirm cold-boot (`DSOV=1`, `EN_SW=0`) temporary `nvidia`/`nvidia-uvm` load on a `pci-stub` bench with automatic `pci-stub` restoration on exit. |
 | `COMPLETE-PARTIAL` | Exact unstripped uppercase | CLI `cimp burn run --complete-partial` only (owner-only; never in TUI) | Confirm programming remaining 1 bits into a half-programmed fuse row (unproven on a card; requires locally verified `--partial-journal`). |
 | `CYCLE` | Exact uppercase | Stage 7 `[C]` or `cimp cycle` | Confirm a cold power-off and power-on via `cycle.sh` (`45s` post-burn `offwait` floor), verifying `boot_id` changed before clearing `armed_boot_id` in `bench-burnstate.json` while preserving `verify_required`, `suspect`, `replan_required`, and `media_functional_owed`. Refused when `partial_pending` is active. |
@@ -1132,9 +1131,9 @@ only a person at an interactive terminal can run burns, and `cimp hunt` never bu
      controller and **USES UP THE HOLD** (recording `bench-burnstate.json`). Stage 6 stays locked after `[A]` until you
      run a `boot_id`-confirmed cold power cycle (Stage 7 `[C]`) and hunt a new hold.
 6. **Stage 6: Interactive terminal burn**
-   - Keys: `[B]` launch full step-by-step interactive burn (`cimp burn run --step`), `[A]` BurnAll continuous Green Core
-     burn (Green Core plans only; requires typed `BURN ALL`, then a single `BURN <n>` inside `vfi_burn` without per-row
-     `GO <row>` prompts; explicitly refused for Yellow, Red, or column-write plans), `[X]` burn only the next record
+   - Keys: `[B]` launch full step-by-step interactive burn (`cimp burn run --step`), `[A]` BurnAll continuous burn
+     (works for Green, Yellow, Red, and Combined 1-shot plans; requires typed `BURN ALL`, then a single `BURN <n>`
+     inside `vfi_burn` without per-row `GO <row>` prompts; `--yes` stays forbidden for Yellow and Red), `[X]` burn only the next record
      (`--test-row-only`; burning the remaining rows afterward requires a cold cycle and a new hold), `[Enter]` move to
      Stage 7, `[5]`/`[Backspace]` back to Stage 5.
    - Flushes queued terminal input, suspends curses, and hands the real TTY directly to `cimp burn run --step`

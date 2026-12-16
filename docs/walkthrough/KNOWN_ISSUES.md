@@ -48,15 +48,13 @@ screen. For what to do when a message appears, see [RECOVERY.md](RECOVERY.md).
 
 ## Details and workarounds
 
-### KI-01 (MED): Yellow is a separate pass; a combined pass is planned
+### KI-01 (RESOLVED): Combined 1-shot Green + Yellow + Red + A100 pass supported
 
-**What happens.** This release refuses to put Yellow (MIG, NVDEC, NVJPG + OFA) groups in the same plan as the core
-Green groups, and refuses any Yellow group until a cold snapshot shows every Green target already reached. A combined
-pass (every Green and Yellow group ticked in one plan, Green rows first, `GO` per row) is planned for a later release,
-once Yellow has been proven on real cards.
-
-**Workaround.** Two passes: finish Green completely (Stage 7 `[C]` and `[V]` `COMPLETE`), then take a fresh extended
-read (Stage 1 `[E]`) and run the Yellow pass. (S7)
+**Current status.** CiMP now allows combining all pending Green Core (`compute`, `memory`, `pcie`), Yellow
+(`sys_pipe`, `nvdec`, `nvjpg_ofa`), and Red native A100 groups (`speed_select`, `reconfig`, `col_fp64`, `col_ecc`,
+`col_row_remap`, `a100_devid`) in a single Goldilocks hold via Stage 2 `[R]` -> `ALL` (or individual ticks), while
+still refusing Yellow/Red if any pending Green Core group is neither complete on silicon nor included in the same plan.
+Two-pass operation (Green first, then Yellow + Red) remains supported.
 
 ### KI-02 (RESOLVED in v2.2): Yellow & Red native A100 tiers verified on silicon
 
@@ -323,6 +321,12 @@ OPT-IN** ("Opt-in (unproven)").
 `rc=11` codes appear only in the menu's check of the locks on the bench.
 
 **Workaround.** Read the message, not the code. (S4 Step 8)
+
+### KI-34 (LOW): older nvidia-smi "Single Bit ... Total" ECC format is not parsed for SBE counts
+
+**What happens.** `cimp mem run` parses current `nvidia-smi -q` Volatile and Aggregate `DRAM Correctable` / `SRAM Correctable` lines (as emitted by modern 550+/610+ drivers on GA100). Older drivers that print the legacy `Single Bit` / `Double Bit` ... `Total` layout do not populate the SBE counters.
+
+**Workaround.** This fails safe: `zero_sbe_clean` stays `None` and the receipt omits any `0 volatile DRAM ECC SBEs` claim rather than falsely reporting zero errors. Inspect `nvidia-smi -q -d ECC` directly on legacy drivers or run a current driver.
 
 ## Fixed in v2.2
 

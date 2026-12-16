@@ -179,21 +179,21 @@ CLEAN_TREE_PATHS = (
 
 # Pinned SHA-256 digests of the 18 repo-ext burner/planner/snap core files (README.md excluded).
 FROZEN_CORE_SHA256: dict[str, str] = {
-    "tools/burn/vfi_burn.py": "a2bcd9a527fda1d42b30842997352e36e80d31c7110c505c1e5c74e6ab71a26a",
-    "tools/burn/ffcheck.py": "b1e33682e2fb77831b3fde8730abd86c597ba132794104608b46ca9e8a882d7e",
+    "tools/burn/vfi_burn.py": "2accb4312fd3feec1ee8dae07eb70beeeac160357f096fd899711141728b511f",
+    "tools/burn/ffcheck.py": "1d7b31da3290875ae9db84eb2f3980974fd4f3f1803b176fc0d589453b480f09",
     "tools/burn/ffmacro.py": "81d9cd7d1689aa5955eeb4d1ec8cee1f9872c637748c8ae985d29bbb9b475451",
     "tools/burn/fuseplan_export.js": "5cf4bbb5474cd46c69ecb92e435e2eb765cee1f99cfa1edee40512ff15321191",
     "tools/burn/media_sweep.py": "e0029e9a858caf42018ece387031be5571503227e09919fec4a0821e2fd0387b",
     "tools/fuseplan/build.py": "0010fe022867f7a1f824cd313ba99ca8919729001047a983cfc9bb60c636e970",
-    "tools/fuseplan/fuseplan.html": "7250e8459e42334bbb48868d2214263e0ba50d97f7bb68dcf483283d264d165d",
-    "tools/fuseplan/src/core.js": "9b3f0f91f2affcdddd076a5461586c57823cdc42c1b0bf919699773b4d0d2f55",
+    "tools/fuseplan/fuseplan.html": "f3ff2b3314d43af7281779ab72bb5009fe819059949c59f243ebde38ae96cb32",
+    "tools/fuseplan/src/core.js": "b67d376b99992d682bede241fe8b40de2c48296b8bd73709af48b4e0a3672550",
     "tools/fuseplan/src/page.html": "b92ba9ca3d7136370c85b9ec7f72da451705a03f39e8546a577ca5709807ab17",
-    "tools/fuseplan/src/ui.js": "a739369b5f0e48bf374739e616f65b2b20995f1976ae0cdd94de45fbc6d872e2",
+    "tools/fuseplan/src/ui.js": "23cdee8f51b8d81c4ef32d705722feebaf5bf3962eb7fb7ce3b2ae3e1ebfbbed",
     "tools/fuseplan/tests/make_cases.py": "d1e60f038bd052dc6f4faf444a6548b12e25ea682c465dd3421486e8c9ea3ae2",
-    "tools/fuseplan/tests/mutants.js": "8c394aa0c3d028d754015689c3be8dde3f7579281b30996a60a85677d964f8f1",
+    "tools/fuseplan/tests/mutants.js": "6628443042cd8ef0b27de05ff1a9f9a15106fc0b2e54bcfc1c3f5d5c85e790fc",
     "tools/fuseplan/tests/ref_runner.py": "0672c73bd15ca7b2a71ec21538f389cfd804c99640ce057f8c2c2125cfc8d3d1",
     "tools/fuseplan/tests/run_all.sh": "2453d8a37d1485ea00489e7c7196edc884ae7541104f8e4f1b4a6b945ac5333c",
-    "tools/fuseplan/tests/run_tests.js": "f372bf40a1d1f5ded1e4cf3492317ee002ad6bd9ad289a2d00054b07c3f71889",
+    "tools/fuseplan/tests/run_tests.js": "0e6b208856fb024d9ddec8c57cd7585c184d0c40daca3803dc41766ac244f6a1",
     "tools/cardlock.py": "725a2f03b3bdc64622b2409afd1b451dba5b78ea0b8d4fbdf83a72e1399058cc",
     "tools/vfi_snap.py": "7a5bbb001e1a5ae708f56e79275fd13c7c4a23b74385c21f8fd6b2540f695422",
     "tools/vfi_common.py": "894a0c195216ef34eba31bc0ac7945fdc616eb5b52388b625d0ba12ee3ef964b",
@@ -1189,11 +1189,6 @@ def cmd_run(cimp_mod, a) -> int:
 
     plan_ext = [g for g in cp.EXTENDED_GROUPS if g in (_plan.get("groups") or ())]
     plan_red = [g for g in cp.RED_GROUPS if g in (_plan.get("groups") or ())]
-    if a.no_step and (plan_ext or plan_red or allow):
-        ext_list = sorted(set(plan_ext) | set(plan_red) | set(allow))
-        kind_lbl = "Red" if (plan_red or any(g in cp.RED_GROUPS for g in allow)) and not plan_ext else "extended"
-        print("REFUSED: --no-step is forbidden for %s groups (%s); --step is required" % (kind_lbl, ", ".join(ext_list)))
-        return vb.RC_REFUSED
 
     _a100_paths = ca.resolve_a100_paths(
         a.profile, label,
@@ -1268,7 +1263,10 @@ def cmd_run(cimp_mod, a) -> int:
             )
         print("WARNING: this burn enables opt-in extended group(s): %s.%s" % (", ".join(ext_ordered), ms_note))
         print("Media engines cannot be tested before burning, and OTP fuse writes are permanent.")
-        print("The BURN confirmation and GO per row cover these rows (there is no separate ENABLE line).")
+        if a.no_step:
+            print("Running in --no-step (BurnAll) mode: single BURN <n> covers these rows continuously with per-row read-back and health checks.")
+        else:
+            print("The BURN confirmation and GO per row cover these rows (there is no separate ENABLE line).")
 
     red_ordered = _ordered_red_groups(allow)
     if plan_red or red_ordered:
@@ -1278,10 +1276,23 @@ def cmd_run(cimp_mod, a) -> int:
             ", ".join(red_show),
             (" (%d one-shot column write(s))" % col_n) if col_n else "",
         ))
-        print("The BURN confirmation and GO per row cover these rows (there is no separate ENABLE line).")
+        if a.no_step:
+            print("Running in --no-step (BurnAll) mode: single BURN <n> covers all column writes and FF rows continuously with per-row read-back and health checks.")
+        else:
+            print("The BURN confirmation and GO per row cover these rows (there is no separate ENABLE line).")
 
     if a.no_step and not getattr(a, "_ui_burn_all_confirmed", False):
-        print("WARNING: --no-step omits per-row GO <row> prompts; after BURN <n>, all remaining rows program back-to-back without stopping.")
+        col_n_ns = len(_plan.get("column_writes") or ())
+        tier_bits = []
+        if any(g in cp.PROVEN_GROUPS for g in (_plan.get("groups") or ())):
+            tier_bits.append("Green")
+        if plan_ext:
+            tier_bits.append("Yellow(%s)" % ",".join(plan_ext))
+        if plan_red:
+            tier_bits.append("Red(%s)" % ",".join(plan_red))
+        tier_str = " + ".join(tier_bits) if tier_bits else "locked plan"
+        col_str = (" including %d one-shot column write(s)" % col_n_ns) if col_n_ns else ""
+        print("WARNING: --no-step omits per-row GO <row> prompts for %s%s; after BURN <n>, all remaining rows program back-to-back with per-row read-back & health checks." % (tier_str, col_str))
         print("This flag is outside the standard step-by-step burn path; only proceed with explicit owner approval.")
         _flush_stdin()
         try:
@@ -1399,6 +1410,8 @@ def cmd_run(cimp_mod, a) -> int:
             flags = []
             if not a.no_step:
                 flags.append("--step")
+            else:
+                flags.append("--no-step")
             if a.test_row_only:
                 flags.append("--test-row-only")
             if a.complete_partial:
@@ -2024,9 +2037,9 @@ def build_parser():
                     help="local path to prior burn journal proving a failed, interrupted, or mid-PROGRAM-crashed PROGRAM of the partial row")
     step_grp = sp.add_mutually_exclusive_group()
     step_grp.add_argument("--step", action="store_true",
-                          help="ask GO <row> before every record (default; required for extended groups)")
+                          help="ask GO <row> before every record (default)")
     step_grp.add_argument("--no-step", action="store_true",
-                          help="owner-only: omit per-row GO <row> prompts (forbidden for extended groups)")
+                          help="owner-only: continuous BurnAll after typed NO-STEP and single BURN <n> (Green/Yellow/Red)")
     sp.add_argument("--sync-plan", action="store_true", help="copy local plan and snapshot to bench plan_remote first")
     sp.add_argument("--a100-flasher", default="", help="Linux x86-64 ELF nvflashk/nvflash binary (required for a100_devid -> 0x20B5)")
     sp.add_argument("--a100-rom", default="", help="signed 0x20B5 A100 full SPI VBIOS ROM (required for a100_devid -> 0x20B5)")

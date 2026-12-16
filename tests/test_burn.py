@@ -4614,12 +4614,28 @@ class ExtendedGroupsTest(Base):
             self.assertTrue(any("--yes is forbidden" in x for x in log_y), (label, log_y))
             self.assertEqual((root_calls, locks, opened), ([], [], []), label)
 
-            # 2. --no-step (step=False) is forbidden on extended burn before root / lock / open_card / tty_input.
-            vb.tty_input = lambda _p: (_ for _ in ()).throw(AssertionError("must not prompt on --no-step"))
-            log_ns = []
-            self.assertEqual(vb.cmd_card(make_args("burn", yes=False, step=False), log=log_ns.append), vb.RC_REFUSED)
-            self.assertTrue(any("--no-step is forbidden" in x for x in log_ns), (label, log_ns))
+            # 1b. Omitting both --step and --no-step (step=None) is REFUSED on extended burn before root/lock/open.
+            log_none = []
+            self.assertEqual(vb.cmd_card(make_args("burn", yes=False, step=None), log=log_none.append), vb.RC_REFUSED)
+            self.assertTrue(any("require explicit --step" in x for x in log_none), (label, log_none))
             self.assertEqual((root_calls, locks, opened), ([], [], []), label)
+
+            # 2. --no-step (step=False) IS allowed on extended burn (still prompts BURN <N>, never --yes)
+            #    and runs cleanly without per-row GO prompts while printing the continuous-burn warning.
+            sys.stdin = io.StringIO("")
+            vb.tty_input = lambda _p: (_ for _ in ()).throw(AssertionError("no ENABLE prompt expected on --no-step: %r" % (_p,)))
+            log_ns = []
+            out_ns = os.path.join(self.d, "j-burn-nostep-" + label)
+            self.assertEqual(vb.cmd_card(make_args("burn", yes=False, step=False, outdir=out_ns),
+                                         log=log_ns.append), vb.RC_OK)
+            warn_ns = [x for x in log_ns if "enables opt-in extended group(s)" in x]
+            self.assertEqual(len(warn_ns), 1, (label, log_ns))
+            self.assertIn("--no-step", warn_ns[0])
+            self.assertNotIn("SWEEP nvdec=", warn_ns[0])
+            self.assertEqual(seen_sessions[-1], (False, True, False))
+            locks.clear()
+            opened.clear()
+            root_calls.clear()
 
             # 3. No separate ENABLE line: the burner never prompts before the session (BURN + GO per row cover the rows),
             #    prints the extended-group warning with the media record metadata, and never echoes a mask or the die ID.
@@ -4774,45 +4790,53 @@ class ExtendedGroupsTest(Base):
                 meta.append((s_label, g_label))
                 p_ref_l, allow = ref_plans[g_label]
                 errs = fc.check_plan(bad_snap_l, p_ref_l, allowed_groups=allow)["errors"]
-                self.assertTrue(any("extended groups need a completed Green burn" in e for e in errs),
+                self.assertTrue(any("already at Green target" in e for e in errs),
                                 (s_label, g_label, errs))
         for (s_label, g_label), nr in zip(meta, self._batch_node_run(node_items)):
             self.assertNotEqual(nr["planState"], "ok", (s_label, g_label, nr))
             msg = " ".join(nr["errors"] + nr["refusals"])
-            self.assertIn("extended groups need a completed Green burn", msg, (s_label, g_label, msg))
+            self.assertIn("already at Green target", msg, (s_label, g_label, msg))
 
-        # 2. Combined core+extended plans refused on BOTH pre-Green and post-Green
-        #    in BOTH ffcheck.check_plan AND Node (fuseplan_export.js + FusePlan.run).
-        combined_cases = [
+        # 2a. Partial core+extended plans on pre-Green are STILL refused in BOTH Node and ffcheck.
+        partial_combined_cases = [
             ("compute_nvdec", {"compute": True, "memory": False, "pcie": False, "nvdec": True},
              {"nvdec": 0}, True, "nvdec", ["compute"]),
             ("memory_sys_pipe", {"compute": False, "memory": True, "pcie": False, "sys_pipe": True},
              None, False, "sys_pipe", ["memory"]),
             ("pcie_nvjpg_ofa", {"compute": False, "memory": False, "pcie": True, "nvjpg_ofa": True},
              {"nvjpg_ofa": 0}, True, "nvjpg_ofa", ["pcie"]),
+        ]
+        s_pre_l = fc.load_snapshot(pre_green)
+        s_pre_bytes = self._snap_bytes(pre_green)
+        for c_label, grp, mko, needs_sw, ref_key, add_core in partial_combined_cases:
+            with self.subTest(partial_combined=c_label):
+                r_exp = self._export_raw(s_pre_bytes, grp, media_keep_off=mko, media_sweep=sw_pre_p if needs_sw else None)
+                self.assertNotEqual(r_exp.returncode, 0, (c_label, r_exp.stdout.decode("utf-8", "replace")))
+                self.assertIn("already at Green target", r_exp.stdout.decode("utf-8", "replace"))
+                comb_obj = copy.deepcopy(ref_raw_objs[ref_key])
+                comb_obj["groups"] = [g for g in fc.GROUP_ORDER if g in set(comb_obj["groups"]) | set(add_core)]
+                for f in fc.FIELDS:
+                    if f.group in add_core:
+                        comb_obj["targets"][f.key] = "0x0"
+                comb_l = fc.load_plan(comb_obj)
+                errs_c = fc.check_plan(s_pre_l, comb_l, allowed_groups=set(comb_l["allow_extended_groups"]))["errors"]
+                self.assertTrue(any("already at Green target" in e for e in errs_c), (c_label, errs_c))
+
+        # 2b. Full all-core + extended 1-shot plans SUCCEED on both pre-Green and post-Green in Node + ffcheck.
+        full_combined_cases = [
             ("cmp_sys_pipe", {"compute": True, "memory": True, "pcie": True, "sys_pipe": True},
-             None, False, "sys_pipe", ["compute", "memory", "pcie"]),
+             None, False, {"sys_pipe"}),
             ("cmp_all_ext", {"compute": True, "memory": True, "pcie": True,
                              "sys_pipe": True, "nvdec": True, "nvjpg_ofa": True},
-             self.MKO_ZERO, True, "all_ext", ["compute", "memory", "pcie"]),
+             self.MKO_ZERO, True, {"sys_pipe", "nvdec", "nvjpg_ofa"}),
         ]
         for snap_label, s_obj, s_sw in (("pre_green", pre_green, sw_pre_p), ("post_green", post_green, sw_post_p)):
             s_l = fc.load_snapshot(s_obj)
-            s_bytes = self._snap_bytes(s_obj)
-            for c_label, grp, mko, needs_sw, ref_key, add_core in combined_cases:
-                with self.subTest(combined=c_label, snap=snap_label):
-                    r_exp = self._export_raw(s_bytes, grp, media_keep_off=mko, media_sweep=s_sw if needs_sw else None)
-                    self.assertNotEqual(r_exp.returncode, 0, (c_label, snap_label, r_exp.stdout.decode("utf-8", "replace")))
-                    self.assertIn("separate pass after Green", r_exp.stdout.decode("utf-8", "replace"))
-                    # Synthesize a combined plan object and verify ffcheck.check_plan refuses it too.
-                    comb_obj = copy.deepcopy(ref_raw_objs[ref_key])
-                    comb_obj["groups"] = [g for g in fc.GROUP_ORDER if g in set(comb_obj["groups"]) | set(add_core)]
-                    for f in fc.FIELDS:
-                        if f.group in add_core:
-                            comb_obj["targets"][f.key] = "0x0"
-                    comb_l = fc.load_plan(comb_obj)
-                    errs_c = fc.check_plan(s_l, comb_l, allowed_groups=set(comb_l["allow_extended_groups"]))["errors"]
-                    self.assertTrue(any("separate pass after Green" in e for e in errs_c), (c_label, snap_label, errs_c))
+            for c_label, grp, mko, needs_sw, allow in full_combined_cases:
+                with self.subTest(full_combined=c_label, snap=snap_label):
+                    plan_obj = self._export_plan(s_obj, grp, media_keep_off=mko, media_sweep=s_sw if needs_sw else None)
+                    errs_ok = fc.check_plan(s_l, fc.load_plan(plan_obj), allowed_groups=allow)["errors"]
+                    self.assertEqual(errs_ok, [], (c_label, snap_label, errs_ok))
 
     def test_ext_reg_parity_and_nvlink_bits(self):
         """Unticked ext/NVLink regs ignored equally by ffcheck and Node fuseplan_export.js;
@@ -4912,11 +4936,13 @@ class ExtendedGroupsTest(Base):
             pes_dis=0x00703F, pes_def=0x000007, fbp_dis=0x852, fbp_def=0x840, with_ext=True,
         )
         dead_pre["regs"]["OPT_SYS_PIPE_DEFECTIVE"] = "0x00000080"
-        # Case A: Strict Red line 7 refuses combined compute+memory+pcie+sys_pipe on pre-Green dead-GPC snapshot.
-        r_comb = self._export_raw(self._snap_bytes(dead_pre),
-                                  {"compute": True, "memory": True, "pcie": True, "sys_pipe": True})
-        self.assertNotEqual(r_comb.returncode, 0)
-        self.assertIn("separate pass after Green", r_comb.stdout.decode("utf-8", "replace"))
+        # Case A: 1-shot combined compute+memory+pcie+sys_pipe on pre-Green dead-GPC snapshot succeeds
+        # and still targets OPT_SYS_PIPE_DEFECTIVE=0x80 (NEVER ORed with dead GPC 0).
+        comb_dead = self._export_plan(dead_pre,
+                                      {"compute": True, "memory": True, "pcie": True, "sys_pipe": True})
+        self.assertEqual(comb_dead["targets"]["sys_pipe_disable"], "0x80")
+        self.assertEqual(fc.check_plan(fc.load_snapshot(dead_pre), fc.load_plan(comb_dead),
+                                       allowed_groups={"sys_pipe"})["errors"], [])
 
         # Case B: Post-Green sys_pipe-only on dead-GPC0 snapshot (OPT_GPC_DISABLE=0x01, OPT_SYS_PIPE_DEFECTIVE=0x80).
         dead_post, _ = self._make_post_green(dead_pre)
@@ -5022,14 +5048,15 @@ class ExtendedGroupsTest(Base):
         snap_raw = self._snap_bytes(post_green)
         sw_p, _, _, _ = self._make_sweep("pass2-sweep.json", snap=post_green, nvdec_mask=0, nvjpg_ofa=0)
 
-        # Combined core+ext on post-Green is refused (strict Red line 7).
-        r_comb = self._export_raw(
-            snap_raw,
+        # Combined core+ext on post-Green is now allowed (core groups are already at target so only ext rows emit).
+        comb_pg = self._export_plan(
+            post_green,
             {"compute": True, "memory": True, "pcie": True, "sys_pipe": True, "nvdec": True, "nvjpg_ofa": True},
             media_keep_off=self.MKO_ZERO, media_sweep=sw_p,
         )
-        self.assertNotEqual(r_comb.returncode, 0)
-        self.assertIn("separate pass after Green", r_comb.stdout.decode("utf-8", "replace"))
+        self.assertEqual(fc.check_plan(fc.load_snapshot(post_green), fc.load_plan(comb_pg),
+                                       allowed_groups=set(ext_allow))["errors"], [])
+        self.assertEqual([(r["chain"], r["block"]) for r in comb_pg["burn"]], [(1, 8), (1, 9), (1, 23)])
 
         ext_plan_obj = self._export_plan(
             post_green,
@@ -5106,6 +5133,163 @@ class ExtendedGroupsTest(Base):
         errs_done, writes_done = fc.compute_expected_column_writes(rows_done, ["col_row_remap"])
         self.assertEqual(errs_done, [])
         self.assertEqual(writes_done, [])
+
+    def test_red_yes_forbidden_and_nostep_allowed_and_oneshot_green_yellow_red(self):
+        """1-shot Green+Yellow+Red plan verifies cleanly; vfi_burn still forbids --yes on Red while allowing --no-step."""
+        pre = self._make_geom_snap("oneshot_pre", with_ext=True)
+        pre["rows"][6] = "0x86500003"
+        pre["rows"][7] = "0x86500003"
+        pre["rows"][48] = "0x000fdfd6"
+        pre["rows"][49] = "0xa62fdfd6"
+        snap_p = self._write_json("oneshot-red-snap.json", pre)
+        snap_sha = fc.sha256_file(snap_p)
+
+        red_groups = ["nvlink", "col_fp64", "col_ecc", "col_row_remap"]
+        grp = {
+            "compute": True, "memory": True, "pcie": True,
+            "sys_pipe": True,
+            "nvlink": True, "col_fp64": True, "col_ecc": True, "col_row_remap": True,
+        }
+        import sys as _sys
+        _cimp_dir = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "tools", "cimp")
+        if _cimp_dir not in _sys.path:
+            _sys.path.insert(0, _cimp_dir)
+        import cimp_plan as cp
+        st, pbytes, det = cp.run_fuseplan_export(
+            self._snap_bytes(pre), grp, allow_red_groups=red_groups,
+        )
+        self.assertEqual(st, "ok", det)
+        plan_obj = json.loads(pbytes.decode("utf-8"))
+        plan_p = self._write_json("oneshot-red-plan.json", plan_obj)
+        plan_sha = fc.sha256_file(plan_p)
+
+        plan_l = fc.load_plan(plan_obj)
+        snap_l = fc.load_snapshot(pre)
+        res = fc.check_plan(snap_l, plan_l, allowed_groups={"sys_pipe"} | set(red_groups))
+        self.assertEqual(res["errors"], [], res)
+        col_grps = [w["group"] for w in plan_l["column_writes"]]
+        self.assertEqual(col_grps, ["col_fp64", "col_fp64", "col_ecc", "col_ecc", "col_row_remap", "col_row_remap"])
+
+        # Also test a Red-only plan on post-Green so --yes refusal on Red (without ext groups) is directly exercised!
+        post_green, _ = self._make_post_green()
+        post_green["rows"][6] = "0x86500003"
+        post_green["rows"][7] = "0x86500003"
+        post_green["rows"][48] = "0x000fdfd6"
+        post_green["rows"][49] = "0xa62fdfd6"
+        pg_snap_p = self._write_json("oneshot-pg-red-snap.json", post_green)
+        pg_snap_sha = fc.sha256_file(pg_snap_p)
+        st_ro, pbytes_ro, det_ro = cp.run_fuseplan_export(
+            self._snap_bytes(post_green),
+            {"compute": False, "memory": False, "pcie": False, "nvlink": True, "col_fp64": True},
+            allow_red_groups=["nvlink", "col_fp64"],
+        )
+        self.assertEqual(st_ro, "ok", det_ro)
+        ro_plan_p = self._write_json("oneshot-ro-plan.json", json.loads(pbytes_ro.decode("utf-8")))
+        ro_plan_sha = fc.sha256_file(ro_plan_p)
+
+        class _DummyM:
+            def close(self): pass
+            def release(self): pass
+
+        locks, opened, root_calls, seen_sessions = [], [], [], []
+        orig = (vb.is_root, vb.take_lock, vb.host_checks, vb.open_card, vb.session, vb.fuseplan_crosscheck)
+        try:
+            vb.is_root = lambda: root_calls.append(1) or True
+            vb.take_lock = lambda path=None: locks.append(1) or os.open(os.path.join(self.d, "red.lock"), os.O_RDWR | os.O_CREAT, 0o600)
+            vb.host_checks = lambda bdf: None
+            vb.open_card = lambda bdf, read_only=False: opened.append((bdf, read_only)) or (_DummyM(), _DummyM())
+            vb.session = lambda bar, *a, **k: seen_sessions.append((bar.no_program, k.get("confirm") is not None, k.get("step_confirm") is not None)) or vb.RC_OK
+            vb.fuseplan_crosscheck = lambda *a, **k: True
+
+            # 1. --yes MUST be refused on Red-only plan before root/lock/open
+            a_ro_yes = self._ns(
+                cmd="burn", bdf="0000:00:00.0", plan=ro_plan_p, snapshot=pg_snap_p,
+                plan_sha256=ro_plan_sha, snapshot_sha256=pg_snap_sha,
+                outdir=os.path.join(self.d, "j-ro-yes"),
+                yes=True, step=True, test_row_only=False, complete_partial=False,
+                allow_group=["nvlink", "col_fp64"],
+            )
+            log_y = []
+            self.assertEqual(vb.cmd_card(a_ro_yes, log=log_y.append), vb.RC_REFUSED)
+            self.assertTrue(any("--yes is forbidden for Red groups" in x for x in log_y), log_y)
+            self.assertEqual((root_calls, locks, opened), ([], [], []))
+
+            # 1b. Omitting both --step and --no-step (step=None) MUST be refused on Red plan before root/lock/open
+            a_ro_none = self._ns(
+                cmd="burn", bdf="0000:00:00.0", plan=ro_plan_p, snapshot=pg_snap_p,
+                plan_sha256=ro_plan_sha, snapshot_sha256=pg_snap_sha,
+                outdir=os.path.join(self.d, "j-ro-none"),
+                yes=False, step=None, test_row_only=False, complete_partial=False,
+                allow_group=["nvlink", "col_fp64"],
+            )
+            log_rn = []
+            self.assertEqual(vb.cmd_card(a_ro_none, log=log_rn.append), vb.RC_REFUSED)
+            self.assertTrue(any("require explicit --step" in x for x in log_rn), log_rn)
+            self.assertEqual((root_calls, locks, opened), ([], [], []))
+
+            # 2. --no-step IS allowed on 1-shot Green+Yellow+Red plan (confirm=True, step_confirm=False, never --yes)
+            a_comb_ns = self._ns(
+                cmd="burn", bdf="0000:00:00.0", plan=plan_p, snapshot=snap_p,
+                plan_sha256=plan_sha, snapshot_sha256=snap_sha,
+                outdir=os.path.join(self.d, "j-red-ns"),
+                yes=False, step=False, test_row_only=False, complete_partial=False,
+                allow_group=["sys_pipe"] + red_groups,
+            )
+            log_ns = []
+            self.assertEqual(vb.cmd_card(a_comb_ns, log=log_ns.append), vb.RC_OK, log_ns)
+            self.assertTrue(any("--no-step (BurnAll)" in x for x in log_ns), log_ns)
+            self.assertEqual(seen_sessions[-1], (False, True, False))
+        finally:
+            vb.is_root, vb.take_lock, vb.host_checks, vb.open_card, vb.session, vb.fuseplan_crosscheck = orig
+
+        # 3. Real FakeCard session burn order: Green/Yellow FF MUST burn BEFORE column writes!
+        otp_pre = {r: snap_l["rows"][r] for r in range(512)}
+        card_ord = FakeCard(otp_pre)
+        j_ord_path = os.path.join(self.d, "oneshot-order.jsonl")
+        j_ord = vb.Journal(j_ord_path)
+        rc_ord = vb.session(fm.Bar0(card_ord), plan_l, snap_l, res, "burn",
+                            log=lambda *_: None, sleep=lambda *_: None, clock=Clock(), journal=j_ord)
+        self.assertEqual(rc_ord, vb.RC_OK)
+        j_evs = [json.loads(ln) for ln in open(j_ord_path, encoding="utf-8").read().splitlines() if ln.strip()]
+        prog_seq = [e["event"] for e in j_evs if e["event"] in ("program", "program-column")]
+        first_col = prog_seq.index("program-column")
+        last_col = len(prog_seq) - 1 - prog_seq[::-1].index("program-column")
+        # All Green/Yellow FF rows precede column writes; all 6 column writes run contiguously
+        self.assertGreater(first_col, 0, prog_seq)
+        self.assertEqual(prog_seq[first_col:last_col + 1], ["program-column"] * 6)
+        self.assertEqual(prog_seq[:first_col], ["program"] * first_col)
+
+        # 4. --test-row-only on 1-shot plan burns ONLY Green FF row 1 (ZERO column writes!)
+        card_tr = FakeCard(dict(otp_pre))
+        j_tr_path = os.path.join(self.d, "oneshot-tr.jsonl")
+        j_tr = vb.Journal(j_tr_path)
+        rc_tr = vb.session(fm.Bar0(card_tr), plan_l, snap_l, res, "burn", test_row_only=True,
+                           log=lambda *_: None, sleep=lambda *_: None, clock=Clock(), journal=j_tr)
+        self.assertEqual(rc_tr, vb.RC_OK)
+        tr_evs = [json.loads(ln) for ln in open(j_tr_path, encoding="utf-8").read().splitlines() if ln.strip()]
+        tr_progs = [e for e in tr_evs if e["event"] in ("program", "program-column")]
+        self.assertEqual(len(tr_progs), 1, tr_progs)
+        self.assertEqual(tr_progs[0]["event"], "program")
+        self.assertEqual(tr_progs[0]["row"], plan_l["records"][0]["row"])
+        self.assertEqual(card_tr.otp[6], otp_pre[6])  # column row 6 untouched!
+
+        # 5. --test-row-only on a column-write-only plan MUST refuse (never burn half a column pair!)
+        st_co, pbytes_co, det_co = cp.run_fuseplan_export(
+            self._snap_bytes(post_green),
+            {"compute": False, "memory": False, "pcie": False, "col_fp64": True},
+            allow_red_groups=["col_fp64"],
+        )
+        self.assertEqual(st_co, "ok", det_co)
+        co_plan_l = fc.load_plan(json.loads(pbytes_co.decode("utf-8")))
+        pg_l = fc.load_snapshot(post_green)
+        co_res = fc.check_plan(pg_l, co_plan_l, allowed_groups={"col_fp64"})
+        self.assertEqual(co_res["errors"], [], co_res)
+        card_co = FakeCard({r: pg_l["rows"][r] for r in range(512)})
+        co_log = []
+        rc_co = vb.session(fm.Bar0(card_co), co_plan_l, pg_l, co_res, "burn", test_row_only=True,
+                           log=co_log.append, sleep=lambda *_: None, clock=Clock())
+        self.assertEqual(rc_co, vb.RC_REFUSED, co_log)
+        self.assertTrue(any("column-write-only" in x for x in co_log), co_log)
 
 if __name__ == "__main__":
     unittest.main()

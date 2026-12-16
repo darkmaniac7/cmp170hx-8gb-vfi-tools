@@ -1257,11 +1257,10 @@ def check_plan(snap: dict, plan: dict, allowed_groups=(), expected_snap_sha256: 
         if "media_sweep" in plan:
             errors.append("plan sets media_sweep without nvdec or nvjpg_ofa in plan.groups")
 
-    # Strict Red line 7: extended and Red groups must be a separate pass after Green is complete and verified cold.
+    # Green-complete prerequisite for extended (Yellow) and Red groups:
+    # every Green Core field (compute/memory/pcie) must already be at its Green target on the card
+    # OR have its group selected in this same single-pass plan.
     if ext_in_groups or red_in_groups:
-        if any(g in CORE_GROUPS for g in groups):
-            errors.append("extended groups must be planned in a separate pass after Green is verified cold "
-                          "(remove core groups compute/memory/pcie)")
         for f in FIELDS:
             if f.group not in CORE_GROUPS:
                 continue
@@ -1272,9 +1271,12 @@ def check_plan(snap: dict, plan: dict, allowed_groups=(), expected_snap_sha256: 
                 if d >> f.width:
                     errors.append("%s reads %#x, wider than the %d-bit field" % (f.defect_key, d, f.width))
                 green_target = d & ((1 << f.width) - 1)
-            if current[f.key] != green_target:
-                errors.append("extended groups need a completed Green burn verified cold: %s is %#x, Green target %#x"
-                              % (f.name, current[f.key], green_target))
+            if current[f.key] != green_target and f.group not in groups:
+                errors.append(
+                    "extended/Red groups require %s already at Green target %#x (currently %#x) "
+                    "or core group %r selected in the same plan"
+                    % (f.name, green_target, current[f.key], f.group)
+                )
 
     regs = snap["regs"]
     watched = snap.get("row_read_watch")

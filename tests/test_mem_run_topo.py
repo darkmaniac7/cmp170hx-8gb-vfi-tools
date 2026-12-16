@@ -3246,6 +3246,177 @@ class V22Round7BlockerRegressionTest(unittest.TestCase):
             )
         self.assertIn("snapshot_topo", str(cm_snap.exception))
 
+
+class TestEccCorrectableAndBankHistogramTracking(unittest.TestCase):
+    def setUp(self):
+        self._td = tempfile.TemporaryDirectory()
+        self.td = self._td.name
+
+    def tearDown(self):
+        self._td.cleanup()
+
+    def _w(self, name: str, text: str) -> str:
+        p = os.path.join(self.td, name)
+        with open(p, "w", encoding="utf-8") as fh:
+            fh.write(text)
+        return p
+
+    def _nsmi(self, *, ecc_current="Enabled", vol_dram_corr=0, vol_sram_corr=0, vol_dram_uncorr=0,
+              agg_dram_corr=0, agg_sram_corr=0, max_b=640, high_b=0, partial_b=0, low_b=0, none_b=0, remapped_corr=0):
+        return textwrap.dedent(f"""\
+            GPU 00000000:01:00.0
+                GPU UUID                              : GPU-22222222-2222-2222-2222-222222222222
+                FB Memory Usage
+                    Total                             : 81920 MiB
+                ECC Mode
+                    Current                           : {ecc_current}
+                ECC Errors
+                    Volatile
+                        SRAM Correctable              : {vol_sram_corr}
+                        DRAM Correctable              : {vol_dram_corr}
+                        DRAM Uncorrectable            : {vol_dram_uncorr}
+                    Aggregate
+                        SRAM Correctable              : {agg_sram_corr}
+                        DRAM Correctable              : {agg_dram_corr}
+                        DRAM Uncorrectable            : 0
+                Remapped Rows
+                    Correctable Error                 : {remapped_corr}
+                    Uncorrectable Error               : 0
+                    Pending                           : No
+                    Remapping Failure Occurred        : No
+                    Bank Remap Availability Histogram
+                        Max                           : {max_b} bank(s)
+                        High                          : {high_b} bank(s)
+                        Partial                       : {partial_b} bank(s)
+                        Low                           : {low_b} bank(s)
+                        None                          : {none_b} bank(s)
+        """)
+
+    def test_zero_sbe_stays_green_on_a100_ecc_on_and_round_trips_receipt(self):
+        log_p = self._w("pass80.log", "1: Bus=0x01:00 DevId=0x20B5 80GB NVIDIA A100 80GB PCIe\nStandard 5-minute test PASSed!\n")
+        nsmi_p = self._w("nsmi0.txt", self._nsmi(vol_dram_corr=0, agg_dram_corr=239, remapped_corr=239))
+        dm_p = self._w("dm0.txt", "[ 10.0] NVRM: loading NVIDIA UNIX Open Kernel Module\n")
+        rec_p = os.path.join(self.td, "clean0.receipt.json")
+
+        res = mr.run_mem_e2e(bdf="0000:01:00.0", mock_log=log_p, mock_nsmi=nsmi_p, mock_dmesg=dm_p, save_receipt=rec_p)
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["ifttt"]["code"], "VERIFIED_CLEAN_80GB")
+        self.assertEqual(res["ifttt"]["severity"], "green")
+        self.assertIn("0 volatile DRAM ECC SBEs", res["ifttt"]["headline"])
+        dh = res["device_health"]
+        self.assertEqual(dh["volatile_ecc_dram_correctable"], 0)
+        self.assertEqual(dh["volatile_ecc_dram_correctable_run"], 0)
+        self.assertEqual(dh["aggregate_ecc_dram_correctable"], 239)
+        self.assertEqual(dh["bank_remap_histogram"]["max"], 640)
+        self.assertTrue(dh["ecc_sbe_trusted"])
+        self.assertTrue(dh["zero_sbe_clean"])
+        self.assertEqual(dh["warnings"], [])
+
+        loaded = bp.load_receipt(rec_p)
+        self.assertEqual(loaded["runtime_context"]["ecc_counters"]["volatile_dram_correctable_run"], 0)
+        self.assertEqual(loaded["runtime_context"]["hw_remapped_rows"]["bank_histogram"]["max"], 640)
+        fmt = "\n".join(bp.format_report_lines(loaded))
+        self.assertIn("hbm_dram_sbe(run=0,vol=0,agg=239)", fmt)
+        self.assertIn("banks(max=640/640,low=0,none=0)", fmt)
+
+    def test_ecc_off_or_unconfirmed_cmp_never_claims_zero_sbe_clean(self):
+        # 1. Native A100 with ECC Disabled -> zero_sbe_clean=None and explicit "ECC off, SBEs not measured"
+        log_a100 = self._w("pass_ecc_off.log", "1: Bus=0x01:00 DevId=0x20B5 80GB NVIDIA A100 80GB PCIe\nStandard 5-minute test PASSed!\n")
+        nsmi_off = self._w("nsmi_off.txt", self._nsmi(ecc_current="Disabled", vol_dram_corr=0))
+        dm_p = self._w("dm_off.txt", "[ 10.0] NVRM: loading NVIDIA UNIX Open Kernel Module\n")
+
+        res_off = mr.run_mem_e2e(bdf="0000:01:00.0", mock_log=log_a100, mock_nsmi=nsmi_off, mock_dmesg=dm_p)
+        self.assertEqual(res_off["ifttt"]["code"], "VERIFIED_CLEAN_80GB")
+        self.assertEqual(res_off["ifttt"]["severity"], "green")
+        self.assertIsNone(res_off["device_health"]["zero_sbe_clean"])
+        self.assertFalse(res_off["device_health"]["ecc_sbe_trusted"])
+        self.assertIn("ECC off, SBEs not measured", res_off["ifttt"]["headline"])
+        self.assertNotIn("0 volatile DRAM ECC SBEs", res_off["ifttt"]["headline"])
+
+        # 2. CMP 0x20c2 with NVML ECC Enabled but NOT BAR0-confirmed -> zero_sbe_clean=None, never claims 0 SBEs!
+        log_cmp = self._w("pass_cmp.log", "1: Bus=0x01:00 DevId=0x20C2 80GB NVIDIA CMP 170HX\nStandard 5-minute test PASSed!\n")
+        nsmi_cmp = self._w("nsmi_cmp.txt", self._nsmi(ecc_current="Enabled", vol_dram_corr=0))
+        res_cmp = mr.run_mem_e2e(bdf="0000:01:00.0", mock_log=log_cmp, mock_nsmi=nsmi_cmp, mock_dmesg=dm_p)
+        self.assertEqual(res_cmp["ifttt"]["code"], "VERIFIED_CLEAN_80GB")
+        self.assertIsNone(res_cmp["device_health"]["zero_sbe_clean"])
+        self.assertFalse(res_cmp["device_health"]["ecc_sbe_trusted"])
+        self.assertIn("CMP ECC not BAR0-confirmed, SBEs not measured", res_cmp["ifttt"]["headline"])
+        self.assertNotIn("0 volatile DRAM ECC SBEs", res_cmp["ifttt"]["headline"])
+
+    def test_nonzero_dram_sbe_scope_wording_and_clock_cooling_hint(self):
+        # Without pre capture -> says "since driver load" and "check HBM clock and cooling"
+        log_p = self._w("pass80_sbe.log", "1: Bus=0x01:00 DevId=0x20B5 80GB NVIDIA A100 80GB PCIe\nStandard 5-minute test PASSed!\n")
+        nsmi_p = self._w("nsmi_sbe.txt", self._nsmi(vol_dram_corr=17, agg_dram_corr=24301, remapped_corr=239))
+        dm_p = self._w("dm_sbe.txt", "[ 10.0] NVRM: loading NVIDIA UNIX Open Kernel Module\n")
+
+        res = mr.run_mem_e2e(bdf="0000:01:00.0", mock_log=log_p, mock_nsmi=nsmi_p, mock_dmesg=dm_p)
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["ifttt"]["code"], "VERIFIED_CLEAN_80GB")
+        self.assertEqual(res["ifttt"]["severity"], "yellow")
+        self.assertIn("17 volatile HBM DRAM ECC corrected SBE(s) since driver load", res["ifttt"]["headline"])
+        self.assertIn("check HBM clock and cooling", res["ifttt"]["headline"])
+        dh = res["device_health"]
+        self.assertEqual(dh["volatile_ecc_dram_correctable_run"], 17)
+        self.assertFalse(dh["volatile_ecc_dram_has_pre"])
+        self.assertFalse(dh["zero_sbe_clean"])
+        self.assertTrue(any("since driver load" in w and "check HBM clock and cooling" in w for w in dh["warnings"]), dh["warnings"])
+
+        # With pre capture -> DRAM delta is isolated from SRAM and wording says "during run"
+        id_delta = mr.reconcile_gpu_identity(
+            requested_bdf="0000:01:00.0",
+            mem_text="1: Bus=0x01:00 DevId=0x20B5 80GB NVIDIA A100 80GB PCIe\n",
+            nsmi_pre=self._nsmi(vol_dram_corr=5, vol_sram_corr=2, agg_dram_corr=24289),
+            nsmi_post=self._nsmi(vol_dram_corr=17, vol_sram_corr=9, agg_dram_corr=24301),
+        )
+        self.assertEqual(id_delta["volatile_ecc_dram_correctable_run"], 12)
+        self.assertTrue(id_delta["volatile_ecc_dram_has_pre"])
+        self.assertEqual(id_delta["volatile_ecc_sram_correctable_run"], 7)
+        self.assertTrue(id_delta["volatile_ecc_sram_has_pre"])
+        dh_pre = mr.evaluate_device_health(
+            res["report"],
+            xid_info={"fatal_xids": [], "remap_failure_xids": [], "remap_pending_xids": [], "target_xids": [], "other_gpu_xids": []},
+            volatile_ecc_uncorrectable=0,
+            volatile_ecc_dram_correctable=17,
+            volatile_ecc_dram_correctable_run=12,
+            volatile_ecc_dram_has_pre=True,
+            capacity_verified=True, geom_gib=80.0, nsmi_present=True, dmesg_capture_complete=True, dev_id="0x20b5",
+        )
+        self.assertTrue(any("12 volatile single-bit error(s) during run" in w for w in dh_pre["warnings"]), dh_pre["warnings"])
+
+    def test_ondie_sram_sbe_reported_separately_from_hbm_dram(self):
+        # 0 DRAM SBEs + 4 on-die SRAM SBEs -> HBM DRAM is zero_sbe_clean=True, yellow headline blames on-die SRAM (NOT HBM!)
+        log_p = self._w("pass80_sram.log", "1: Bus=0x01:00 DevId=0x20B5 80GB NVIDIA A100 80GB PCIe\nStandard 5-minute test PASSed!\n")
+        nsmi_p = self._w("nsmi_sram.txt", self._nsmi(vol_dram_corr=0, vol_sram_corr=4, agg_sram_corr=4))
+        dm_p = self._w("dm_sram.txt", "[ 10.0] NVRM: loading NVIDIA UNIX Open Kernel Module\n")
+
+        res = mr.run_mem_e2e(bdf="0000:01:00.0", mock_log=log_p, mock_nsmi=nsmi_p, mock_dmesg=dm_p)
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["ifttt"]["code"], "VERIFIED_CLEAN_80GB")
+        self.assertEqual(res["ifttt"]["severity"], "yellow")
+        self.assertIn("on-die SRAM ECC corrected 4 volatile SBE(s)", res["ifttt"]["headline"])
+        self.assertIn("0 DRAM SBEs", res["ifttt"]["headline"])
+        self.assertNotIn("HBM clock", res["ifttt"]["headline"])
+        dh = res["device_health"]
+        self.assertEqual(dh["volatile_ecc_dram_correctable_run"], 0)
+        self.assertEqual(dh["volatile_ecc_sram_correctable_run"], 4)
+        self.assertTrue(dh["zero_sbe_clean"])  # HBM DRAM is 0-SBE clean!
+        self.assertTrue(any("On-die SRAM ECC corrected 4" in w and "not HBM" in w for w in dh["warnings"]), dh["warnings"])
+
+    def test_degraded_bank_remap_histogram_flags_yellow_even_with_zero_sbe(self):
+        log_p = self._w("pass80_bh.log", "1: Bus=0x01:00 DevId=0x20B5 80GB NVIDIA A100 80GB PCIe\nStandard 5-minute test PASSed!\n")
+        nsmi_p = self._w("nsmi_bh.txt", self._nsmi(vol_dram_corr=0, max_b=638, low_b=2, remapped_corr=14))
+        dm_p = self._w("dm_bh.txt", "[ 10.0] NVRM: loading NVIDIA UNIX Open Kernel Module\n")
+
+        res = mr.run_mem_e2e(bdf="0000:01:00.0", mock_log=log_p, mock_nsmi=nsmi_p, mock_dmesg=dm_p)
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["ifttt"]["code"], "VERIFIED_CLEAN_80GB")
+        self.assertEqual(res["ifttt"]["severity"], "yellow")
+        self.assertIn("low=2/none=0", res["ifttt"]["headline"])
+        self.assertIn("check HBM clock and cooling", res["ifttt"]["headline"])
+        self.assertFalse(res["device_health"]["zero_sbe_clean"])
+        self.assertTrue(any("bank headroom degraded" in w for w in res["device_health"]["warnings"]))
+
+
 if __name__ == "__main__":
     unittest.main()
 

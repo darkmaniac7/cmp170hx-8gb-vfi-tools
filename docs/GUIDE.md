@@ -313,7 +313,7 @@ step also works by hand. You keep the physical work and every burn decision.
 
 | Command | What it is for |
 |---|---|
-| `./cimp start` (`./cimp ui`) | single-screen 7-stage AIO terminal UI with zero-flag auto-profile and silicon Die-ID auto-identification (`die_<8hex>` for new cards; or `--card <label>`), card read (`RECONFIG_OVERRIDE` cold-cycle guard), fuse checkboxes, `[M]` HBM topology/memtest, required bench sync, auto-hunt compass, verification briefs, interactive `[B]` StepBurn / `[A]` Green Core BurnAll, cold cycle and verify; walkthrough in [`CIMP.md`](CIMP.md#start-all-in-one-single-screen-terminal-ui) |
+| `./cimp start` (`./cimp ui`) | single-screen 7-stage AIO terminal UI with zero-flag auto-profile and silicon Die-ID auto-identification (`die_<8hex>` for new cards; or `--card <label>`), card read (`RECONFIG_OVERRIDE` cold-cycle guard), fuse checkboxes, `[M]` HBM topology/memtest, required bench sync, auto-hunt compass, verification briefs, interactive `[B]` StepBurn / `[A]` BurnAll (all tiers), cold cycle and verify; walkthrough in [`CIMP.md`](CIMP.md#start-all-in-one-single-screen-terminal-ui) |
 | `./cimp observe` | read-only Single-Pane Observer v2 web dashboard (`127.0.0.1:8766` default) unifying 7-stage pipeline progress, live glitch hunt sparklines, fuse burn progress, silicon geometry, Stage 7 Media/ECC PASS, 80 GiB HBM IFTTT, unified timeline, and multi-boot power-cycle inspector |
 | `./cimp config`, `--test` | describe the bench once; read-only checks before every session |
 | `./cimp hunt strategy` | the search order and the stop rules |
@@ -326,7 +326,7 @@ step also works by hand. You keep the physical work and every burn decision.
 - **Interactive TUI & Single-Pane Observer v2:** `./cimp start` (zero flags auto-selects your sole profile and
   auto-identifies the seated GPU by silicon Die ID on Stage 1 cold read; or pass `--card <label>`) guides a person step
   by step through cold read, Stage 2 fuse checkboxes and `[M]` HBM topology/memtest, required bench sync, auto-hunt,
-  Stage 5 pre-burn verification, interactive Stage 6 `[B]` StepBurn or `[A]` Green Core BurnAll, and Stage 7 cold cycle,
+  Stage 5 pre-burn verification, interactive Stage 6 `[B]` StepBurn or `[A]` BurnAll (all tiers), and Stage 7 cold cycle,
   verify, A100 VBIOS/InfoROM flash (`[F]`), and Media/ECC test (`[T]`). Run `./cimp observe` alongside it for a live
   read-only browser dashboard of the entire campaign; see [`CIMP.md`](CIMP.md#single-pane-observer-v2-cimp-observe).
 

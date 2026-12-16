@@ -273,14 +273,15 @@ class TestExtendedFusesBriefsAndFilters(_EnvIsolatedTestCase):
         self.assertEqual(prev_old["state"], "refused")
         self.assertIn("re-read", prev_old["detail"].lower())
 
-        # Post-Green --ext snapshot: mixing core + extended refuses (strict Red line 7).
+        # Post-Green --ext snapshot: mixing core + extended now succeeds (Red keys still stripped unless authorized).
         ext_snap = self._make_extended_snap_file("ext-filter.json")
         info_ext = cp.inspect_snapshot(ext_snap)
         sweep_p = self._make_media_sweep("sweep-filter.json", nvdec_mask=0, nvjpg_ofa=0, snap_path=ext_snap)
         prev_mix = cp.preview_plan_for_groups(info_ext, all_true, media_keep_off={"nvdec": 0, "nvjpg_ofa": 0},
                                               media_sweep_path=sweep_p)
-        self.assertEqual(prev_mix["state"], "refused")
-        self.assertIn("separate pass", prev_mix["detail"].lower())
+        self.assertEqual(prev_mix["state"], "ok", prev_mix.get("detail"))
+        self.assertNotIn("nvlink", prev_mix["plan"]["groups"])
+        self.assertNotIn("a100_devid", prev_mix["plan"]["groups"])
 
         # Extended-only + Red keys: refuses without media_keep_off or media_sweep; with both, Red keys are stripped.
         ext_and_red = {
@@ -376,13 +377,13 @@ class TestExtendedFusesBriefsAndFilters(_EnvIsolatedTestCase):
             if mko_v is not None:
                 self.assertEqual(st_ext.media_sweep_path, "")
 
-        # Explicit Core+Ext mix STILL warns Red line 7 when a Core group is ticked alongside an extended group
+        # Explicit Core+Ext mix now succeeds cleanly in a single-pass plan
         st_ext.groups["compute"] = True
         st_ext.fuse_cursor = 3
         ok_mix, msg_mix = st_ext.toggle_fuse_at_cursor(confirm_token="SYS_PIPE")
         self.assertTrue(ok_mix)
-        self.assertIn("separate post-Green pass", msg_mix)
-        self.assertEqual(st_ext.preview["state"], "refused")
+        self.assertIn("combined single-pass plan", msg_mix)
+        self.assertEqual(st_ext.preview["state"], "ok", st_ext.preview.get("detail"))
 
         # Switching back to an unburned stock card restores pending Core groups to ON ([x])
         st_ext.groups = {g: False for g in cp.ALL_BURNABLE_GROUPS}
@@ -2860,7 +2861,8 @@ class TestExtendedGroupsStage2To6Flow(_EnvIsolatedTestCase):
         return out_p
 
     def test_all_yellow_needs_green_complete_ext_snapshot(self):
-        """[Y] All Yellow is offered only on a Green-complete card; a card with a Green row still blank is refused."""
+        """[Y] All Yellow works on a pre-Green --ext snapshot by keeping pending Green groups ON in a 1-shot plan,
+        while a non---ext snapshot (missing OPT_SYS_PIPE/media regs) is still refused."""
         self._save_profile()
         done = self._make_post_green_ext_snap("ext-base.json", sys_def=0x80)
         plan_fix = os.path.join(REPO, "tests", "burn_fixtures", "synth-plan.json")
@@ -2875,13 +2877,17 @@ class TestExtendedGroupsStage2To6Flow(_EnvIsolatedTestCase):
         self.assertTrue(pending)
         st = ui.UIState(cimp_mod, "default", card_label="t1", snap_path=not_done, start_stage=2)
         ok, why = st.yellow_all_ready()
-        self.assertFalse(ok)
-        self.assertIn("Green-complete", why)
-        before = dict(st.groups)
+        self.assertTrue(ok, why)
         sweep_nd = self._make_media_sweep("sweep-nd.json", nvdec_mask=0, nvjpg_ofa=0, snap_path=not_done)
-        self.assertFalse(st.enable_all_yellow(sweep_nd)[0])
-        self.assertEqual(st.groups, before)
-        self.assertEqual(st.media_keep_off, {})
+        ok_y, msg_y = st.enable_all_yellow(sweep_nd)
+        self.assertTrue(ok_y, msg_y)
+        for g in cp.EXTENDED_GROUPS:
+            self.assertTrue(st.groups[g], g)
+        # Non---ext snapshot is STILL refused by yellow_all_ready()
+        st_noext = ui.UIState(cimp_mod, "default", card_label="t1", snap_path=SNAP_FIXTURE, start_stage=2)
+        ok_ne, why_ne = st_noext.yellow_all_ready()
+        self.assertFalse(ok_ne)
+        self.assertIn("--ext", why_ne)
 
     def test_all_yellow_turns_on_all_three_from_one_sweep_record(self):
         """[Y] turns on MIG/SYS_PIPE, NVDEC and NVJPG/OFA together; masks come from the validated record; core off."""
@@ -3678,20 +3684,24 @@ class TestExtendedGroupsStage2To6Flow(_EnvIsolatedTestCase):
             def refresh(self): pass
             def getch(self): return self._keys.pop(0) if self._keys else ord("q")
 
-        # Try Space on sys_pipe (idx 3) and nvdec (idx 4) -> MUST refuse with Red line 7 and NEVER open _prompt_line!
+        # Uncheck a pending Green Core group (compute/memory/pcie off), then try Space on sys_pipe (idx 3) and nvdec (idx 4)
+        # -> MUST still refuse (missing pending Green Core group) and NEVER open _prompt_line!
+        st.groups["compute"] = False
+        st.groups["memory"] = False
+        st.groups["pcie"] = False
         scr = _KeyScr([curses.KEY_DOWN, curses.KEY_DOWN, curses.KEY_DOWN, ord(" "), curses.KEY_DOWN, ord(" "), ord("q")])
         with mock.patch.object(curses, "noecho"), \
              mock.patch.object(curses, "cbreak"), \
              mock.patch.object(curses, "curs_set"), \
              mock.patch.object(curses, "has_colors", return_value=False), \
-             mock.patch.object(ui, "_prompt_line", side_effect=AssertionError("must not open ext prompt on mid-Green card")):
+             mock.patch.object(ui, "_prompt_line", side_effect=AssertionError("must not open ext prompt when pending Green unchecked")):
             ui._curses_loop(scr, st)
         self.assertFalse(st.groups["sys_pipe"])
         self.assertFalse(st.groups["nvdec"])
-        self.assertIn("Red line 7", st.status_msg)
+        self.assertIn("pending Green Core", st.status_msg)
 
         # On post-Green card, already-burned Core groups auto-show [=] without manual flipping;
-        # explicitly re-ticking Core + sys_pipe STILL triggers Red line 7 PLAN REFUSED!
+        # combining Core + sys_pipe now builds a valid plan (core already at target, only sys_pipe emits).
         ext_snap = self._make_ext_snap("post-green-next.json", sys_def=0x80)
         st2 = ui.UIState(cimp_mod, "default", card_label="t1", snap_path=ext_snap, start_stage=2)
         col = {k: 0 for k in ("cyan", "green", "yellow", "red", "dim", "title", "bold", "hdr", "sel", "ok", "warn", "err", "blue", "magenta", "white")}
@@ -3705,8 +3715,7 @@ class TestExtendedGroupsStage2To6Flow(_EnvIsolatedTestCase):
         st2.groups["compute"] = True
         st2.fuse_cursor = 3
         self.assertTrue(st2.toggle_fuse_at_cursor(confirm_token="SYS_PIPE")[0])
-        self.assertEqual(st2.preview["state"], "refused")
-        self.assertIn("PLAN REFUSED:", ui._next_step_text(st2)[0])
+        self.assertEqual(st2.preview["state"], "ok", st2.preview.get("detail"))
 
         scr_ext = _StubScreen(36, 120)
         ui._draw_stage2(scr_ext, st2, col, 3, 32)
@@ -9281,7 +9290,7 @@ class TestNoviceWalkthroughUx(_EnvIsolatedTestCase):
 
             # 5. Stage 6 BurnAll source passes explain= modal box and concise prompt, and HBM [R] box matches default
             ui_src = Path(ui.__file__).read_text(encoding="utf-8")
-            self.assertIn('title="CONFIRM BURN ALL (%d Green Core row(s))"', ui_src)
+            self.assertIn('title="CONFIRM BURN ALL (%d %s write(s))" % (n_total, _tier_lbl)', ui_src)
             self.assertIn("Press Enter to run on default [%s], or press Esc to cancel safely.", ui_src)
             self.assertIn('hint = " (Esc cancels)"', ui_src)
             cp_src = Path(cp.__file__).read_text(encoding="utf-8")

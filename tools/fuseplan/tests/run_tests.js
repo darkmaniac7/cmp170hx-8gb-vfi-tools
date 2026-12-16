@@ -127,11 +127,15 @@ PARITY.forEach((name) => {
   let r;
   if (name === 'C02-sample-all-groups') {
     const combinedRep = FP.run(JSON.stringify(c.dump), { groups: c.groups });
-    check('C02-sample-all-groups: combined core+sys_pipe on pre-Green sample is refused (strict Red line 7)',
-      combinedRep.planState === 'refused' &&
-      hasMsg(combinedRep.refusals, 'separate pass after Green is verified cold') &&
-      hasMsg(combinedRep.refusals, 'extended groups need a completed Green burn verified cold'),
+    check('C02-sample-all-groups: combined all-core+sys_pipe on pre-Green sample succeeds in single pass',
+      combinedRep.planState === 'ok' && combinedRep.plan && combinedRep.plan.records.length > 0,
       combinedRep.refusals);
+    const extOnlyPre = FP.run(JSON.stringify(c.dump), { groups: { compute: false, memory: false, pcie: false, nvlink: true, sys_pipe: true } });
+    check('C02-sample-all-groups: ext-only without Green on pre-Green sample is refused',
+      extOnlyPre.planState === 'refused' &&
+      hasMsg(extOnlyPre.refusals, 'already at Green target') &&
+      hasMsg(extOnlyPre.refusals, 'selected in the same plan'),
+      extOnlyPre.refusals);
     const coreRep = FP.run(JSON.stringify(c.dump), { groups: { compute: true, memory: true, pcie: true } });
     dumpForParity = clone(c.dump);
     if (coreRep.plan) {
@@ -660,41 +664,91 @@ sec('extended mig/media');
     hasMsg(repGreenEarlyRef.refusals, "snapshot's own SM counts") &&
     !hasMsg(repGreenEarlyRef.refusals, 'OPT_FBP_DISABLE'), repGreenEarlyRef.refusals);
 
-  /* STRICT Red line 7 (extended groups require Green complete):
-     (1) ANY combined core + extended selection is refused on both pre-Green and post-Green snapshots.
-     (2) ANY incomplete core field (compute, memory, or PCIe) refuses every ext-only group. */
+  /* Single-pass Green + Extended/Red gate (updated Red line 7):
+     (1) Full all-core + extended (and post-Green combined) SUCCEEDS in one single pass.
+     (2) Partial core + extended (missing any pending Green core group) is STILL REFUSED.
+     (3) Standalone extended on pre-Green or partial-Green (without selecting the pending core group) is STILL REFUSED. */
   const sPre = makeExtSnap();
   const sPost = makePostGreenExtSnap();
   [
     ['all-core+sys_pipe', { compute: true, memory: true, pcie: true, sys_pipe: true }, {}, null],
     ['all-core+nvdec', { compute: true, memory: true, pcie: true, nvdec: true }, { nvdec: 0 }, makeSweep({ nvdec_mask: 0 })],
     ['all-core+nvjpg_ofa', { compute: true, memory: true, pcie: true, nvjpg_ofa: true }, { nvjpg_ofa: 0 }, makeSweep({ nvjpg_ofa: 0 })],
-    ['all-core+all-ext', { compute: true, memory: true, pcie: true, nvdec: true, nvjpg_ofa: true, sys_pipe: true }, { nvdec: 0, nvjpg_ofa: 0 }, makeSweep({ nvdec_mask: 0, nvjpg_ofa: 0 })],
-    ['compute+sys_pipe', { compute: true, memory: false, pcie: false, sys_pipe: true }, {}, null],
-    ['memory+nvdec', { compute: false, memory: true, pcie: false, nvdec: true }, { nvdec: 0 }, makeSweep({ nvdec_mask: 0 })],
-    ['pcie+nvjpg_ofa', { compute: false, memory: false, pcie: true, nvjpg_ofa: true }, { nvjpg_ofa: 0 }, makeSweep({ nvjpg_ofa: 0 })],
-    ['compute+memory+sys_pipe', { compute: true, memory: true, pcie: false, sys_pipe: true }, {}, null],
-    ['compute+pcie+nvdec', { compute: true, memory: false, pcie: true, nvdec: true }, { nvdec: 0 }, makeSweep({ nvdec_mask: 0 })]
+    ['all-core+all-ext', { compute: true, memory: true, pcie: true, nvdec: true, nvjpg_ofa: true, sys_pipe: true }, { nvdec: 0, nvjpg_ofa: 0 }, makeSweep({ nvdec_mask: 0, nvjpg_ofa: 0 })]
   ].forEach(([label, grp, mko, ms]) => {
     const opts = { groups: grp };
     if (Object.keys(mko).length) { opts.media_keep_off = mko; }
     if (ms) { opts.media_sweep = ms; }
     const rPre = FP.run(JSON.stringify(sPre), opts);
-    expectRefused('RL7 combined pre-Green ' + label + ' (separate pass)', rPre, 'separate pass after Green is verified cold');
-    expectRefused('RL7 combined pre-Green ' + label + ' (Green target)', rPre, 'extended groups need a completed Green burn verified cold');
+    check('RL7 combined pre-Green ' + label + ' succeeds in 1 shot',
+      rPre.planState === 'ok' && rPre.plan && rPre.plan.records.length > 0 && rPre.refusals.length === 0,
+      rPre.refusals);
     const rPost = FP.run(JSON.stringify(sPost), opts);
-    expectRefused('RL7 combined post-Green ' + label + ' (separate pass)', rPost, 'separate pass after Green is verified cold');
+    check('RL7 combined post-Green ' + label + ' succeeds (core already at target)',
+      rPost.planState === 'ok' && rPost.plan && rPost.plan.records.length > 0 && rPost.refusals.length === 0,
+      rPost.refusals);
+  });
+
+  [
+    ['compute+sys_pipe', { compute: true, memory: false, pcie: false, sys_pipe: true }, {}, null, 'fbp_disable'],
+    ['memory+nvdec', { compute: false, memory: true, pcie: false, nvdec: true }, { nvdec: 0 }, makeSweep({ nvdec_mask: 0 }), 'gpc_disable'],
+    ['pcie+nvjpg_ofa', { compute: false, memory: false, pcie: true, nvjpg_ofa: true }, { nvjpg_ofa: 0 }, makeSweep({ nvjpg_ofa: 0 }), 'fbp_disable'],
+    ['compute+memory+sys_pipe', { compute: true, memory: true, pcie: false, sys_pipe: true }, {}, null, 'disable_gen3_speed_bit9'],
+    ['compute+pcie+nvdec', { compute: true, memory: false, pcie: true, nvdec: true }, { nvdec: 0 }, makeSweep({ nvdec_mask: 0 }), 'fbp_disable']
+  ].forEach(([label, grp, mko, ms, missingField]) => {
+    const opts = { groups: grp };
+    if (Object.keys(mko).length) { opts.media_keep_off = mko; }
+    if (ms) { opts.media_sweep = ms; }
+    const rPre = FP.run(JSON.stringify(sPre), opts);
+    expectRefused('RL7 partial combined pre-Green ' + label + ' (gate)', rPre, 'already at Green target');
+    expectRefused('RL7 partial combined pre-Green ' + label + ' (missing field)', rPre, missingField);
+    const rPost = FP.run(JSON.stringify(sPost), opts);
+    check('RL7 partial combined post-Green ' + label + ' succeeds (Green already at target)',
+      rPost.planState === 'ok' && rPost.refusals.length === 0, rPost.refusals);
   });
 
   expectRefused('RL7 pre-Green sys_pipe alone',
     FP.run(JSON.stringify(sPre), { groups: extGroups({ sys_pipe: true }) }),
-    'extended groups need a completed Green burn verified cold');
+    'already at Green target');
   expectRefused('RL7 pre-Green nvdec alone',
     FP.run(JSON.stringify(sPre), { groups: extGroups({ nvdec: true }), media_keep_off: { nvdec: 0 }, media_sweep: makeSweep({ nvdec_mask: 0 }) }),
-    'extended groups need a completed Green burn verified cold');
+    'already at Green target');
   expectRefused('RL7 pre-Green nvjpg_ofa alone',
     FP.run(JSON.stringify(sPre), { groups: extGroups({ nvjpg_ofa: true }), media_keep_off: { nvjpg_ofa: 0 }, media_sweep: makeSweep({ nvjpg_ofa: 0 }) }),
-    'extended groups need a completed Green burn verified cold');
+    'already at Green target');
+
+  /* Single-pass Green + Red gate: Red alone on pre-Green refused, partial core + Red refused, all-core + Red succeeds */
+  expectRefused('RL7 pre-Green Red nvlink alone refused',
+    FP.run(JSON.stringify(sPre), { groups: { compute: false, memory: false, pcie: false, nvlink: true }, allow_red_groups: ['nvlink'] }),
+    'Red groups require');
+  expectRefused('RL7 partial core + Red nvlink on pre-Green refused',
+    FP.run(JSON.stringify(sPre), { groups: { compute: true, memory: true, pcie: false, nvlink: true }, allow_red_groups: ['nvlink'] }),
+    'Red groups require disable_gen3_speed_bit9 already at Green target');
+  const rFullRedPre = FP.run(JSON.stringify(sPre), {
+    groups: { compute: true, memory: true, pcie: true, sys_pipe: true, nvdec: true, nvjpg_ofa: true, nvlink: true },
+    allow_red_groups: ['nvlink'],
+    media_keep_off: { nvdec: 0, nvjpg_ofa: 0 },
+    media_sweep: makeSweep({ nvdec_mask: 0, nvjpg_ofa: 0 })
+  });
+  check('RL7 full 1-shot Green + Yellow + Red nvlink on pre-Green succeeds',
+    rFullRedPre.planState === 'ok' && rFullRedPre.plan && rFullRedPre.refusals.length === 0 &&
+    rFullRedPre.targets.sys_pipe_disable === 0 && rFullRedPre.targets.nvlink_disable === 0,
+    rFullRedPre.refusals);
+  const sPreA100 = makeExtSnap();
+  let lastR = 222;
+  for (let ri = 222; ri <= 486; ri++) { if (sPreA100.rows[ri] !== '0x00000000') { lastR = ri; } }
+  sPreA100.rows[lastR + 1] = '0xdb6d1382';
+  sPreA100.rows[lastR + 2] = '0x2db613c2';
+  const r239 = FP.run(JSON.stringify(sPreA100), {
+    groups: { compute: true, memory: true, pcie: true, speed_select: true, a100_devid: true },
+    allow_red_groups: ['speed_select', 'a100_devid'],
+    devid_target: 0x20b5
+  });
+  const rec239 = r239.plan && r239.plan.records.find((r) => r.chain === 2 && r.block === 39);
+  check('block (2,39) lists only changed field disable_gen3_speed_bit9, not unchanged pcie_devidb',
+    r239.planState === 'ok' && !!rec239 &&
+    rec239.fields.indexOf('disable_gen3_speed_bit9') >= 0 && rec239.fields.indexOf('pcie_devidb') < 0,
+    rec239 || r239.refusals);
 
   /* Partial Green fixtures isolating each core group alone: PCIe-pending, memory-pending, compute-pending (green-complete-02) */
   const sPciePending = applyCoreGroups(makeExtSnap(), { compute: true, memory: true, pcie: false });
@@ -708,19 +762,22 @@ sec('extended mig/media');
     FP.run(JSON.stringify(sPciePending), {}).plan.records.every((r) => r.placedIn === 'pcie'));
 
   [
-    ['pcie-pending', sPciePending, 'disable_gen3_speed_bit9'],
-    ['memory-pending', sMemPending, 'fbp_disable'],
-    ['compute-pending', sCompPending, 'gpc_disable']
-  ].forEach(([kind, snapObj, expectedField]) => {
+    ['pcie-pending', sPciePending, 'disable_gen3_speed_bit9', 'pcie'],
+    ['memory-pending', sMemPending, 'fbp_disable', 'memory'],
+    ['compute-pending', sCompPending, 'gpc_disable', 'compute']
+  ].forEach(([kind, snapObj, expectedField, missingGroup]) => {
     [
       ['sys_pipe', { groups: extGroups({ sys_pipe: true }) }],
       ['nvdec', { groups: extGroups({ nvdec: true }), media_keep_off: { nvdec: 0 }, media_sweep: makeSweep({ nvdec_mask: 0 }) }],
       ['nvjpg_ofa', { groups: extGroups({ nvjpg_ofa: true }), media_keep_off: { nvjpg_ofa: 0 }, media_sweep: makeSweep({ nvjpg_ofa: 0 }) }]
     ].forEach(([gname, runOpts]) => {
       const r = FP.run(JSON.stringify(snapObj), runOpts);
-      expectRefused('RL7 ' + kind + ' ' + gname + ' (gate)', r, 'extended groups need a completed Green burn verified cold');
+      expectRefused('RL7 ' + kind + ' ' + gname + ' (gate)', r, 'already at Green target');
       expectRefused('RL7 ' + kind + ' ' + gname + ' (field)', r, expectedField);
     });
+    const rWithMissing = FP.run(JSON.stringify(snapObj), { groups: Object.assign(extGroups({ sys_pipe: true }), { [missingGroup]: true }) });
+    check('RL7 ' + kind + ' + ' + missingGroup + ' + sys_pipe succeeds',
+      rWithMissing.planState === 'ok' && rWithMissing.refusals.length === 0, rWithMissing.refusals);
   });
 
   /* Post-Green snapshot: SYS_PIPE alone on vfi_snap */
@@ -742,7 +799,7 @@ sec('extended mig/media');
     repSpDef.planState === 'ok' && repSpDef.targets.sys_pipe_disable === 0x02 &&
     repSpDef.plan.records[0].newValue === 0x002f, repSpDef.refusals);
 
-  /* hw-risk-3: SYS_PIPE targets OPT_SYS_PIPE_DEFECTIVE directly without ORing dead GPC 0 (post-Green standalone ok; combined refused) */
+  /* hw-risk-3: SYS_PIPE targets OPT_SYS_PIPE_DEFECTIVE directly without ORing dead GPC 0 (both 1-shot combined and post-Green standalone ok) */
   const sDeadGpcPre = makeExtSnap({ sysDef: 0x80 });
   sDeadGpcPre.regs.GPC_DEFECTIVE = '0x00000001';
   sDeadGpcPre.regs.GPC_DISABLE = '0x00000013';
@@ -751,9 +808,11 @@ sec('extended mig/media');
   sDeadGpcPre.per_gpc.tpc_defective[0] = '0xff';
   sDeadGpcPre.sm_ceiling_nondefective = 110;
   sDeadGpcPre.sm_status_now = 70;
-  expectRefused('hw-risk-3: combined compute + sys_pipe on dead-GPC card refused (strict Red line 7)',
-    FP.run(JSON.stringify(sDeadGpcPre), { groups: { compute: true, memory: true, pcie: true, sys_pipe: true } }),
-    'separate pass after Green is verified cold');
+  const repDeadComb = FP.run(JSON.stringify(sDeadGpcPre), { groups: { compute: true, memory: true, pcie: true, sys_pipe: true } });
+  check('hw-risk-3: combined all-core + sys_pipe on dead-GPC card succeeds and targets 0x80 not 0x81',
+    repDeadComb.planState === 'ok' && repDeadComb.targets.sys_pipe_disable === 0x80 &&
+    repDeadComb.plan.records.some((r) => r.chain === 1 && r.block === 23 && r.newValue === 0x080f),
+    repDeadComb.refusals);
   const sDeadGpcPost = applyCoreGreen(sDeadGpcPre);
   const repDeadPost = FP.run(JSON.stringify(sDeadGpcPost), {
     groups: extGroups({ sys_pipe: true })

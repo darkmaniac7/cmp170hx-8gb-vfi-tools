@@ -27,19 +27,21 @@ window. Fuse burns are permanent: read [docs/FUSES.md](../../docs/FUSES.md) firs
 5. Glitch into the window with the hunter, and hold it. Run vfi_burn on the CPUs the glitch tools leave free, as the
    lab's wrappers did (`taskset`).
 6. `vfi_burn.py arm-check ...`: everything up to and including arming, then a cold boot. It cannot program.
-7. `vfi_burn.py burn ... --step`: `--step` (`BURN <n>`, then `GO <row>` for every record) is always the standard path
-   (and required for extended groups, where `--no-step` and `--yes` are forbidden). `GO <row>` accepts case-insensitive
-   whitespace normalization (`go <row>` or `GO  <row>`) and re-prompts on typos with the expected row number; `STOP` or
-   `ABORT`, EOF, non-TTY, or a signal aborts cleanly (exit 2). Every other safety confirmation prompt requires **exact
-   unstripped uppercase** (no leading or trailing spaces): `BURN <n>`, `ACCEPT UNTESTED <card>`, `I RAN THE SWEEP <card>`, `ABANDON <label>`, `SUSPECT`,
-   `REBIND <profile>`, and `MEDIA OK <card>`. For extended groups there is no separate `ENABLE` line: before opening
-   the card the burner prints a warning naming the groups and the media record (never the mask value), and `BURN <n>`
-   plus `GO <row>` for every row are the confirmation, as for Green.
-   The first record is the test row; each record is read back and the controller is checked after it. `--test-row-only`
-   (stops after one record; also available to the owner in `cimp start` Stage 6 `[X]`) is an owner-only single-record
-   option, never the standard path, while omitting `--step` (exposed as `--no-step` on `cimp burn run`, core Green
-   plans only) and `--complete-partial` remain CLI-only advanced flags (never available in the TUI). Prompts need a
-   terminal; piped input is refused.
+7. `vfi_burn.py burn ... --step` (or explicit `--no-step`): `--step` (`BURN <n>`, then `GO <row>` for every record)
+   is the standard path. For Yellow or Red plans, `vfi_burn.py` refuses unless either `--step` or explicit `--no-step`
+   (continuous BurnAll after a single `BURN <n>`, with per-row read-back and health checks) is passed; `--yes` is
+   always forbidden for Yellow and Red plans. On combined plans, `vfi_burn.py` burns in strict safety order: Green FF
+   rows, then Yellow FF rows, then one-shot column writes (`col_ecc` before `col_row_remap`), then Red FF rows with
+   `a100_devid` (`0x20B5`) dead last. `GO <row>` accepts case-insensitive whitespace normalization (`go <row>` or
+   `GO  <row>`) and re-prompts on typos with the expected row number; `STOP` or `ABORT`, EOF, non-TTY, or a signal
+   aborts cleanly (exit 2). Every other safety confirmation prompt requires **exact unstripped uppercase** (no leading
+   or trailing spaces): `BURN <n>`, `ACCEPT UNTESTED <card>`, `I RAN THE SWEEP <card>`, `ABANDON <label>`, `SUSPECT`,
+   `REBIND <profile>`, and `MEDIA OK <card>`. For extended/Red groups there is no separate `ENABLE` line: before
+   opening the card the burner prints a warning naming the groups and media record (never the mask value).
+   The first FF record is the test row (`--test-row-only` / Stage 6 `[X]` always picks the first FF record and refuses
+   column-write-only plans so half a column pair is never burned); each write is read back and the controller is
+   checked after it. `--complete-partial` remains a CLI-only advanced flag (never in the TUI). Prompts need a terminal;
+   piped input is refused.
 8. Full power off. Cold read again (`--rows`, plus `--ext` for extended plans), then
    `vfi_burn.py verify --plan ... --snapshot cold.json --after new.json` (with the same `--allow-group`,
    `--media-keep-off-*`, and `--media-sweep` flags when applicable), and fuseplan on the new read must plan nothing.
@@ -101,9 +103,9 @@ Before touching the card (exit 1):
   last used row with no gaps; no word with bit 5 set; no record touching a group the plan does not name;
 - results the lab has not proven: a GPC left on with all its TPCs or all its PES off; a memory change to anything but
   10 of 12 FBPs with FBIO, FBPA and ROP_L2 equal to the pair expansion of the FBP mask. NVLink is never burned;
-- extended groups (`sys_pipe`, `nvdec`, `nvjpg_ofa`) mixed with any core group (`compute`, `memory`, `pcie`), or
-  planned before every core field equals its Green target in a cold snapshot, or without matching
-  `allow_extended_groups` and `--allow-group <name>`, or without `--step`, or with `--yes`;
+- extended/Red groups planned before every core field equals its Green target in a cold snapshot OR has its core
+  group selected in the same plan, or without matching `allow_extended_groups`/`allow_red_groups` and
+  `--allow-group <name>`, or without explicit `--step` or `--no-step` on Yellow/Red plans, or with `--yes`;
 - media groups (`nvdec`, `nvjpg_ofa`) without matching `media_keep_off`, CLI `--media-keep-off-nvdec` /
   `--media-keep-off-nvjpg-ofa`, and a card-bound `ga100-media-sweep-v1` JSON file (generated by
   `tools/burn/media_sweep.py`) passed via `--media-sweep <path>` whose raw SHA-256, `die_id` (`rows[8..15]`),

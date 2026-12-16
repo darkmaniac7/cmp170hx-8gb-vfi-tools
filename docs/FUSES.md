@@ -357,7 +357,7 @@ A100 VBIOS + InfoROM `EEN`/`ECC`/`RRL`), burning `OPT_ECC_EN` (rows 6/7 bit 28),
 bit 5), and FP64 undo (rows 6/7 bit 27) is lab-verified and enables hardware HBM2e SEC-DED ECC plus Hardware Row
 Remapper (`Xid 63` self-healing) under unmodified `nvidia-open`. CiMP supports opt-in delta-only column writes for
 `col_ecc`, `col_row_remap`, `col_fp64`, and `col_opengl` via CLI (`--col-ecc`, `--col-row-remap`, `--col-fp64`,
-`--col-opengl`) and Stage 2 `[R]` Red unlock (requiring Green Core completion first, and never touching
+`--col-opengl`) and Stage 2 `[R]` Red unlock (either in a 1-shot plan with Green Core or after Green Core completion, and never touching
 `ECC_EN_CONTROL` bit 29). Column fuses alone without an A100 VBIOS and InfoROM `EEN`/`ECC` do not enable hardware ECC
 under stock CMP VBIOS.
 

@@ -719,18 +719,55 @@ class TestUIAdaptiveOnPoisonFastShotAndBurnAll(unittest.TestCase):
                 self.assertEqual(rc_gate, vb.RC_REFUSED)
                 st.preburn_ready_for_stage6 = lambda: (True, "")
 
-                # 3. Refused on Yellow/Extended or Red plans
-                st.preburn_brief["groups"] = ["gpc_tpc", "sys_pipe"]
-                ok_y, why_y = ui._stage6_plan_allows_burn_all(st)
-                self.assertFalse(ok_y)
-                self.assertIn("Green Core", why_y)
-                with mock.patch.object(sys.stdin, "isatty", return_value=True), \
-                     mock.patch.object(sys.stdout, "isatty", return_value=True):
-                    rc_y = ui.run_interactive_burn_screen(st, test_row_only=False, burn_all=True, burn_all_confirmed=True)
-                self.assertEqual(rc_y, vb.RC_REFUSED)
+                # 3. Allowed on Yellow/Extended, Red, and Combined 1-shot Green+Yellow+Red plans (with burn_all_confirmed=True)
+                #    and still refused when burn_all_confirmed=False!
+                for idx_t, (grp_set, col_writes) in enumerate((
+                    (["gpc_tpc", "sys_pipe"], []),
+                    (["speed_select", "reconfig", "col_fp64", "col_ecc", "a100_devid"],
+                     [{"group": "col_ecc", "name": "OPT_ECC_EN", "row": 6, "bit": 28,
+                       "delta_mask": "0x10000000", "before": "0x86500003", "after": "0x96500003"}]),
+                    (["compute", "memory", "pcie", "sys_pipe", "nvdec", "nvjpg_ofa",
+                      "speed_select", "reconfig", "col_fp64", "col_ecc", "col_row_remap", "a100_devid"],
+                     [{"group": "col_ecc", "name": "OPT_ECC_EN", "row": 6, "bit": 28,
+                       "delta_mask": "0x10000000", "before": "0x86500003", "after": "0x96500003"},
+                      {"group": "col_row_remap", "name": "OPT_ROW_REMAPPER_EN", "row": 48, "bit": 5,
+                       "delta_mask": "0x00000020", "before": "0x000fdfd6", "after": "0x000fdff6"}]),
+                )):
+                    cp.clear_burnstate(cimp_mod, "default")
+                    st.preburn_brief = {
+                        "groups": grp_set,
+                        "records": [{"row": 299, "record": "0x12345678", "chain": 0, "block": 1, "old": "0x1", "new": "0x0", "fields": ["GPC"]}],
+                        "column_writes": col_writes,
+                    }
+                    ok_tier, why_tier = ui._stage6_plan_allows_burn_all(st)
+                    self.assertTrue(ok_tier, (grp_set, why_tier))
+                    # Unconfirmed still refused
+                    rc_tier_unconf = ui.run_interactive_burn_screen(
+                        st, test_row_only=False, burn_all=True, burn_all_confirmed=False
+                    )
+                    self.assertEqual(rc_tier_unconf, vb.RC_REFUSED)
+                    # Confirmed passes no_step=True (never --yes)
+                    tier_args: list[argparse.Namespace] = []
+                    with mock.patch.object(cb, "cmd_run", side_effect=lambda _cm, a: (tier_args.append(a), vb.RC_OK)[1]), \
+                         mock.patch.object(ui, "read_bench_boot_id", return_value="bid-burnall-tier-%d" % idx_t), \
+                         mock.patch.object(sys.stdin, "isatty", return_value=True), \
+                         mock.patch.object(sys.stdout, "isatty", return_value=True), \
+                         mock.patch("builtins.input", return_value=""):
+                        rc_tier = ui.run_interactive_burn_screen(
+                            st, test_row_only=False, burn_all=True, burn_all_confirmed=True
+                        )
+                    self.assertEqual(rc_tier, vb.RC_OK, grp_set)
+                    self.assertEqual(len(tier_args), 1)
+                    self.assertTrue(tier_args[0].no_step)
+                    self.assertFalse(getattr(tier_args[0], "yes", False))
 
                 # 4. Allowed on Green Core with burn_all_confirmed=True -> invokes cb.cmd_run with no_step=True, never --yes
-                st.preburn_brief["groups"] = ["gpc_tpc", "fbp_hbm"]
+                cp.clear_burnstate(cimp_mod, "default")
+                st.preburn_brief = {
+                    "groups": ["gpc_tpc", "fbp_hbm"],
+                    "records": [{"row": 299, "record": "0x12345678", "chain": 0, "block": 1, "old": "0x1", "new": "0x0", "fields": ["GPC"]}],
+                    "column_writes": [],
+                }
                 seen_args: list[argparse.Namespace] = []
 
                 def fake_cmd_run(_cm, args):

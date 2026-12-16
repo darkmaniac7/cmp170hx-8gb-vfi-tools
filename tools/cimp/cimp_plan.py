@@ -9229,10 +9229,17 @@ def inspect_extended_fuses(info: dict, include_red: bool = False) -> list[dict]:
     return rows_out
 
 
-def check_green_complete_for_ext(info: dict | None) -> tuple[bool, list[str]]:
-    """Strict Red line 7 check: return (True, []) iff every core Green field (compute/memory/pcie) is already at its Green target."""
+def check_green_complete_for_ext(info: dict | None, selected_groups=None) -> tuple[bool, list[str]]:
+    """Return (True, []) iff every core Green field (compute/memory/pcie) is already at its Green target
+    on silicon OR its core group is selected in selected_groups (single-pass Green+Yellow+Red plan)."""
     if not isinstance(info, dict) or not isinstance(info.get("snap"), dict):
         return False, ["no cold snapshot loaded"]
+    if isinstance(selected_groups, dict):
+        sel_set = {k for k, v in selected_groups.items() if v}
+    elif selected_groups is not None:
+        sel_set = set(selected_groups)
+    else:
+        sel_set = set()
     snap = info["snap"]
     blocks, bit5 = fc.replay(snap["rows"])
     if bit5 is not None:
@@ -9253,7 +9260,7 @@ def check_green_complete_for_ext(info: dict | None) -> tuple[bool, list[str]]:
             if dval > mask:
                 return False, ["%s reads %#x (wider than %d-bit %s)" % (f.defect_key, dval, f.width, f.name)]
             green_target = dval & mask
-        if cur[f.key] != green_target:
+        if cur[f.key] != green_target and f.group not in sel_set:
             pending.append("%s=%#x (Green target %#x)" % (f.key, cur[f.key], green_target))
     return (not pending), pending
 
@@ -9297,30 +9304,18 @@ def build_plan_from_snapshot(info: dict, groups: dict, media_keep_off: dict | No
                 "plan_bytes": None,
                 "detail": "Snapshot lacks live NVLink/SYS_PIPE registers (re-read card with Stage 1 [E] or vfi_snap.py --rows --ext first)",
             }
-    if (ext_selected or red_selected) and any(clean_groups.get(g) for g in PROVEN_GROUPS):
-        non_core = ext_selected + red_selected
-        return {
-            "state": "refused",
-            "groups": clean_groups,
-            "plan": None,
-            "check": None,
-            "plan_bytes": None,
-            "detail": (
-                "Extended/Red groups (%s) must be planned in a separate pass after Green is verified cold "
-                "(uncheck core groups compute/memory/pcie)" % ", ".join(non_core)
-            ),
-        }
-    if red_selected:
-        ok_green, pending_green = check_green_complete_for_ext(info)
+    if ext_selected or red_selected:
+        ok_green, pending_green = check_green_complete_for_ext(info, selected_groups=clean_groups)
         if not ok_green:
+            non_core = ext_selected + red_selected
             return {
                 "state": "refused",
                 "groups": clean_groups,
                 "plan": None,
                 "check": None,
                 "plan_bytes": None,
-                "detail": "Red groups (%s) require Green (compute/memory/pcie) complete on card first: %s" % (
-                    ", ".join(red_selected), "; ".join(pending_green[:3])
+                "detail": "Extended/Red groups (%s) require Green (compute/memory/pcie) already complete on card or selected in the same plan: %s" % (
+                    ", ".join(non_core), "; ".join(pending_green[:3])
                 ),
             }
     selected_list = [g for g, on in clean_groups.items() if on]
@@ -9512,7 +9507,7 @@ def select_groups(a, info: dict) -> dict:
     )
     s = info["summary"]
     if not want_interactive:
-        # Extended/Red groups are a separate post-Green pass; if passed without explicit core flags, leave core OFF.
+        # When extended/Red flags are passed on CLI without explicit core flags, default core OFF (pass --compute --memory --pcie for a 1-shot plan).
         core_default = False if ((explicit_ext or explicit_red) and not explicit_core) else True
         chosen = {g: (core_default if getattr(a, g, None) is None else bool(getattr(a, g))) for g in PROVEN_GROUPS}
         for g in EXTENDED_GROUPS:
@@ -10526,10 +10521,14 @@ def run_plan(cimp_mod, a) -> int:
         if not ok_regs:
             print("REFUSED: Snapshot lacks live NVLink/SYS_PIPE registers (re-read card with Stage 1 [E] or vfi_snap.py --rows --ext first)")
             return 1
-    if (ext_selected or red_selected) and any(groups.get(g) for g in PROVEN_GROUPS):
-        print("REFUSED: extended/Red groups (%s) must be planned in a separate pass after Green is verified cold "
-              "(remove core groups compute/memory/pcie)" % ", ".join(ext_selected + red_selected))
-        return 1
+    if ext_selected or red_selected:
+        ok_green_cli, pending_green_cli = check_green_complete_for_ext(info, selected_groups=groups)
+        if not ok_green_cli:
+            print("REFUSED: extended/Red groups (%s) require Green (compute/memory/pcie) already complete on card "
+                  "or selected in the same plan (pass --compute --memory --pcie on CLI for a 1-shot plan, "
+                  "or use Stage 2 [R] -> ALL in the TUI): %s"
+                  % (", ".join(ext_selected + red_selected), "; ".join(pending_green_cli[:3])))
+            return 1
     devid_target_val = None
     raw_dt = getattr(a, "devid_target", None)
     if raw_dt is not None and str(raw_dt).strip():

@@ -3604,6 +3604,7 @@ class UIState:
         except (OSError, ValueError) as e:
             self.log("Snapshot refused: %s" % e)
             return False
+        prev_snap_die = _snapshot_die_id_sha256(self.snap_path, self.info) if self.info else ""
         self.snap_path = path
         self.info = info
         self.snap_sha = info["snap_sha"]
@@ -3619,12 +3620,12 @@ class UIState:
             self.snap_fresh_capture = ok_fc
             self.snap_captured_boot_id = fc_bid
             self.snap_captured_ts = fc_ts
-        if self.red_unlocked:
-            ok_g_snap, _ = cp.check_green_complete_for_ext(info)
-            if not ok_g_snap:
-                self.red_unlocked = False
-                for g in cp.RED_GROUPS:
-                    self.groups.pop(g, None)
+        new_die_chk = _snapshot_die_id_sha256(path, info)
+        if self.red_unlocked and (not prev_snap_die or not new_die_chk or prev_snap_die != new_die_chk):
+            self.red_unlocked = False
+            for g in cp.RED_GROUPS:
+                self.groups.pop(g, None)
+            self.log("Card die changed; Red tier reset to locked (press [R] to unlock for this card).")
         self.ext_fuses = cp.inspect_extended_fuses(info, include_red=self.red_unlocked)
         # Auto-deselect any burnable group already at target on silicon so Stage 2 shows [=] immediately
         # without requiring the operator to manually toggle off completed Green/Yellow/Red items.
@@ -4115,20 +4116,31 @@ class UIState:
                 msg = "%s is LOCKED: unlock Red tier first via [R]" % item["label"]
                 self.log(msg)
                 return False, msg
+            auto_added: list[str] = []
+            auto_cleared: list[str] = []
             if turning_on:
-                ok_g, pending_g = cp.check_green_complete_for_ext(self.info)
-                if not ok_g:
-                    msg = "Red group %s requires Green complete first (%s)" % (item["label"], ", ".join(pending_g[:3]))
-                    self.log(msg)
-                    return False, msg
-                # Separate post-Green pass: clear Core 3 checkboxes automatically so Red previews cleanly
+                by_key_g = {it["key"]: it for it in self.ext_fuses}
                 for g in cp.PROVEN_GROUPS:
-                    self.groups[g] = False
+                    git = by_key_g.get(g)
+                    if git is not None and git.get("has_change") is False:
+                        if self.groups.get(g):
+                            auto_cleared.append(g)
+                        self.groups[g] = False
+                    elif not self.groups.get(g):
+                        # Pending Green group on a stock card: include automatically for valid single-pass plan
+                        self.groups[g] = True
+                        auto_added.append(g)
             self.groups[key] = turning_on
             self.recompute_preview()
             self.plan_synced = False
             self._invalidate_preburn()
-            msg = "Red %s toggled %s" % (item["label"], "ON" if turning_on else "OFF")
+            notes = []
+            if auto_added:
+                notes.append("auto-included pending Green: %s" % ", ".join(auto_added))
+            if auto_cleared:
+                notes.append("cleared already-active: %s" % ", ".join(auto_cleared))
+            note_s = (" (%s)" % "; ".join(notes)) if notes else ""
+            msg = "Red %s toggled %s%s" % (item["label"], "ON" if turning_on else "OFF", note_s)
             self.log(msg)
             return True, msg
         if turning_on and item.get("opt_in"):
@@ -4213,13 +4225,11 @@ class UIState:
                 sw_bn = os.path.basename(self.media_sweep_path) or "-"
                 mv_s = ("%#04x" % self.media_keep_off[key]) if key == "nvdec" else str(self.media_keep_off[key])
                 msg = (
-                    "%s toggled ON (media_keep_off.%s=%s from %s) - NOTE: extended groups are a separate "
-                    "post-Green pass; uncheck Core 3 groups before locking."
+                    "%s toggled ON (media_keep_off.%s=%s from %s; combined single-pass plan with Green)."
                 ) % (item["label"], key, mv_s, sw_bn)
             else:
                 msg = (
-                    "%s toggled ON - NOTE: extended groups are a separate post-Green pass; "
-                    "uncheck Core 3 groups before locking."
+                    "%s toggled ON (combined single-pass plan with Green)."
                 ) % item["label"]
         elif self.groups[key] and key in self.media_keep_off:
             sw_bn = os.path.basename(self.media_sweep_path) or "-"
@@ -4243,15 +4253,12 @@ class UIState:
         self.plan_synced = False
         self._invalidate_preburn()
         self.recompute_preview()
-        self.log("Selected Core 3 green unlock groups (Compute, Memory, PCIe); opt-in MIG/media cleared for separate pass.")
+        self.log("Selected Core 3 green unlock groups (Compute, Memory, PCIe); opt-in Yellow/Red cleared.")
 
     def yellow_all_ready(self) -> tuple[bool, str]:
-        """[Y] precondition: a cold --ext snapshot is loaded, every Green field is at target, all 3 Yellow groups are offered."""
+        """[Y] precondition: a cold --ext snapshot is loaded and all 3 Yellow groups are offered (works single-pass or post-Green)."""
         if not self.info or not self.ext_fuses:
             return False, "All Yellow: load or capture a cold snapshot first (Stage 1 [E] --ext read)."
-        ok_g, pending = cp.check_green_complete_for_ext(self.info)
-        if not ok_g:
-            return False, "All Yellow is for a Green-complete card; Green still pending: %s" % "; ".join(pending[:3])
         items = {it["key"]: it for it in self.ext_fuses if it.get("key") in cp.EXTENDED_GROUPS}
         for g in cp.EXTENDED_GROUPS:
             it = items.get(g)
@@ -4304,13 +4311,22 @@ class UIState:
             msg = "All Yellow refused: sweep record %s is not valid for this snapshot: %s" % (os.path.basename(ms_abs), e)
             self.log(msg)
             return False, msg
+        by_key_y = {it["key"]: it for it in self.ext_fuses}
+        y_added_g: list[str] = []
+        y_cleared_g: list[str] = []
         for g in cp.PROVEN_GROUPS:
-            self.groups[g] = False
-        for g in cp.RED_GROUPS:
-            if g in self.groups:
+            git = by_key_y.get(g)
+            if git is not None and git.get("has_change") is False:
+                if self.groups.get(g):
+                    y_cleared_g.append(g)
                 self.groups[g] = False
+            else:
+                if not self.groups.get(g):
+                    y_added_g.append(g)
+                self.groups[g] = True
         for g in cp.EXTENDED_GROUPS:
-            self.groups[g] = True
+            eit = by_key_y.get(g)
+            self.groups[g] = False if (eit is not None and eit.get("has_change") is False) else True
         self.media_keep_off = {
             "nvdec": int(sweep_info["nvdec_mask"]),
             "nvjpg_ofa": int(sweep_info["nvjpg_ofa"]),
@@ -4319,18 +4335,21 @@ class UIState:
         self.recompute_preview()
         self.plan_synced = False
         self._invalidate_preburn()
-        msg = ("All Yellow ON: MIG/SYS_PIPE, NVDEC and NVJPG/OFA (media record %s). Press [Enter] to lock the plan; "
-               "the engines are checked after the burn ([V], a decode test, [K] MEDIA OK)." % os.path.basename(ms_abs))
+        y_notes = []
+        if y_added_g:
+            y_notes.append("auto-included pending Green: %s" % ", ".join(y_added_g))
+        if y_cleared_g:
+            y_notes.append("cleared already-active: %s" % ", ".join(y_cleared_g))
+        y_note_s = (" [%s]" % "; ".join(y_notes)) if y_notes else ""
+        msg = ("All Yellow ON: MIG/SYS_PIPE, NVDEC and NVJPG/OFA%s (media record %s). Press [Enter] to lock the plan; "
+               "the engines are checked after the burn ([V], a decode test, [K] MEDIA OK)." % (y_note_s, os.path.basename(ms_abs)))
         self.log(msg)
         return True, msg
 
     def red_unlock_ready(self) -> tuple[bool, str]:
-        """Red tier precondition: a cold snapshot is loaded and Green (compute/memory/pcie) is complete."""
+        """Red tier precondition: a cold snapshot is loaded (works for both 1-shot Green+Yellow+Red and post-Green Pass 2)."""
         if not self.info or not self.ext_fuses:
             return False, "Red tier: load or capture a cold snapshot first (Stage 1)."
-        ok_g, pending = cp.check_green_complete_for_ext(self.info)
-        if not ok_g:
-            return False, "Red tier is locked until Green (compute/memory/pcie) is complete: %s" % "; ".join(pending[:3])
         return True, ""
 
     def unlock_red(self, confirm_token: str = "") -> tuple[bool, str]:
@@ -4353,8 +4372,14 @@ class UIState:
         self.log(msg)
         return True, msg
 
-    def enable_red_a100_preset(self, include_nvlink: bool = False, include_opengl: bool = False) -> tuple[bool, str]:
-        """Select pending items from the Red A100 conversion preset (skipping fuses already at target or ineligible)."""
+    def enable_red_a100_preset(
+        self,
+        include_nvlink: bool = False,
+        include_opengl: bool = False,
+        include_yellow: bool = False,
+        media_sweep_path: str = "",
+    ) -> tuple[bool, str]:
+        """Select pending A100 conversion preset (auto-including pending Green Core on stock cards, plus optional all Yellow)."""
         if not self.red_unlocked:
             msg = "Red A100 preset requires unlocking Red tier first (press [R])."
             self.log(msg)
@@ -4363,39 +4388,112 @@ class UIState:
         if not ok:
             self.log(why)
             return False, why
+        by_key = {it["key"]: it for it in self.ext_fuses}
+
+        # Validate media sweep up front if include_yellow requests pending nvdec / nvjpg_ofa
+        yellow_selected: list[str] = []
+        yellow_skipped: list[str] = []
+        sweep_info = None
+        ms_abs = ""
+        if include_yellow:
+            for g in cp.EXTENDED_GROUPS:
+                it = by_key.get(g)
+                if it is not None and (it.get("has_change") is False or it.get("live_regs_ok") is False or not it.get("burnable")):
+                    yellow_skipped.append(g)
+                else:
+                    yellow_selected.append(g)
+            need_media_g = [g for g in cp.MEDIA_GROUPS if g in yellow_selected]
+            if need_media_g:
+                ms_cand = (media_sweep_path or self.media_sweep_path or "").strip()
+                if not ms_cand:
+                    msg = "1-shot ALL preset requires a media sweep record for %s." % ", ".join(need_media_g)
+                    self.log(msg)
+                    return False, msg
+                ms_abs = os.path.abspath(os.path.expanduser(ms_cand))
+                try:
+                    exp_die_id = fc.snap_die_id(self.info["snap"])
+                    sweep_info = vb.load_media_sweep(
+                        ms_abs, sorted(need_media_g),
+                        expected_die_id=exp_die_id,
+                        expected_snap_sha256=(self.snap_sha or None),
+                        expected_snap_utc=(self.info.get("snap") if isinstance(self.info, dict) else None),
+                    )
+                except (OSError, ValueError, fc.PlanError) as e:
+                    msg = "1-shot ALL preset refused: media sweep %s invalid: %s" % (os.path.basename(ms_abs), e)
+                    self.log(msg)
+                    return False, msg
+
         preset = {"speed_select", "reconfig", "col_fp64", "col_ecc", "col_row_remap", "a100_devid"}
         if include_nvlink:
             preset.add("nvlink")
         if include_opengl:
             preset.add("col_opengl")
-        by_key = {it["key"]: it for it in self.ext_fuses}
-        selected: list[str] = []
-        skipped: list[str] = []
+        red_selected: list[str] = []
+        red_skipped: list[str] = []
         for g in sorted(preset):
             it = by_key.get(g)
             if it is not None and (it.get("has_change") is False or it.get("live_regs_ok") is False):
-                skipped.append(g)
+                red_skipped.append(g)
             else:
-                selected.append(g)
-        if not selected:
+                red_selected.append(g)
+
+        green_selected: list[str] = []
+        green_auto_added: list[str] = []
+        green_auto_cleared: list[str] = []
+        for g in cp.PROVEN_GROUPS:
+            it = by_key.get(g)
+            if it is not None and it.get("has_change") is False:
+                if self.groups.get(g):
+                    green_auto_cleared.append(g)
+                self.groups[g] = False
+            else:
+                if not self.groups.get(g):
+                    green_auto_added.append(g)
+                self.groups[g] = True
+                green_selected.append(g)
+
+        if include_yellow:
+            yel_set = set(yellow_selected)
+            for g in cp.EXTENDED_GROUPS:
+                self.groups[g] = (g in yel_set)
+            self.media_keep_off.clear()
+            self.media_sweep_path = ""
+            if sweep_info is not None:
+                if "nvdec" in yel_set:
+                    self.media_keep_off["nvdec"] = int(sweep_info["nvdec_mask"])
+                if "nvjpg_ofa" in yel_set:
+                    self.media_keep_off["nvjpg_ofa"] = int(sweep_info["nvjpg_ofa"])
+                self.media_sweep_path = ms_abs
+        else:
+            # Keep any already-enabled pending Yellow groups intact rather than wiping them
+            for g in cp.EXTENDED_GROUPS:
+                it = by_key.get(g)
+                if it is not None and it.get("has_change") is False:
+                    self.groups[g] = False
+
+        all_chosen = green_selected + (yellow_selected if include_yellow else []) + red_selected
+        if not all_chosen:
             msg = "RED A100 preset: all preset fuses are already at target or ineligible on silicon (nothing selected)."
             self.log(msg)
             return False, msg
-        for g in cp.PROVEN_GROUPS:
-            self.groups[g] = False
-        for g in cp.EXTENDED_GROUPS:
-            self.groups[g] = False
-        self.media_keep_off.clear()
-        self.media_sweep_path = ""
-        sel_set = set(selected)
+        sel_set = set(red_selected)
         for g in cp.RED_GROUPS:
             self.groups[g] = (g in sel_set)
         self.plan_synced = False
         self._invalidate_preburn()
         self.recompute_preview()
-        skip_note = (" (skipped already-set/ineligible: %s)" % ", ".join(skipped)) if skipped else ""
-        msg = "RED A100 preset selected (%s)%s; press [Enter] to lock plan -> Stage 3." % (
-            ", ".join(selected), skip_note
+        skipped = yellow_skipped + red_skipped
+        extra_notes = []
+        if green_auto_added:
+            extra_notes.append("auto-included pending Green: %s" % ", ".join(green_auto_added))
+        if green_auto_cleared:
+            extra_notes.append("cleared already-active: %s" % ", ".join(green_auto_cleared))
+        if skipped:
+            extra_notes.append("skipped already-set/ineligible: %s" % ", ".join(skipped))
+        skip_note = (" (%s)" % "; ".join(extra_notes)) if extra_notes else ""
+        tag = "1-shot ALL A100" if (include_yellow or green_selected) else "RED A100"
+        msg = "%s preset selected (%s)%s; press [Enter] to lock plan -> Stage 3." % (
+            tag, ", ".join(all_chosen), skip_note
         )
         self.log(msg)
         return True, msg
@@ -8081,25 +8179,21 @@ def _flush_modal_input() -> None:
 
 
 def _stage6_plan_allows_burn_all(st: UIState) -> tuple[bool, str]:
-    """Return (True, '') iff the locked Stage 6 plan contains Green Core groups only (no Yellow/Red)."""
-    ext_groups = st.allowed_extended_groups(require_preburn_brief=False)
-    if ext_groups:
-        return False, "REFUSED: [A] BurnAll is allowed for Green Core plans only; Yellow/Red groups (%s) require [B] StepBurn." % ", ".join(ext_groups)
+    """Return (True, '') when the locked Stage 6 plan has pending FF records or column writes (Green, Yellow, Red, or combined)."""
     brief_src = st.preburn_brief or st.prehunt_brief or {}
-    if brief_src.get("column_writes"):
-        return False, "REFUSED: [A] BurnAll is forbidden for Red one-shot column-write plans; use [B] StepBurn."
-    plan_groups = list(brief_src.get("groups") or ())
-    if not plan_groups and st.plan_path and os.path.isfile(st.plan_path):
+    n_ff = len(brief_src.get("records") or ())
+    n_col = len(brief_src.get("column_writes") or ())
+    if (n_ff + n_col) == 0 and st.plan_path and os.path.isfile(st.plan_path):
         try:
             with open(st.plan_path, encoding="utf-8") as _pf:
                 _pd = json.load(_pf)
             if isinstance(_pd, dict):
-                plan_groups = list(_pd.get("groups") or ())
+                n_ff = len(_pd.get("records") or ())
+                n_col = len(_pd.get("column_writes") or ())
         except (OSError, ValueError):
             pass
-    bad_g = [g for g in plan_groups if g in cp.EXTENDED_GROUPS or g in cp.RED_GROUPS]
-    if bad_g:
-        return False, "REFUSED: [A] BurnAll is allowed for Green Core plans only; Yellow/Red groups (%s) require [B] StepBurn." % ", ".join(sorted(set(bad_g)))
+    if (n_ff + n_col) == 0:
+        return False, "REFUSED: [A] BurnAll has 0 pending FF records or column writes in the locked plan."
     return True, ""
 
 
@@ -8109,7 +8203,7 @@ def run_interactive_burn_screen(
     burn_all: bool = False,
     burn_all_confirmed: bool = False,
 ) -> int:
-    """Print crisp ANSI checklist and hand the real TTY directly to `cimp burn run` (--step default, or continuous Green Core BurnAll)."""
+    """Print crisp ANSI checklist and hand the real TTY directly to `cimp burn run` (--step default, or continuous BurnAll)."""
     if burn_all and test_row_only:
         msg = "REFUSED: burn_all and test_row_only are mutually exclusive."
         print(msg)
@@ -8207,7 +8301,8 @@ def run_interactive_burn_screen(
 
     print("\033[2J\033[H", end="")
     print(cyan + "=" * 78 + rst)
-    print(bold + "  CiMP AIO  |  STAGE 6: INTERACTIVE OTP FUSE BURN (STEP-BY-STEP GO <row>)" + rst)
+    _s6_mode = "BURN ALL (--no-step)" if burn_all else ("TEST ROW 1 ONLY" if test_row_only else "STEP-BY-STEP GO <row>")
+    print(bold + ("  CiMP AIO  |  STAGE 6: INTERACTIVE OTP FUSE BURN (%s)" % _s6_mode) + rst)
     print(cyan + "=" * 78 + rst)
     print("  Profile:     %s   Card: %s   Bench: %s" % (st.profile, st.card_label, st.eff.get("bench_host")))
     print("  Repo HEAD:   %s" % st.repo_head)
@@ -8239,32 +8334,63 @@ def run_interactive_burn_screen(
     brief_src = st.preburn_brief or st.prehunt_brief or {}
     col_ws = brief_src.get("column_writes") or []
     recs = brief_src.get("records") or []
+    pre_recs = [r for r in recs if not vb._is_pure_red_ff(r)]
+    red_recs = [r for r in recs if vb._is_pure_red_ff(r)]
+    ff_num = 0
+    if pre_recs:
+        print(bold + "  Planned Green/Yellow FF records (%d; burn first, row 1 is TEST ROW):" % len(pre_recs) + rst)
+        for r in pre_recs:
+            tag = (yellow + "  <-- TEST ROW (verify read-back before row 2)" + rst) if ff_num == 0 else ""
+            ff_num += 1
+            print("    %2d. [ ] row %3d  %s  c%d b%2d  %s -> %s  %s%s" % (
+                ff_num, r["row"], r["record"], r["chain"], r["block"],
+                r["old"], r["new"], ",".join(r["fields"]), tag))
     if col_ws:
-        print(red + "  Planned one-shot column writes (%d total; delta-only, irreversible):" % len(col_ws) + rst)
+        print(red + "  Planned one-shot column writes (%d; delta-only, irreversible, ECC before remap):" % len(col_ws) + rst)
         for i, cw in enumerate(col_ws):
             print("    C%d. [ ] row %3d  bit %2d  wdata=%s  %s -> %s  %s (%s)" % (
                 i + 1, cw["row"], cw["bit"], cw["delta_mask"], cw["before"], cw["after"],
                 cw.get("field") or cw.get("name") or cw["group"], cw["group"]))
-    if recs:
-        print(bold + "  Planned FF records (%d total; row 1 is TEST ROW):" % len(recs) + rst)
-        for i, r in enumerate(recs):
-            tag = (yellow + "  <-- TEST ROW (verify read-back before row 2)" + rst) if i == 0 else ""
+    if red_recs:
+        red_hdr = "  Planned Red FF records (%d; burn last, DEVIDA dead last%s):" % (
+            len(red_recs), "; row 1 is TEST ROW" if ff_num == 0 else ""
+        )
+        print(red + red_hdr + rst)
+        for r in red_recs:
+            tag = (yellow + "  <-- TEST ROW (verify read-back before row 2)" + rst) if ff_num == 0 else ""
+            ff_num += 1
             print("    %2d. [ ] row %3d  %s  c%d b%2d  %s -> %s  %s%s" % (
-                i + 1, r["row"], r["record"], r["chain"], r["block"],
+                ff_num, r["row"], r["record"], r["chain"], r["block"],
                 r["old"], r["new"], ",".join(r["fields"]), tag))
     print(dim + "-" * 78 + rst)
     print(yellow + "  SAFETY: vfi_burn.py now owns this terminal directly under /run/lock/vfi-pico.lock." + rst)
+    if test_row_only and not recs and col_ws:
+        msg_tr = "REFUSED: [X] TestRow1 is not supported on column-write-only plans (burning half a column pair leaves rows asymmetric)."
+        print(msg_tr)
+        st.log(msg_tr)
+        return vb.RC_REFUSED
     if burn_all:
         ok_ba, why_ba = _stage6_plan_allows_burn_all(st)
-        if not ok_ba or ext_groups:
-            msg_ba = why_ba or "REFUSED: [A] BurnAll is allowed for Green Core plans only."
+        if not ok_ba:
+            msg_ba = why_ba or "REFUSED: [A] BurnAll requires a valid locked plan."
             print(msg_ba)
             st.log(msg_ba)
             return vb.RC_REFUSED
-    all_rows = [cw["row"] for cw in col_ws] + [r["row"] for r in recs]
+    all_rows = [r["row"] for r in pre_recs] + [cw["row"] for cw in col_ws] + [r["row"] for r in red_recs]
+    if test_row_only and recs:
+        all_rows = [recs[0]["row"]]
     if burn_all:
         n_target = len(all_rows)
-        print(yellow + "  MODE: BURN ALL (continuous Green Core; vfi_burn checks read-back & controller health after every row)." + rst)
+        _tiers = []
+        _pgs = list((st.preburn_brief or st.prehunt_brief or {}).get("groups") or ())
+        if any(g in cp.PROVEN_GROUPS for g in _pgs):
+            _tiers.append("Green")
+        if any(g in cp.EXTENDED_GROUPS for g in _pgs):
+            _tiers.append("Yellow")
+        if any(g in cp.RED_GROUPS for g in _pgs) or col_ws:
+            _tiers.append("Red")
+        _tier_lbl = "+".join(_tiers) if _tiers else "locked plan"
+        print(yellow + ("  MODE: BURN ALL (continuous %s; vfi_burn checks read-back & controller health after every row)." % _tier_lbl) + rst)
         if n_target:
             print("  Exact word to type on vfi_burn TTY:  BURN %d   (one-time pre-arm confirm; no per-row GO prompts; Ctrl-C stops cleanly).\n" % n_target)
         else:
@@ -9596,7 +9722,7 @@ def _next_step_text(st: UIState) -> tuple[str, str]:
         if ready:
             ok_ba, _ = _stage6_plan_allows_burn_all(st)
             if ok_ba:
-                return "Press [B] StepBurn, [A] BurnAll (Green Core), or [X] Test Row 1 only. [Bksp] -> Stage 5.", "green"
+                return "Press [B] StepBurn, [A] BurnAll (all tiers), or [X] Test Row 1 only. [Bksp] -> Stage 5.", "green"
             return "Press [B] for step-by-step burn (or [X] for Test Row 1 only). [Bksp] returns to Stage 5.", "green"
         if st._verify_owed() and not st._armed_or_cold_cycle_required():
             return "Cold verify owed -> press [7] or [Enter] for Stage 7 [V] Capture cold post-burn snap & verify.", "yellow"
@@ -10025,11 +10151,11 @@ def _draw_stage2(scr, st: UIState, col: dict[str, int], top: int, bot: int) -> N
 
     ok_red_rdy, _ = st.red_unlock_ready()
     red_locked_hdr = (
-        "RED - LOCKED (Green done: [R] unlocks +4 SM RECONFIG, NVLink, A100/ECC)"
+        "RED - LOCKED ([R] unlocks +4 SM RECONFIG, NVLink, A100/ECC; 1-shot or Pass 2)"
         if (not st.red_unlocked and ok_red_rdy)
         else "RED - LOCKED (NOT OFFERED: A100 MAGIC_D)"
         if st.red_unlocked
-        else "RED - LOCKED (finish Green first; [R] unlocks +4 SM RECONFIG, NVLink, A100/ECC)"
+        else "RED - LOCKED (load cold snapshot first, then [R] unlocks)"
     )
     section_headers = {
         ("green", False): ("GREEN - CORE (DEFAULT ON: Compute, Memory, PCIe)", col["green"]),
@@ -10218,21 +10344,22 @@ def _draw_stage2(scr, st: UIState, col: dict[str, int], top: int, bot: int) -> N
                 _safe_add(scr, gy, rx, "  - Re-flashing A100 VBIOS is only needed in recovery mode (<128G BAR1).", col["dim"], rw)
             else:
                 _safe_add(scr, gy, rx, "A100 order (never flash A100 VBIOS before DEVIDA=0x20B5):", col["yellow"], rw); gy += 1
-                _safe_add(scr, gy, rx, "  1. Burn & verify Green + Yellow first on stock 0x20C2 VBIOS", col["dim"], rw); gy += 1
-                _safe_add(scr, gy, rx, "  2. Back up this card's stock .rom + .ifr (cimp a100 backup)", col["dim"], rw); gy += 1
-                _safe_add(scr, gy, rx, "  3. Burn Red + DEVIDA->0x20B5 (2-shot), THEN flash A100 VBIOS last", col["dim"], rw)
+                _safe_add(scr, gy, rx, "  1. Back up stock .rom + .ifr FIRST (Stage 2 [K] or cimp a100 backup)", col["dim"], rw); gy += 1
+                _safe_add(scr, gy, rx, "  2. Burn Green+Yellow+Red+DEVIDA->0x20B5 (1-shot [R]->ALL or 2-pass)", col["dim"], rw); gy += 1
+                _safe_add(scr, gy, rx, "  3. Cold verify 0x20B5, THEN flash A100 VBIOS last (Stage 7 [F])", col["dim"], rw)
         if bot - 1 > ry:
             core_on = [g for g in cp.PROVEN_GROUPS if st.groups.get(g)]
             ext_on = [g for g in cp.EXTENDED_GROUPS if st.groups.get(g)]
-            ok_g_done, _g_pend = cp.check_green_complete_for_ext(st.info)
+            ok_y_rdy, _ = st.yellow_all_ready()
+            ok_r_rdy, _ = st.red_unlock_ready()
             core_s = ("Core: " + ",".join(core_on)) if core_on else "Core: OFF"
             ext_s = ("Opt-in(unproven): " + ",".join(ext_on)) if ext_on else (
-                "Opt-in: ready (--ext)" if ok_g_done else "Opt-in: after Green (Red line 7)"
+                "Opt-in: ready (--ext)" if ok_y_rdy else "Opt-in: needs --ext snap"
             )
             red_on = st.selected_red_groups()
             red_s = ("Red: " + ",".join(red_on)) if red_on else (
-                "Red: unlocked ([R]=A100)" if st.red_unlocked else (
-                    "Red: [R] to unlock" if ok_g_done else "Red: locked."
+                "Red: unlocked ([R]=ALL/A100)" if st.red_unlocked else (
+                    "Red: [R] to unlock" if ok_r_rdy else "Red: locked."
                 )
             )
             _safe_add(scr, bot, rx, "%s | %s | %s" % (core_s, ext_s, red_s), col["dim"], rw)
@@ -10660,7 +10787,7 @@ def _draw_stage6_launcher(scr, st: UIState, col: dict[str, int], top: int, bot: 
         _safe_add(scr, y, 4, "Press [B] to launch step-by-step burn (--step; human GO <row> per row).", col["title"], mw); y += 1
         ok_ba_draw, _ = _stage6_plan_allows_burn_all(st)
         if ok_ba_draw:
-            _safe_add(scr, y, 4, "Press [A] Burn All in Plan (Green Core only; BURN ALL confirm -> one BURN <n>, no per-row GO).", col["cyan"], mw); y += 1
+            _safe_add(scr, y, 4, "Press [A] Burn All in Plan (Green/Yellow/Red; BURN ALL confirm -> one BURN <n>, no per-row GO).", col["cyan"], mw); y += 1
         if recs:
             r0 = recs[0]["row"]
             if len(recs) == 1:
@@ -11134,6 +11261,8 @@ def _draw_help_overlay(scr, st: UIState, col: dict[str, int]) -> None:
             ("[Up/Dn]", "Move highlight across Green Core / Green Opt-in / Red fuse catalog."),
             ("[Space]", "Toggle Green group ON/OFF (opt-in MIG/media require typed confirm + keep-off)."),
             ("[A] Core3", "Select the 3 proven Core Green unlock groups (compute, memory, pcie)."),
+            ("[Y] AllYellow", "Select MIG/SYS_PIPE + NVDEC + NVJPG/OFA (with pending Green if stock)."),
+            ("[R] Red/A100", "Unlock Red tier; press [R] again for 1-shot ALL or Red A100 preset."),
             ("[M] HBM Repair", "Open HBM Memory Repair & Triage overlay (logs / HBM_DIAG / retirement kit)."),
             ("[Enter]", "Compute, cross-check & lock plan locally -> Stage 3."),
         ],
@@ -11162,7 +11291,7 @@ def _draw_help_overlay(scr, st: UIState, col: dict[str, int]) -> None:
         ],
         6: [
             ("[B] StepBurn", "Hand TTY directly to vfi_burn --step (human BURN <n> + GO <row>)."),
-            ("[A] BurnAll", "Burn all locked Green Core rows continuously (BURN ALL confirm -> single BURN <n>)."),
+            ("[A] BurnAll", "Burn all locked plan writes (Green/Yellow/Red) continuously (BURN ALL confirm -> single BURN <n>)."),
             ("[X] TestRow1", "Burn ONLY test row 1 (any remaining rows need cold cycle + NEW hold)."),
             ("[Enter]", "Advance to Stage 7 Cold Cycle & Verify."),
         ],
@@ -11185,9 +11314,9 @@ def _draw_help_overlay(scr, st: UIState, col: dict[str, int]) -> None:
         "HUNT          Stage 4 [G]: launch auto-hunt, NO_ON_HOLD=1 (exact uppercase).",
         "DISCARD HOLD  Stage 1 [P] / 4 [G] / 7 [C]: drop active hold (exact uppercase).",
         "ARM-CHECK     Stage 5 [A]: silicon dry-run; USES UP HOLD (exact uppercase).",
-        "Yellow rows  Stage 6 TTY: covered by BURN <n> and GO <row> like Green (no separate ENABLE line).",
-        "Red rows     Stage 6 TTY: covered by BURN <n> and GO <row> like Green (auto A100 preflight for 0x20B5).",
-        "BURN ALL      Stage 6 [A]: continuous Green Core burn without per-row GO (exact uppercase).",
+        "Yellow rows  Stage 6 TTY: covered by BURN <n> + GO <row>, or Stage 6 [A] BURN ALL (no separate ENABLE line).",
+        "Red rows     Stage 6 TTY: covered by BURN <n> + GO <row>, or Stage 6 [A] BURN ALL (auto A100 preflight for 0x20B5)."
+        "BURN ALL      Stage 6 [A]: continuous burn (Green/Yellow/Red) without per-row GO (exact uppercase).",
         "BURN <n>      Stage 6 TTY: arm OTP controller for <n> rows (exact uppercase).",
         "GO <row>      Stage 6 TTY: confirm exact row number per row (case-insensitive spacing; typos re-prompt).",
         "CYCLE         Stage 7 [C]: cold power cycle via cycle.sh, 45..600s (exact uppercase).",
@@ -11325,8 +11454,23 @@ def _draw_hbm_overlay(scr, st: UIState, col: dict[str, int]) -> int:
     if st.hbm_report and y < h - 4:
         v = st.hbm_report.get("verdict", "?")
         aspace = st.hbm_report.get("address_space", "?")
+        _dh = st.hbm_report.get("device_health") if isinstance(st.hbm_report.get("device_health"), dict) else {}
+        _dram_run = _dh.get("volatile_ecc_dram_correctable_run")
+        if _dram_run is None:
+            _dram_run = _dh.get("volatile_ecc_dram_correctable")
+        _sram_run = _dh.get("volatile_ecc_sram_correctable_run")
+        if _sram_run is None:
+            _sram_run = _dh.get("volatile_ecc_sram_correctable")
+        _dbe_vol = _dh.get("volatile_ecc_uncorrectable")
+        _bh = _dh.get("bank_remap_histogram") if isinstance(_dh.get("bank_remap_histogram"), dict) else None
+        _bh_bad = bool(_bh and (int(_bh.get("low") or 0) > 0 or int(_bh.get("none") or 0) > 0))
+        _has_sbe = (
+            (isinstance(_dram_run, int) and _dram_run > 0)
+            or (isinstance(_sram_run, int) and _sram_run > 0)
+            or _bh_bad
+        )
         if v == "CLEAN":
-            vattr = col["green"] | curses.A_REVERSE
+            vattr = (col["yellow"] if _has_sbe else col["green"]) | curses.A_REVERSE
         elif v == "INSUFFICIENT_EVIDENCE":
             vattr = col["cyan"] | curses.A_REVERSE
         elif aspace == "mapping_failed" or v in ("WIDESPREAD_OR_SCATTERED", "NO_ADDRESSES_PARSED"):
@@ -11334,8 +11478,16 @@ def _draw_hbm_overlay(scr, st: UIState, col: dict[str, int]) -> int:
         else:
             vattr = col["yellow"] | curses.A_REVERSE
         p64 = ((st.hbm_report.get("granularities") or {}).get("64k") or {}).get("unique_pages", 0)
-        banner = " VERDICT: %s | space=%s | 64KiB pages=%d | events=%d " % (
-            v, aspace, p64, int(st.hbm_report.get("event_count", 0)))
+        _ecc_tag = ""
+        if _dram_run is not None or _dbe_vol is not None:
+            _ecc_tag = " | DRAM SBE=%s DBE=%s" % (
+                _dram_run if _dram_run is not None else "-",
+                _dbe_vol if _dbe_vol is not None else "-",
+            )
+            if isinstance(_sram_run, int) and _sram_run > 0:
+                _ecc_tag += " SRAM=%d" % _sram_run
+        banner = " VERDICT: %s | space=%s | 64KiB pages=%d | events=%d%s " % (
+            v, aspace, p64, int(st.hbm_report.get("event_count", 0)), _ecc_tag)
         _safe_add(scr, y, 2, banner, vattr, mw)
         y += 1
         _ifttt_d = getattr(st, 'hbm_ifttt', None)
@@ -13236,11 +13388,11 @@ def _curses_loop(scr, st: UIState) -> int:
                             continue
                         override_done = True
                     if cur_item.get("burnable") and cur_item.get("opt_in") and cur_item.get("tier") != "red" and not st.groups.get(cur_key, False):
-                        ok_green, pending_green = cp.check_green_complete_for_ext(st.info)
+                        ok_green, pending_green = cp.check_green_complete_for_ext(st.info, selected_groups=st.groups)
                         if not ok_green:
                             st.log(
-                                "REFUSED (Red line 7): extended group %s is a separate pass after Green "
-                                "(compute/memory/pcie) is complete and verified cold (%s)."
+                                "REFUSED: extended group %s requires every pending Green Core group "
+                                "(compute/memory/pcie) already complete cold or selected in the same plan (%s)."
                                 % (cur_item["label"], ", ".join(pending_green[:3]) or "Green incomplete")
                             )
                             continue
@@ -13291,19 +13443,38 @@ def _curses_loop(scr, st: UIState) -> int:
                 else:
                     ans_r = _call_prompt(
                         scr,
-                        "Type A100 to select the Red A100 preset (anything else cancels)",
+                        "Type ALL (1-shot Green+Yellow+Red A100) or A100 (Red A100; Esc cancels)",
                         "",
-                        title="Confirm Red A100 Preset",
+                        title="Select A100 Conversion Preset (1-Shot or Pass 2)",
                         explain=[
-                            "Selects pending Red A100 items: speed_select, reconfig (+4 SM), FP64, ECC, row-remap, A100 DevID.",
-                            "Fuses already at target or ineligible on silicon are skipped automatically.",
-                            "Type A100 to apply the preset, or press Enter/Esc to toggle items individually with Space.",
+                            "ALL  : 1-shot full A100 (pending Green Core + Yellow MIG/NVDEC/NVJPG/OFA + Red A100).",
+                            "       Typing ALL writes an ACCEPT UNTESTED owner-attestation media record (masks 0x00/0);",
+                            "       NVDEC/NVJPG/OFA functional testing happens after burn + A100 VBIOS flash.",
+                            "A100 : pending Green Core (if stock) + Red A100 (speed_select, reconfig, FP64, ECC, row-remap, DevID).",
+                            "Already-set [=] or b29 ECC-locked fuses are skipped automatically. Back up stock VBIOS with [K] first.",
+                            "Type ALL or A100 to apply, or press Enter/Esc to toggle items individually with Space.",
                         ],
                     )
-                    if (ans_r or "").strip().upper() == "A100":
-                        st.enable_red_a100_preset()
+                    tok_r = (ans_r or "").strip().upper()
+                    if tok_r == "ALL":
+                        ms_all = st.default_media_sweep_path()
+                        by_k_r = {it["key"]: it for it in st.ext_fuses}
+                        need_ms = any(
+                            by_k_r.get(g) is None or (by_k_r[g].get("has_change") is not False and by_k_r[g].get("live_regs_ok") is not False)
+                            for g in cp.MEDIA_GROUPS
+                        )
+                        if need_ms and not os.path.exists(ms_all):
+                            ok_w, why_w = write_media_select_record(st, ms_all)
+                        else:
+                            ok_w, why_w = True, ""
+                        if ok_w:
+                            st.enable_red_a100_preset(include_yellow=True, media_sweep_path=ms_all)
+                        else:
+                            st.log("1-shot ALL A100 preset cancelled: %s" % why_w)
+                    elif tok_r == "A100":
+                        st.enable_red_a100_preset(include_yellow=False)
                     else:
-                        st.log("Red A100 preset cancelled (Red items unchanged; use Space to toggle individually).")
+                        st.log("A100 preset cancelled (items unchanged; use Space to toggle individually).")
             elif ch in (ord("d"), ord("D")):
                 _paint_busy_status(scr, st, col, "Fetching & SHA-256 verifying A100 kit from cmp.wiki (~5s)...")
                 try:
@@ -13664,19 +13835,36 @@ def _curses_loop(scr, st: UIState) -> int:
                         st.log(why_ba)
                     else:
                         brief_src = st.preburn_brief or st.prehunt_brief or {}
-                        n_rows = len(brief_src.get("records") or ())
                         _recs = brief_src.get("records") or ()
-                        _row_rng = ("rows %d..%d" % (_recs[0]["row"], _recs[-1]["row"])) if _recs else "locked rows"
+                        _cols = brief_src.get("column_writes") or ()
+                        n_ff = len(_recs)
+                        n_col = len(_cols)
+                        n_total = n_ff + n_col
+                        _pgs = list(brief_src.get("groups") or ())
+                        _tiers = []
+                        if any(g in cp.PROVEN_GROUPS for g in _pgs):
+                            _tiers.append("Green")
+                        if any(g in cp.EXTENDED_GROUPS for g in _pgs):
+                            _tiers.append("Yellow")
+                        if any(g in cp.RED_GROUPS for g in _pgs) or n_col:
+                            _tiers.append("Red")
+                        _tier_lbl = "+".join(_tiers) if _tiers else "Locked"
+                        _parts = []
+                        if n_col:
+                            _parts.append("%d column write(s)" % n_col)
+                        if n_ff:
+                            _parts.append("%d FF row(s) (%d..%d)" % (n_ff, _recs[0]["row"], _recs[-1]["row"]))
+                        _detail = " + ".join(_parts) if _parts else "locked rows"
                         ans = _call_prompt(
                             scr,
                             "Type BURN ALL to confirm",
                             "",
-                            title="CONFIRM BURN ALL (%d Green Core row(s))" % n_rows,
+                            title="CONFIRM BURN ALL (%d %s write(s))" % (n_total, _tier_lbl),
                             explain=[
-                                "Burn all %d locked Green Core row(s) continuously without per-row GO <row> prompts." % n_rows,
-                                "vfi_burn still requires typing BURN %d once on the live TTY, then programs %s in order." % (n_rows, _row_rng),
-                                "After EVERY row, vfi_burn verifies OTP read-back + controller health (DSOV=0, CRC=0x55, EFP=1) and aborts on any anomaly.",
-                                "Scope: Allowed for Green Core plans (compute, memory, pcie) ONLY. Yellow/Red groups require [B] StepBurn.",
+                                "Burn all %d locked write(s) (%s) continuously without per-row GO <row> prompts." % (n_total, _detail),
+                                "Groups: %s." % (", ".join(_pgs) if _pgs else "-"),
+                                "vfi_burn still requires typing BURN %d once on the live TTY (never --yes), then programs in order." % n_total,
+                                "After EVERY write, vfi_burn verifies OTP read-back + controller health (DSOV=0, CRC=0x55, EFP=1) and aborts on any anomaly.",
                                 "Type BURN ALL below to proceed, or press Esc / empty Enter to cancel (hold remains untouched).",
                             ],
                         )
