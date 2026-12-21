@@ -1,9 +1,8 @@
-![CMP 170HX to A100 - CiMP v2.2 Overview](docs/walkthrough/img/10-v22-features/cimp-social-preview-1280x640.png)
+![CMP 170HX to A100 - CiMP v2.2 AIO Overview](docs/walkthrough/img/10-v22-features/cimp-social-preview-1280x640.png)
 
-# CMP 170HX 8 GB: voltage-glitch bench tools
+# CMP 170HX (8 GB & 10 GB) to A100: CiMP Bench & Conversion Toolkit
 
-End-to-end bench toolkit, guarded OTP fuse burner (`./cimp start`, `./cimp burn`, `tools/burn/`), A100 VBIOS/InfoROM conversion automation, and Pico firmware fixes for the voltage-glitch ("goldilocks") method on NVIDIA CMP 170HX 8 GB cards
-(`10de:20c2`), built on [dalzyu/pico-ga100vfi](https://github.com/dalzyu/pico-ga100vfi).
+Unified end-to-end toolkit for unlocking NVIDIA CMP 170HX **8 GB** (`10de:20c2`, Pico 2 voltage-glitch VFI) and **10 GB** (`10de:2082`, software RIR unlock, no Pico required) cards into native NVIDIA A100 PCIe GPUs: auto-detecting terminal UI (`./cimp start`), guarded OTP fuse burner (`./cimp burn`, `./cimp 10g`), interactive 8x8 TPC matrix editor, signed A100 VBIOS/InfoROM conversion, post-unlock SM/VRAM qualification (`./cimp diag`), and Pico firmware fixes built on [dalzyu/pico-ga100vfi](https://github.com/dalzyu/pico-ga100vfi).
 
 <a href="https://isaacmaple.com/"><img src="https://cmp.wiki/shared/im-mark.svg" width="20" height="20" alt="" align="top"></a> Built and maintained by [Isaac Maple](https://isaacmaple.com/).
 
@@ -12,6 +11,7 @@ End-to-end bench toolkit, guarded OTP fuse burner (`./cimp start`, `./cimp burn`
 - **[1-Page Quick Start (`docs/walkthrough/QUICKSTART.md`)](docs/walkthrough/QUICKSTART.md)** - fastest safe path from fresh bench setup to a cold-verified unlock.
 - **[Illustrated 9-Chapter Walkthrough (`docs/walkthrough/WALKTHROUGH.md`)](docs/walkthrough/WALKTHROUGH.md)** - visual step-by-step console guide covering setup, Green/Yellow burning, resuming interrupted burns, fault handling, bench identity, CLI tools, and AI-assisted hunting.
 - **[Full Hardware & Software Bench Guide (`docs/GUIDE.md`)](docs/GUIDE.md)** - complete route from candidate card and Pico wiring through glitching, burning, 80 GB memory, PCIe Gen4, and full native A100 conversion.
+- **[10 GB Software AIO & Post-Unlock Diagnostics (`docs/TEN_GB.md`)](docs/TEN_GB.md)** - illustrated 6-stage TUI guide for 10 GB CMP 170HX cards (software RIR unlock with no Pico, 8x8 TPC matrix, A100-PCIE-40GB flash) plus `./cimp diag` qualification for both 8 GB and 10 GB cards.
 - **[Recovery Guide (`docs/walkthrough/RECOVERY.md`)](docs/walkthrough/RECOVERY.md)** & **[Known Issues (`docs/walkthrough/KNOWN_ISSUES.md`)](docs/walkthrough/KNOWN_ISSUES.md)** - every banner, refusal, exit code, and safe rollback step.
 - **[Full A100 Conversion Reference (`docs/ALLSPARK.md`)](docs/ALLSPARK.md)**, **[Fuse Reference (`docs/FUSES.md`)](docs/FUSES.md)**, **[Offline Fuse Planner (`tools/fuseplan/`)](tools/fuseplan/README.md)**, and **[HBM Bad-Block Triage (`docs/HBM_BAD_BLOCKS.md`)](docs/HBM_BAD_BLOCKS.md)**.
 
@@ -48,6 +48,18 @@ silicon Die ID on Stage 1 cold read (or pass `--card <label>` explicitly).
 | Stage 6: Guarded Step-by-Step Burn | Stage 7: Cold Verify Unlock Receipt |
 |---|---|
 | ![Stage 6 Guarded Step-by-Step Burn](docs/walkthrough/img/02-green-happy/02-green-happy-14-burn-prompt.png) | ![Stage 7 Cold Verify Unlock Receipt](docs/walkthrough/img/02-green-happy/02-green-happy-21-verify-complete.png) |
+
+### Unified 10 GB Software AIO & Diagnostics (`./cimp start`, No Pico Required)
+
+Launch `./cimp start` with zero flags on a local host or configured SSH bench: CiMP scans seated GA100 PCI IDs and automatically routes 10 GB (`0x2082` / `0x20F1`) cards into the 6-stage Software AIO workflow (or switch anytime between 8 GB and 10 GB with `[0]` / `[8]`). See [all 6 stages in `docs/TEN_GB.md`](docs/TEN_GB.md#illustrated-6-stage-10-gb-tui-walkthrough).
+
+| Stage 1: Auto-Detect & 10 GB Intake (No Pico) | Stage 3: Strict-Order Pass 1 / Pass 2 Planner |
+|---|---|
+| ![Stage 1 Unified Auto-Detect and 10 GB Intake](docs/walkthrough/img/11-unified-10g-diag/11-unified-10g-01-intake.png) | ![Stage 3 Strict-Order 10 GB Fuse Planner](docs/walkthrough/img/11-unified-10g-diag/11-unified-10g-03-tpc-plan.png) |
+
+| Stage 3 `[M]`: Interactive 8x8 GPC / TPC Matrix | Stage 6: Post-Conversion Qualification (`cimp diag`) |
+|---|---|
+| ![Stage 3 Interactive 8x8 GPC TPC Matrix Editor](docs/walkthrough/img/11-unified-10g-diag/11-unified-10g-04-tpc-matrix.png) | ![Stage 6 Post-Conversion Qualification Report](docs/walkthrough/img/11-unified-10g-diag/11-unified-10g-06-verify-diag.png) |
 
 ### Full Native A100 80GB PCIe Conversion (Software-Only, Zero Disassembly)
 
@@ -140,7 +152,7 @@ First card with CiMP? Start with the step-by-step [quick start](docs/walkthrough
 
 | Command | What it is for |
 |---|---|
-| `./cimp start` (`./cimp ui`) | Single-screen 7-stage terminal UI with zero-flag auto-profile selection and silicon Die-ID auto-identification (`die_<8hex>` for new cards; or pass `--card <label>` explicitly), bench check, cold read (`RECONFIG_OVERRIDE` guard), fuse checkboxes, `[M]` HBM topology & pinned `memtest_vulkan` runner, required bench sync, auto-hunt compass, pre-burn brief, interactive `[B]` StepBurn / `[A]` BurnAll (Green, Yellow, Red, or 1-shot Combined), cold cycle, and verify. See [`docs/CIMP.md`](docs/CIMP.md#start-all-in-one-single-screen-terminal-ui). |
+| `./cimp start` (`./cimp ui`) | Unified auto-detecting terminal UI: routes 10 GB (`0x2082`/`0x20F1`) cards into the 6-stage Software AIO TUI (no Pico, `[0]`/`[8]` switch) and 8 GB (`0x20C2`/`0x20B5`) cards into the 7-stage Pico VFI UI, with zero-flag auto-profile selection and silicon Die-ID auto-identification (`die_<8hex>` for new cards; or pass `--card <label>` explicitly), bench check, cold read (`RECONFIG_OVERRIDE` guard), fuse checkboxes, `[M]` HBM topology & pinned `memtest_vulkan` runner, required bench sync, auto-hunt compass, pre-burn brief, interactive `[B]` StepBurn / `[A]` BurnAll (Green, Yellow, Red, or 1-shot Combined), cold cycle, and verify. See [`docs/CIMP.md`](docs/CIMP.md#start-all-in-one-single-screen-terminal-ui). |
 | `./cimp config` | Set up a bench once, interactively: the bench host, required `bench_mac` / `wol_mac` or explicit `bench_id` expectation verified against the bench's live permanent physical NICs (`/sys/class/net/<if>/device`, `addr_assign_type == 0`, preferring non-USB NICs; plus TTY-only `--init-bench-id` requiring typed `INIT BENCH <id>` and owner-only `--reanchor-bench-id` requiring typed `REANCHOR <profile>` to recover a missing or garbled anchor on an armed bench without clearing burnstate, or `REPLACE NICS <profile>` to move the anchor after you replace one of the bench's NICs), ssh (key or password, jump host), power control (Wake-on-LAN, IPMI, or "press the button" with `POWER=manual`), the Pico port, the log directory, the temperature gate, and your cards. Identity edits refuse while the bench lock is held. Profiles keep several benches apart (`--profile`), one profile per physical bench: a second profile naming a NIC of the same bench is refused. It writes `bench.conf` and the ssh settings for you. |
 | `./cimp config --test` | Read-only checks of all of that (ping, ssh, the Pico port, the bench's Python, no `nvidia` or `nouveau` module in `/proc/modules` (FAIL, never PASS, when it cannot be read), and whether a `HotPlug+` PCIe root port needs `mask_pciehp=1`): exit 1 if anything is wrong. Run it before every session. |
 | `./cimp plan ...` | Inspect a cold `vfi_snap.py --rows` snapshot (or capture one with `--snap`, which requires configured bench identity and refuses to overwrite existing snapshot files), choose proven unlock groups (`compute`, `memory`, `pcie`), compute and cross-check the burn plan (Python + Node), save mode 0600, optionally `--register` the card profile, and print a `--brief` / `--json` verification summary. |

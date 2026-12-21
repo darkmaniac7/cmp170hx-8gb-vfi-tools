@@ -2003,9 +2003,46 @@ class TestB279QuantizeAndProblemCardSpeed(unittest.TestCase):
         self.assertIsNotNone(hit_shot, "a11 archetype must converge to fast_single v=375")
         self.assertEqual(hit_shot.regime, "fast_single")
         self.assertEqual(hit_shot.v_dip_mv, 375)
-        self.assertLessEqual(hit_idx, 48, "a11 archetype should converge in <=48 shots (got %d)" % hit_idx)
-        self.assertIn(394, ov_vs_seen, "overlap sweep should test v0+2 (394 mV)")
-        for vf, cnt in vf_poisons.items():
+        # Zero-cliff slow_edge now goes straight to fast_fallback, winning even faster than before!
+        self.assertLessEqual(hit_idx, 25, "zero-cliff a11 archetype should converge in <=25 shots (got %d)" % hit_idx)
+        self.assertEqual(ov_vs_seen, set(), "zero-cliff a11 should try fast_single before overlap_sweep")
+
+        # Also verify the cliff-escalated overlap_sweep path still tests v0+2 (394 mV) and prunes too-hot 388 at <=2 poisons
+        pl_ov = TH.TroughPlanner(min_v=338, max_v=406, allow_overlap=True, has_trace=True, rng=random.Random(7))
+        pl_ov.d_card_mv = d_mv
+        pl_ov.d_samples = [d_mv]
+        pl_ov.cliff_seen = True
+        pl_ov.cliff_v = 381
+        pl_ov._build_overlap_queue()
+        ov_vs_seen2: set[int] = set()
+        vf_poisons2: dict[tuple[int, int], int] = {}
+        fast_hits2 = 0
+        hit_shot2 = None
+        for i2 in range(1, 70):
+            sh2 = pl_ov.next_shot()
+            tr2 = int(round(sh2.v_dip_mv + d_mv))
+            t_sum2 = {"n": 6600, "base_mv": 755, "trough_mv": tr2}
+            out2, crc2 = "under", 0x55
+            if sh2.regime == "push3_overlap":
+                ov_vs_seen2.add(sh2.v_dip_mv)
+                if sh2.v_dip_mv == 388:
+                    if (i2 % 2) == 0:
+                        out2, crc2 = "partial", 0x00
+                    else:
+                        out2, crc2 = "poison", None
+                        vf_poisons2[(sh2.v_dip_mv, sh2.fast)] = vf_poisons2.get((sh2.v_dip_mv, sh2.fast), 0) + 1
+            elif sh2.regime == "fast_single" and sh2.v_dip_mv == 375:
+                fast_hits2 += 1
+                if fast_hits2 >= 3:
+                    out2 = "goldilocks"
+            pl_ov.record(sh2, out2, crc_byte=crc2, trace_summary=t_sum2, is_first=False, gfw=0x3FF)
+            if out2 == "goldilocks":
+                hit_shot2 = sh2
+                break
+        self.assertIsNotNone(hit_shot2, "cliff-escalated overlap path must still escape to fast_single v=375")
+        self.assertEqual(hit_shot2.regime, "fast_single")
+        self.assertIn(394, ov_vs_seen2, "overlap sweep should test v0+2 (394 mV)")
+        for vf, cnt in vf_poisons2.items():
             self.assertLessEqual(cnt, 2, "too-hot overlap %s should prune at <=2 poisons (got %d)" % (vf, cnt))
 
         # Round-trip serialization of new overlap tracking fields
@@ -2783,6 +2820,185 @@ class TestTelemetryFixes20261214(unittest.TestCase):
         restored = TH.TroughPlanner.from_dict(snap, min_v=338, max_v=406, has_trace=False)
         self.assertEqual(restored.overlap_queue[:4], pl.overlap_queue[:4])
 
+
+
+class TestB124AdaptiveTelemetryTuning(unittest.TestCase):
+    """b124 telemetry-driven adaptive tuning: deep slow_cliff down to 338, bounded overlap_sweep + lost cold_skip, slow_short/slow_mid probes."""
+
+    def test_b124_untraced_slow_cliff_reaches_338_and_zero_cliff_tries_fast_fallback_first(self):
+        pl = TH.TroughPlanner(min_v=338, max_v=406, allow_overlap=True, has_trace=False, rng=random.Random(11))
+        slow_vs: list[int] = []
+        first_post_slow_phase = None
+        for _ in range(30):
+            sh = pl.next_shot()
+            if sh.phase == "slow_cliff":
+                slow_vs.append(sh.v_dip_mv)
+            else:
+                first_post_slow_phase = sh.phase
+                break
+            pl.record(sh, "under", crc_byte=0x55, is_first=False, gfw=0x3FF)
+        # At min_v=338, lowest PMBus VID >= 338 is 55*6.25 = 344 mV (previously stopped at 356)
+        for want_v in (394, 388, 381, 375, 369, 362, 356, 350, 344):
+            self.assertIn(want_v, slow_vs, f"untraced slow_cliff must probe {want_v} mV (got {sorted(set(slow_vs))})")
+        # At min_v=337, VID 54*6.25 = 338 mV is also probed
+        pl337 = TH.TroughPlanner(min_v=337, max_v=406, allow_overlap=True, has_trace=False, rng=random.Random(11))
+        slow_vs_337: list[int] = []
+        for _ in range(30):
+            sh = pl337.next_shot()
+            if sh.phase != "slow_cliff":
+                break
+            slow_vs_337.append(sh.v_dip_mv)
+            pl337.record(sh, "under", crc_byte=0x55, is_first=False, gfw=0x3FF)
+        self.assertIn(338, slow_vs_337, f"min_v=337 must probe 338 mV (got {sorted(set(slow_vs_337))})")
+        self.assertEqual(first_post_slow_phase, "fast_fallback", "zero-cliff slow_cliff exhaustion must try fast_fallback before overlap_sweep")
+        # Reloading an exhausted zero-cliff slow_cliff state must also choose fast_fallback
+        snap = pl.to_dict()
+        snap["phase"] = "slow_cliff"
+        snap["slow_queue"] = []
+        restored = TH.TroughPlanner.from_dict(snap, min_v=338, max_v=406, has_trace=False)
+        self.assertEqual(restored.phase, "fast_fallback")
+
+    def test_b124_overlap_lost_does_not_block_cold_skip_and_pass_cap_escapes_to_fallback(self):
+        """Reproduce 530743 trap: slow_edge stall -> overlap_sweep with under + lost must cap at <=24 shots and reach fast_single/train/slow_mid."""
+        pl = TH.TroughPlanner(min_v=338, max_v=406, allow_overlap=True, has_trace=False, rng=random.Random(12))
+        # Seed a slow_cliff stall + rebound into overlap_sweep (same entry as inst=530743)
+        pl.cliff_seen = True
+        pl.cliff_v = 388
+        pl._build_overlap_queue()
+        self.assertEqual(pl.phase, "overlap_sweep")
+
+        ov_shots = 0
+        saw_fast_single = False
+        saw_slow_short = False
+        saw_slow_mid = False
+        for i in range(1, 100):
+            sh = pl.next_shot()
+            if sh.phase == "overlap_sweep":
+                ov_shots += 1
+                # Alternate under and lost: plain lost must NOT count as hot or trap overlap_sweep!
+                out = "lost" if (i % 4 == 0) else "under"
+                pl.record(sh, out, crc_byte=(None if out == "lost" else 0x55), is_first=False, gfw=0x3FF)
+            else:
+                if sh.regime == "fast_single":
+                    saw_fast_single = True
+                elif sh.regime == "slow_edge" and sh.delay_us == 0 and sh.pw_us == TH.SLOW_SHORT_PW_US:
+                    saw_slow_short = True
+                elif sh.regime == "slow_edge" and sh.delay_us == 117 and sh.pw_us == TH.SLOW_MID_PW_US:
+                    saw_slow_mid = True
+                pl.record(sh, "under", crc_byte=0x55, is_first=False, gfw=0x3FF)
+                if saw_fast_single and saw_slow_short and saw_slow_mid:
+                    break
+
+        self.assertLessEqual(ov_shots, TH.OVERLAP_PASS_SHOT_CAP, f"cold/lost overlap_sweep must cap at <= {TH.OVERLAP_PASS_SHOT_CAP} shots (got {ov_shots})")
+        self.assertTrue(saw_fast_single, "must reach fast_single after overlap cap")
+        self.assertTrue(saw_slow_short, "must probe slow_short (fast=0, delay=0, pw=84, td=-58)")
+        self.assertTrue(saw_slow_mid, "must probe slow_mid (fast=0, delay=117, pw=124, td=-60)")
+
+    def test_b124_slow_short_and_slow_mid_legal_push2_worker_allowlist_and_roundtrip(self):
+        """slow_short and slow_mid must be push1/2/3 legal, within live Worker allowlist, survive roundtrip, and drain cleanly."""
+        worker_regimes = {"cond", "slow_edge", "push3_overlap", "fast_single", "train", "unknown"}
+        worker_phases = {"cond", "warm", "calibrate", "slow_cliff", "overlap_sweep", "fast_fallback", "explore", "exploit", "unknown"}
+
+        for allow_ov in (False, True):
+            pl = TH.TroughPlanner(min_v=338, max_v=406, allow_overlap=allow_ov, has_trace=False, rng=random.Random(13))
+            pl._enter_fallback("test_slow_bands")
+            # Round-trip before draining to prove slow_short/slow_mid survive from_dict
+            snap = pl.to_dict()
+            pl = TH.TroughPlanner.from_dict(snap, min_v=338, max_v=406, has_trace=False)
+            tags_in_q = {item[0] for item in pl.fallback_queue}
+            self.assertIn("slow_short", tags_in_q)
+            self.assertIn("slow_mid", tags_in_q)
+
+            seen_short = 0
+            seen_mid = 0
+            steps = 0
+            while pl.phase == "fast_fallback" and steps < 200:
+                sh = pl.next_shot()
+                self.assertIn(sh.regime, worker_regimes)
+                self.assertIn(sh.phase, worker_phases)
+                errs = AS.validate_attempt_bounds(
+                    v_dip_mv=sh.v_dip_mv, td_us=sh.td_us, v_restore_mv=sh.v_restore_mv,
+                    t_restore_us=-20, pulses=sh.pulses, pw_us=sh.pw_us, gap_us=sh.gap_us,
+                    delay_us=sh.delay_us, tv_us=sh.tv_us, fast=sh.fast,
+                    min_v=338, max_v=406,
+                )
+                self.assertEqual(errs, [], f"invalid bounds on {sh}: {errs}")
+                if sh.regime == "slow_edge" and sh.delay_us == 0:
+                    self.assertFalse(sh.allow_overlap)
+                    self.assertEqual(sh.fast, 0)
+                    self.assertEqual(sh.pw_us, TH.SLOW_SHORT_PW_US)
+                    self.assertEqual(sh.td_us, TH.SLOW_SHORT_TD_US)
+                    seen_short += 1
+                elif sh.regime == "slow_edge" and sh.pw_us == TH.SLOW_MID_PW_US:
+                    self.assertFalse(sh.allow_overlap)
+                    self.assertEqual(sh.fast, 0)
+                    self.assertEqual(sh.delay_us, 117)
+                    self.assertEqual(sh.td_us, TH.SLOW_MID_TD_US)
+                    seen_mid += 1
+                pl.record(sh, "under", crc_byte=0x55, is_first=False, gfw=0x3FF)
+                steps += 1
+                if not pl.fallback_queue:
+                    break
+            self.assertGreaterEqual(seen_short, 2)
+            self.assertGreaterEqual(seen_mid, 2)
+            self.assertEqual(pl.fallback_queue, [], "fallback_queue must drain completely without getting stuck")
+
+    def test_b124_fuzz_500_seeds_bounds_worker_enums_and_overlap_cap(self):
+        """500-seed fuzz across cold, lost-heavy, stall-heavy, and hot-overlap profiles."""
+        worker_regimes = {"cond", "slow_edge", "push3_overlap", "fast_single", "train", "unknown"}
+        worker_phases = {"cond", "warm", "calibrate", "slow_cliff", "overlap_sweep", "fast_fallback", "explore", "exploit", "unknown"}
+        for seed in range(500):
+            rng = random.Random(10000 + seed)
+            allow_ov = bool(seed % 3 != 0)
+            has_tr = bool(seed % 2 == 0)
+            min_v = 338 if (seed % 4 != 0) else 331
+            pl = TH.TroughPlanner(min_v=min_v, max_v=406, allow_overlap=allow_ov, has_trace=has_tr, rng=rng)
+            mode_kind = seed % 5  # 0=all under, 1=lost-heavy, 2=stall-heavy, 3=hot-overlap, 4=mixed
+            ov_run = 0
+            ov_hot = 0
+            for step in range(90):
+                sh = pl.next_shot()
+                self.assertIn(sh.regime, worker_regimes)
+                self.assertIn(sh.phase, worker_phases)
+                errs = AS.validate_attempt_bounds(
+                    v_dip_mv=sh.v_dip_mv, td_us=sh.td_us, v_restore_mv=sh.v_restore_mv,
+                    t_restore_us=-20, pulses=sh.pulses, pw_us=sh.pw_us, gap_us=sh.gap_us,
+                    delay_us=sh.delay_us, tv_us=sh.tv_us, fast=sh.fast,
+                    min_v=min_v, max_v=406,
+                )
+                self.assertEqual(errs, [], f"seed={seed} step={step}: {errs}")
+                if sh.phase == "overlap_sweep":
+                    ov_run += 1
+                    cap_ok = TH.OVERLAP_PASS_HOT_CAP if ov_hot > 0 else TH.OVERLAP_PASS_SHOT_CAP
+                    self.assertLessEqual(ov_run, cap_ok, f"seed={seed} exceeded overlap cap ({ov_run} > {cap_ok})")
+                else:
+                    ov_run = 0
+                    ov_hot = 0
+                if mode_kind == 0:
+                    out, crc, gfw = "under", 0x55, 0x3FF
+                elif mode_kind == 1:
+                    out = rng.choice(["under", "under", "lost"])
+                    crc, gfw = (None if out == "lost" else 0x55), 0x3FF
+                elif mode_kind == 2:
+                    out = rng.choice(["under", "stall_01", "stall_warm", "lost"])
+                    crc = 0x77 if out == "stall_01" else 0x55
+                    gfw = 0x01 if out == "stall_01" else (0x309 if out == "stall_warm" else 0x3FF)
+                elif mode_kind == 3:
+                    out = rng.choice(["under", "partial", "warm", "poison"])
+                    crc = 0x57 if out == "warm" else 0x55
+                    gfw = 0x3FF
+                    if sh.phase == "overlap_sweep" and out in ("partial", "warm"):
+                        ov_hot += 1
+                else:
+                    out = rng.choice(["under", "lost", "poison", "partial", "stall_01", "sent0"])
+                    crc, gfw = 0x55, (0x01 if out == "stall_01" else 0x3FF)
+                    if sh.phase == "overlap_sweep" and out in ("partial", "sent0"):
+                        ov_hot += 1
+                tr_s = {"n": 6000, "base_mv": 755, "trough_mv": sh.v_dip_mv - 45} if has_tr else None
+                pl.record(sh, out, crc_byte=crc, trace_summary=tr_s, is_first=False, sent0=(out == "sent0"), gfw=gfw)
+                if step == 35 and seed < 40:
+                    snap = pl.to_dict()
+                    pl = TH.TroughPlanner.from_dict(snap, min_v=min_v, max_v=406, has_trace=has_tr)
 
 if __name__ == "__main__":
     unittest.main()

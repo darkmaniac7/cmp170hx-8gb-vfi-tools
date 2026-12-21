@@ -478,13 +478,26 @@ def _parse_boot_file(boot_path: Path, boot_index: int) -> tuple[dict, list[dict]
             terminal = "poison_tip" if "poison" in ln.lower() else "tipped"
         elif ln.startswith("STOP: unresolved GFW stall") and terminal == "unknown":
             terminal = "stall_stop"
-        elif ln.startswith("STOPPED:") and terminal == "unknown":
-            terminal = "stopped"
-        elif "sequence exhausted, no hold" in ln and terminal == "unknown":
+        elif (
+            ln.startswith("STOP: per-boot safety budget")
+            or "sequence exhausted, no hold" in ln
+            or "SHOT CAP " in ln
+        ) and terminal == "unknown":
             terminal = "exhausted"
+        elif (
+            ln.startswith("STOPPED:")
+            or "RESULT: STOPPED" in ln
+            or "stop requested" in ln.lower()
+            or "user stop" in ln.lower()
+        ) and terminal == "unknown":
+            terminal = "stopped"
         elif ln.startswith("TEMP GATE FAILED") and terminal == "unknown":
             terminal = "temp_gate_timeout"
-        elif ln.startswith("PREFLIGHT FAILED") and terminal == "unknown":
+        elif (
+            ln.startswith("PREFLIGHT FAILED")
+            or "RESULT: NO DIP" in ln
+            or "RESULT: HOST GUARD" in ln
+        ) and terminal == "unknown":
             terminal = "preflight_failed"
 
     shots = [shot_by_step[s] for s in step_order]
@@ -557,6 +570,12 @@ def _load_plan_allowlist(log_dir: Path) -> dict:
         if cand not in seen_paths:
             seen_paths.add(cand)
             plan_candidates.append(cand)
+    _skip_tokens = ("win", "state", "telemetry", "receipt", "summary", "brief", "snap")
+    for cand in sorted(log_dir.glob("*.json")):
+        bn = cand.name.lower()
+        if cand not in seen_paths and not any(tok in bn for tok in _skip_tokens):
+            seen_paths.add(cand)
+            plan_candidates.append(cand)
 
     for p in plan_candidates:
         if not p.is_file():
@@ -570,9 +589,20 @@ def _load_plan_allowlist(log_dir: Path) -> dict:
         ad = doc.get("adaptive") if isinstance(doc.get("adaptive"), dict) else {}
         env = doc.get("env") if isinstance(doc.get("env"), dict) else {}
         raw_mode = ad.get("mode") or doc.get("phase")
-        if str(raw_mode or "").strip().lower() in _ALLOWED_MODES:
+        raw_mode_l = str(raw_mode or "").strip().lower()
+        phase_l = str(doc.get("phase") or "").strip().lower()
+        is_plan_doc = bool(
+            ad
+            or isinstance(doc.get("columns"), list)
+            or isinstance(doc.get("steps"), list)
+            or raw_mode_l in _ALLOWED_MODES
+            or phase_l in ("train", "init", "dwell", "readmap")
+        )
+        if not is_plan_doc:
+            continue
+        if raw_mode_l in _ALLOWED_MODES:
             out["mode"] = _enum(raw_mode, _ALLOWED_MODES)
-        elif str(doc.get("phase") or "").strip().lower() in ("train", "init", "dwell", "readmap") or isinstance(doc.get("columns"), list):
+        elif phase_l in ("train", "init", "dwell", "readmap") or isinstance(doc.get("columns"), list) or isinstance(doc.get("steps"), list):
             out["mode"] = "static"
         else:
             out["mode"] = "unknown"
@@ -608,6 +638,23 @@ def _load_plan_allowlist(log_dir: Path) -> dict:
         elif isinstance(ad.get("early_classify"), bool):
             out["early_classify"] = ad["early_classify"]
         break
+    if out["mode"] == "unknown":
+        st_p = log_dir / "adaptive-state.json"
+        if st_p.is_file():
+            try:
+                sdoc = json.loads(st_p.read_text(encoding="utf-8"))
+            except Exception:
+                sdoc = None
+            if isinstance(sdoc, dict):
+                sm = str(sdoc.get("mode") or "").strip().lower()
+                if sm in _ALLOWED_MODES and sm != "unknown":
+                    out["mode"] = sm
+                if out["min_v"] is None:
+                    out["min_v"] = _opt_int(sdoc.get("min_v"))
+                if out["max_v"] is None:
+                    out["max_v"] = _opt_int(sdoc.get("max_v"))
+                if out["allow_overlap"] is None and isinstance(sdoc.get("allow_overlap"), bool):
+                    out["allow_overlap"] = sdoc["allow_overlap"]
     return out
 
 
@@ -757,6 +804,9 @@ def build_hunt_telemetry_payload(
 
     boot_temp_by_idx = {b["boot"]: b.get("start_temp_raw") for b in boots}
     plan = _load_plan_allowlist(ld)
+    if plan["mode"] == "unknown" and all_shots and not (ld / "adaptive-state.json").is_file():
+        if not any(sh.get("phase") not in (None, "", "unknown") for sh in all_shots):
+            plan["mode"] = "static"
     win = _load_win_allowlist(ld)
     if win is None:
         for sh in reversed(all_shots):

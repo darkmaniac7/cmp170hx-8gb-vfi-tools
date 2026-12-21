@@ -60,7 +60,7 @@ def _make_sample_hunt_dir(base: Path) -> Path:
         "pico v: clk=400 MHz  nvvdd=0.7212 V  sample_ns=240.0  last reset: power-on  fw=lab-psr1-push3-debug",
         "START temp_raw=362 01:01:25",
         "boot pmbus (@r 25 <reg> <n>; words shown high byte first): 13=00 46=0000 7e=00 79=0000 88=1830 8b=007c 8d=016a",
-        "SHOT n=0 step=0 v=406 td=-60 np=1 pw=198 vr=650 fast=1 delay=117 gap=150 s1=-177 first=1 after_park=0 stall=0 tv=0 kind=under FUSECTRL=0xe0040000 GFW=0x00000301 DSOV=0x00000001 CRC=0x00000055 PLM=0xffffffff SENTINEL=0x00000001 | under",
+        "SHOT step=0 step=0 v=406 td=-60 np=1 pw=198 vr=650 fast=1 delay=117 gap=150 s1=-177 first=1 after_park=0 stall=0 tv=0 kind=under FUSECTRL=0xe0040000 GFW=0x00000301 DSOV=0x00000001 CRC=0x00000055 PLM=0xffffffff SENTINEL=0x00000001 | under",
         "TIMING n=0 step=0 kind=under fast_shot=1 early_closed=1 t_glitch_ms=41.00 t_vrm_ms=3.10 t_restore_ms=102.00 t_classify_ms=0.15 t_total_ms=146.25 shots_per_sec=6.84",
         "SHOT n=1 step=1 v=406 td=62 np=1 pw=198 vr=750 fast=0 delay=117 gap=150 s1=-55 first=0 after_park=0 stall=0 tv=0 kind=under FUSECTRL=0xe0040000 GFW=0x000003ff DSOV=0x00000001 CRC=0x00000055 PLM=0xffffffff SENTINEL=0x00000001 | under",
         "TIMING n=1 step=1 kind=under fast_shot=1 early_closed=0 t_glitch_ms=41.10 t_vrm_ms=3.05 t_restore_ms=103.00 t_classify_ms=42.10 t_total_ms=189.25 shots_per_sec=5.28",
@@ -534,6 +534,93 @@ class TestTelemetryScrubberAndTransport(unittest.TestCase):
             self.assertEqual(wo["regime"], "push3_overlap")
             self.assertEqual(wo["delay_us"], 117)
             self.assertEqual(wo["boot_temp_raw"], 406)
+
+
+class TestB124TelemetryClassification(unittest.TestCase):
+    """b124 telemetry mode/terminal classification stays strictly inside the live Worker allowlist."""
+
+    def test_b124_recovers_mode_from_adaptive_state_and_marks_manual_dwell_static(self):
+        worker_modes = {"trough", "turbo", "fast3d", "slow", "overlap", "static", "unknown"}
+        worker_results = {
+            "goldilocks_held", "poison_tip", "tipped", "stall_stop", "stopped",
+            "exhausted", "temp_gate_timeout", "preflight_failed", "empty", "unknown",
+        }
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            # 1. Adaptive run with adaptive-state.json but no hunt-plan-adaptive.json -> recovers mode="trough"
+            d_ad = root / "run-ad"
+            d_ad.mkdir()
+            (d_ad / "adaptive-state.json").write_text(json.dumps({
+                "mode": "trough", "min_v": 338, "max_v": 406, "allow_overlap": True,
+            }), encoding="utf-8")
+            (d_ad / "boot-01.out").write_text(
+                "pico: ok fw=lab-psr1-push3\n"
+                "SHOT step=0 v=388 td=60 np=1 pw=198 vr=750 fast=0 kind=under crc=0x55\n"
+                "STOP: per-boot safety budget already exhausted (10/10 on boot_id abc)\n",
+                encoding="utf-8",
+            )
+            p_ad = ct.build_hunt_telemetry_payload(d_ad, install_id="a" * 16)
+            self.assertEqual(p_ad["plan"]["mode"], "trough")
+            self.assertEqual(p_ad["plan"]["min_v"], 338)
+            self.assertEqual(p_ad["outcome"]["result"], "exhausted")
+            self.assertIn(p_ad["plan"]["mode"], worker_modes)
+            self.assertIn(p_ad["outcome"]["result"], worker_results)
+            ok_c, issues_c = ct.verify_payload_clean(p_ad)
+            self.assertTrue(ok_c, issues_c)
+
+            # 2. Manual dwell run with custom filename + operator stop -> mode="static", result="stopped"
+            d_st = root / "run-dwell"
+            d_st.mkdir()
+            # Unrelated JSON sorting alphabetically earlier must be ignored, not hide the real plan
+            (d_st / "aaa-notes.json").write_text(json.dumps({"hello": "world"}), encoding="utf-8")
+            (d_st / "my-dwell-350.json").write_text(json.dumps({
+                "phase": "dwell", "columns": [{"steps": [[350, -60, 1, 126, 750, 0, 110]]}],
+            }), encoding="utf-8")
+            (d_st / "boot-01.out").write_text(
+                "pico: ok fw=lab-psr1-push3\n"
+                "SHOT step=0 v=350 td=-60 np=1 pw=126 vr=750 fast=0 kind=under crc=0x55\n"
+                "RESULT: STOPPED by user (runner rc 130)\n",
+                encoding="utf-8",
+            )
+            p_st = ct.build_hunt_telemetry_payload(d_st, install_id="b" * 16)
+            self.assertEqual(p_st["plan"]["mode"], "static")
+            self.assertEqual(p_st["plan"]["min_v"], 350)
+            self.assertEqual(p_st["outcome"]["result"], "stopped")
+            self.assertIn(p_st["plan"]["mode"], worker_modes)
+            self.assertIn(p_st["outcome"]["result"], worker_results)
+            ok_s, issues_s = ct.verify_payload_clean(p_st)
+            self.assertTrue(ok_s, issues_s)
+
+            # 3. Direct bootrun with no plan JSON and non-adaptive shots + RESULT: NO DIP -> mode="static", result="preflight_failed"
+            d_np = root / "run-noplan"
+            d_np.mkdir()
+            (d_np / "boot-01.out").write_text(
+                "pico: ok fw=lab-psr1-push3\n"
+                "SHOT step=0 v=356 td=-58 np=1 pw=84 vr=750 fast=0 kind=under crc=0x55\n"
+                "RESULT: NO DIP detected (runner rc 6)\n",
+                encoding="utf-8",
+            )
+            p_np = ct.build_hunt_telemetry_payload(d_np, install_id="c" * 16)
+            self.assertEqual(p_np["plan"]["mode"], "static")
+            self.assertEqual(p_np["outcome"]["result"], "preflight_failed")
+            ok_n, issues_n = ct.verify_payload_clean(p_np)
+            self.assertTrue(ok_n, issues_n)
+
+            # 4. RESULT: CONTROLLER OFF occurs after a shot fired; must NOT be misclassified as preflight_failed
+            d_co = root / "run-ctrl-off"
+            d_co.mkdir()
+            (d_co / "boot-01.out").write_text(
+                "pico: ok fw=lab-psr1-push3\n"
+                "SHOT step=0 v=356 td=-58 np=1 pw=84 vr=750 fast=0 kind=under crc=0x55\n"
+                "RESULT: CONTROLLER OFF (runner rc 7)\n",
+                encoding="utf-8",
+            )
+            p_co = ct.build_hunt_telemetry_payload(d_co, install_id="d" * 16)
+            self.assertEqual(p_co["plan"]["mode"], "static")
+            self.assertEqual(p_co["outcome"]["result"], "unknown")
+            self.assertIn(p_co["outcome"]["result"], worker_results)
+            ok_co, issues_co = ct.verify_payload_clean(p_co)
+            self.assertTrue(ok_co, issues_co)
 
 if __name__ == "__main__":
     unittest.main()

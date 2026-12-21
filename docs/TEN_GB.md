@@ -24,6 +24,20 @@ adapted from `matstatman/gpcprobe` (see `tools/diag/gpcprobe/README.md`).
 - **Explicit mode flags:** `./cimp start --mode 10g [--state-dir <DIR>] [--summary]` or `./cimp start --mode 8g`.
 - **6-stage 10 GB TUI flow:** `[1:Intake] > [2:RIR Unlock] > [3:TPC & Plan] > [4:Burn OTP] > [5:A100 Flash] > [6:Verify & Diag]`. Every destructive operation suspends curses (deferring parent `SIGINT`/`SIGTERM`/`SIGHUP` so Ctrl-C never kills a child burner mid-row), takes the controller lock on remote benches, and invokes `cimp_10g.py` or `cimp_diag.py` under `python3 -I` on the live interactive TTY so hardware locks, host-global holds/in-progress markers/pending cold-verify gates, and exact typed confirmations are always enforced (never passing `--non-interactive-confirm`). Cold cycling (`[C]` and `cimp cycle`) refuses with `DO NOT COLD-BOOT` whenever a 10 GB hold or burn-in-progress marker is active; Stage 5 flash/InfoROM refuses while a hold or Pass-1 cold verify is owed.
 
+### Illustrated 6-Stage 10 GB TUI Walkthrough
+
+| Stage 1: Auto-Detect & 10 GB Intake (No Pico) | Stage 2: Software RIR DSOV Unlock (Row 0 Dry-Run) |
+|---|---|
+| ![Stage 1 Unified Auto-Detect and 10 GB Intake](walkthrough/img/11-unified-10g-diag/11-unified-10g-01-intake.png) | ![Stage 2 10 GB Software RIR Unlock](walkthrough/img/11-unified-10g-diag/11-unified-10g-02-rir-unlock.png) |
+
+| Stage 3: Strict-Order Pass 1 / Pass 2 Planner | Stage 3 `[M]`: Interactive 8x8 GPC / TPC Matrix |
+|---|---|
+| ![Stage 3 Strict-Order 10 GB Fuse Planner](walkthrough/img/11-unified-10g-diag/11-unified-10g-03-tpc-plan.png) | ![Stage 3 Interactive 8x8 GPC TPC Matrix Editor](walkthrough/img/11-unified-10g-diag/11-unified-10g-04-tpc-matrix.png) |
+
+| Stage 5: BDF-Pinned HPE A100-PCIE-40GB Flash & InfoROM | Stage 6: Post-Conversion Qualification (`cimp diag`) |
+|---|---|
+| ![Stage 5 HPE A100-PCIE-40GB VBIOS Flash and InfoROM](walkthrough/img/11-unified-10g-diag/11-unified-10g-05-a100-flash.png) | ![Stage 6 Post-Conversion Qualification Report](walkthrough/img/11-unified-10g-diag/11-unified-10g-06-verify-diag.png) |
+
 ## Post-Unlock Diagnostics (`cimp diag`, 8 GB & 10 GB)
 
 | Command | Purpose |
