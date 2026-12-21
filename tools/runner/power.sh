@@ -47,7 +47,18 @@ cycle_clock() {
 
 # power_cycle: returns 0 when the bench answers ssh again, 7 when it did not go down, 1 when it never came back.
 power_cycle() {
-  local power=${POWER:-wol} offwait=${OFFWAIT:-15} off i u
+  local power=${POWER:-wol} offwait=${OFFWAIT:-15} on_delay=${IPMI_ON_RETRY_DELAY:-2} on_delay_norm off i u on_ok on_try on_err
+  case "$on_delay" in
+    ''|*[!0-9]*) echo "power_cycle: invalid IPMI_ON_RETRY_DELAY=${on_delay}; defaulting to 2s" >&2; on_delay=2 ;;
+  esac
+  on_delay_norm="${on_delay#"${on_delay%%[!0]*}"}"
+  [ -z "$on_delay_norm" ] && on_delay_norm=0
+  if [ "${#on_delay_norm}" -gt 2 ] || [ "$on_delay_norm" -gt 60 ]; then
+    echo "power_cycle: IPMI_ON_RETRY_DELAY=${on_delay} exceeds 60s max; defaulting to 2s" >&2
+    on_delay=2
+  else
+    on_delay="$on_delay_norm"
+  fi
   echo "cycle ($power): clean shutdown $(date +%H:%M:%S)"
   cycle_clock request "${1:-launcher_default}"
   ssh -o ConnectTimeout=5 "$BENCH_SSH" 'sync; systemctl poweroff' >/dev/null 2>&1
@@ -56,9 +67,25 @@ power_cycle() {
     if [ $off != 1 ]; then echo "no clean off after 120 s: hard power off"; ipmi chassis power off >/dev/null; sleep 8
       ipmi chassis power status 2>/dev/null | grep -q "is off" || { echo "POWER STILL ON: stop"; return 7; }; fi
     echo "power off confirmed by BMC; waiting ${offwait}s"; sleep "$offwait"
-    if ipmi chassis power on >/dev/null; then
+    on_ok=0
+    for on_try in 1 2 3; do
+      on_err=$(ipmi chassis power on 2>&1 >/dev/null) || true
+      sleep "$on_delay"
+      if ipmi chassis power status 2>/dev/null | grep -q "is on"; then
+        on_ok=1
+        break
+      fi
+      if [ "$on_try" -lt 3 ]; then
+        echo "ipmi chassis power on attempt ${on_try}/3 not confirmed${on_err:+ ($on_err)}; retrying"
+      else
+        echo "ipmi chassis power on attempt ${on_try}/3 not confirmed${on_err:+ ($on_err)}"
+      fi
+    done
+    if [ "$on_ok" = 1 ]; then
       echo "power on $(date +%H:%M:%S)"
       cycle_clock power_on
+    else
+      echo "ipmi chassis power on not confirmed after 3 attempts; continuing to SSH wait"
     fi
   else
     off=0; for i in $(seq 1 40); do ping -c1 -W1 "$(bench_addr)" >/dev/null 2>&1 || { off=1; break; }; sleep 3; done

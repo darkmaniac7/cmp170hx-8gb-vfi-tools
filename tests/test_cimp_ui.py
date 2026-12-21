@@ -2,6 +2,12 @@
 MAC-pinned strict host-key discovery, and burn wrapper hardening."""
 from __future__ import annotations
 
+import os as _os_g, sys as _sys_g
+_tdir_g = _os_g.path.dirname(_os_g.path.abspath(__file__))
+if _tdir_g not in _sys_g.path:
+    _sys_g.path.insert(0, _tdir_g)
+import _hw_guard as _HW_GUARD  # noqa: E402
+_HW_GUARD.bootstrap_test_process(__file__)
 import argparse
 import errno
 import fcntl
@@ -4119,6 +4125,13 @@ class TestUxHbmAndStageGates(_EnvIsolatedTestCase):
             os.write(m1, b"q")
             self.assertEqual(p1.wait(timeout=10), 0)
         finally:
+            if p1.poll() is None:
+                p1.terminate()
+                try:
+                    p1.wait(timeout=3)
+                except subprocess.TimeoutExpired:
+                    p1.kill()
+                    p1.wait(timeout=3)
             os.close(m1)
         self.assertIn("Terminal too small (60x14)", out1.decode("utf-8", "replace"))
 
@@ -4153,6 +4166,13 @@ class TestUxHbmAndStageGates(_EnvIsolatedTestCase):
             os.write(m2, b"q")
             self.assertEqual(p2.wait(timeout=6), 0)
         finally:
+            if p2.poll() is None:
+                p2.terminate()
+                try:
+                    p2.wait(timeout=3)
+                except subprocess.TimeoutExpired:
+                    p2.kill()
+                    p2.wait(timeout=3)
             os.close(m2)
         txt = b"".join(chunks).decode("utf-8", "replace")
         self.assertIn("NEXT:", txt)

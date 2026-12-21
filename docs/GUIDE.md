@@ -163,13 +163,25 @@ Prepare the host before the first shot:
 2. **A glitch boot entry with no NVIDIA driver.** Bind `10de:20c2` to `pci-stub` (for example `options pci-stub
    ids=10de:20c2` in modprobe.d), blacklist `nvidia` and `nouveau` on that entry, and update the initramfs. A driver
    build that applies fuse overrides at probe time can write to a card whose DSOV reads 0. One member's driver stayed
-   loaded because a remote-desktop server held the GPU.
-3. **Boot with `pci=noaer`**, so AER recovery does not bus-reset the slot while the Pico resets the card many times.
+   loaded because a remote-desktop server held the GPU. If NVIDIA Container Toolkit is installed,
+   `nvidia-cdi-refresh.service` can also briefly load `nvidia.ko` (~20 ms) during boot and trip `bootrun.sh`'s
+   `HOST GUARD`. Add a marker word (for example `cmp_glitch_bench`, matching your configured `glitch_cmdline` value)
+   to the glitch GRUB entry's kernel command line, create `/etc/systemd/system/nvidia-cdi-refresh.service.d/glitch.conf`
+   containing `[Unit]` followed by `ConditionKernelCommandLine=!cmp_glitch_bench`, and run `systemctl daemon-reload`.
+3. **Boot with `iomem=relaxed` and `pci=noaer`.** `iomem=relaxed` relaxes `CONFIG_IO_STRICT_DEVMEM` so the BAR0
+   `mmap` succeeds, and `pci=noaer` keeps AER recovery from bus-resetting the slot while the Pico resets the card many
+   times. On AMD EPYC server boards where ACS Source Validation (`ACSCtl: SrcValid+`) turns shutdown after a Pico
+   `PEX_RST` into a data-fabric sync-flood warm reset (so clean shutdown never reaches BMC off), disable ACS Source
+   Validation on that one root port for the glitch boot only with `pci=noaer,config_acs=0@<root-port-BDF>` (requires a
+   kernel supporting `config_acs`; confirm `lspci -vv -s <root-port-BDF>` shows `ACSCtl: SrcValid-`, update the BDF if
+   the card moves slots, and remove the parameter after the campaign).
 4. **Memory decode on** for a cold card with no driver: `vfi_preflight.py --enable-decode`, or `setpci -s <bdf>
    COMMAND=0x0002`. That write is not a link retrain.
-5. **A venv with the patched host package** (section 1.6), **Node.js on the bench host** (required by `arm-check`
-   and `burn` cross-checks; also install Node.js on the controller host if you run `cimp plan` or `cimp burn check`
-   there), and ssh by key from the machine that runs `cimp`.
+5. **A venv with the patched host package** (section 1.6), **Node.js on both controller and bench** (required by
+   `cimp plan`, `cimp burn check`, `arm-check`, and `burn` cross-checks), and **root SSH on the bench** from the
+   machine that runs `cimp` (key-based login with `PermitRootLogin prohibit-password` in `/etc/ssh/sshd_config` is
+   recommended; install and test your SSH key first, and do not disable password login if you use CiMP's
+   `ssh_auth=password` mode).
 
 Intel root complexes retry a config read forever when a half-booted card answers with CRS: the lab's bench froze
 three times that way, each time on a config read right after handing the rail back. The tools park the card before
@@ -561,6 +573,12 @@ into the glitch entry, and read again with `tools/vfi_snap.py --rows`:
 | `lspci -vv` on the cold card | `LnkCap` 16 GT/s x16, `LnkCap2` 2.5 to 16 GT/s; XVE LnkCap (`0x88084`) `0x00456104` |
 
 Keep the new read private like the first one.
+
+- **First cold boot after burning `a100_devid` (`0x20B5`):** some boards initially enumerate the newly rebranded card
+  with `Region 0 [virtual]` in `lspci -vv` and `FUSECTRL 0xffffffff` on BAR0 readback. Only on the driverless glitch
+  boot entry, and only when no `cimp` or Pico session is holding the card, remove and rescan the PCI device
+  (`echo 1 > /sys/bus/pci/devices/<bdf>/remove && echo 1 > /sys/bus/pci/rescan`) to re-assign the BAR cleanly. If
+  `FUSECTRL` still reads `0xffffffff` after rescan, stop and do not flash or burn until BAR0 reads cleanly.
 
 ### 4.2 Under a driver: SMs and 80 GB
 

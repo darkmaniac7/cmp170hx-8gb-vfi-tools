@@ -7,6 +7,12 @@ Optional real-artifact checks activate only when caller passes environment varia
 """
 from __future__ import annotations
 
+import os as _os_g, sys as _sys_g
+_tdir_g = _os_g.path.dirname(_os_g.path.abspath(__file__))
+if _tdir_g not in _sys_g.path:
+    _sys_g.path.insert(0, _tdir_g)
+import _hw_guard as _HW_GUARD  # noqa: E402
+_HW_GUARD.bootstrap_test_process(__file__)
 import argparse
 import copy
 import glob
@@ -773,6 +779,22 @@ class TestRedAndColumnRefusals(unittest.TestCase):
             psha = fc.sha256_file(p_plan)
             ssha = fc.sha256_file(p_snap)
 
+            # Isolate lock path AND vb.take_lock (vfi_burn copies LOCK_PATH at import and binds it as default arg)
+            iso_lock = os.path.join(td, "vfi-burn.lock")
+            _orig_cl_lock = vb.cardlock.LOCK_PATH
+            _orig_vb_lock = vb.LOCK_PATH
+            _orig_take_lock = vb.take_lock
+            vb.cardlock.LOCK_PATH = iso_lock
+            vb.LOCK_PATH = iso_lock
+            vb.take_lock = lambda path=iso_lock: _orig_take_lock(iso_lock)
+            try:
+                return self._run_red_refusal_cases(td, p_snap, p_plan, psha, ssha)
+            finally:
+                vb.cardlock.LOCK_PATH = _orig_cl_lock
+                vb.LOCK_PATH = _orig_vb_lock
+                vb.take_lock = _orig_take_lock
+
+    def _run_red_refusal_cases(self, td, p_snap, p_plan, psha, ssha):
             # --yes MUST be refused for Red
             logs_yes = []
             rc_yes = vb.cmd_card(
@@ -1251,14 +1273,35 @@ class TestA100PreflightAndSoftwareAutomation(unittest.TestCase):
                 cwd=os.getcwd(), env=env, close_fds=True,
             )
             os.close(slave_fd)
+            def _wait_pty(needle: bytes, timeout: float = 8.0) -> bytes:
+                buf = b""
+                end = time.monotonic() + timeout
+                while time.monotonic() < end:
+                    if needle in buf:
+                        return buf
+                    rem = max(0.02, end - time.monotonic())
+                    if _sel.select([master_fd], [], [], min(0.1, rem))[0]:
+                        try:
+                            chunk = os.read(master_fd, 4096)
+                            if not chunk:
+                                break
+                            buf += chunk
+                        except OSError:
+                            break
+                return buf
+
             try:
-                time.sleep(0.35)
+                # Wait until _prompt_line has called curses.flushinp() and rendered TestPrompt
+                got_p1 = _wait_pty(b"TestPrompt")
+                self.assertIn(b"TestPrompt", got_p1)
                 # Send bracketed paste containing a newline (must NOT cancel or auto-submit)
                 os.write(master_fd, b"\x1b[200~GO 336\n\x1b[201~")
-                time.sleep(0.25)
+                got_paste = _wait_pty(b"GO 336")
+                self.assertIn(b"GO 336", got_paste)
                 # Manual Enter submits "GO 336"
                 os.write(master_fd, b"\r")
-                time.sleep(0.25)
+                got_p2 = _wait_pty(b"EscPrompt")
+                self.assertIn(b"EscPrompt", got_p2)
                 # Standalone ESC still cancels the second prompt
                 os.write(master_fd, b"\x1b")
                 deadline = time.monotonic() + 8.0
@@ -1270,6 +1313,16 @@ class TestA100PreflightAndSoftwareAutomation(unittest.TestCase):
                             break
                 proc.wait(timeout=3)
             finally:
+                if proc.poll() is None:
+                    proc.terminate()
+                    try:
+                        proc.wait(timeout=2)
+                    except Exception:
+                        proc.kill()
+                        try:
+                            proc.wait(timeout=2)
+                        except Exception:
+                            pass
                 try:
                     os.close(master_fd)
                 except OSError:
@@ -2005,6 +2058,30 @@ class TestRealArtifactsOptional(unittest.TestCase):
         self.assertTrue(oc_info["expected_patch_verified"])
         self.assertEqual(oc_info["clock_offset_limits_mhz"]["min"], -1000)
         self.assertEqual(oc_info["clock_offset_limits_mhz"]["max"], 1000)
+
+
+_ORIG_VB_OPEN = getattr(vb, "open", None)
+
+
+def _offline_vb_open(file, *args, **kwargs):
+    if isinstance(file, (str, bytes, os.PathLike)):
+        p_s = os.fsdecode(file)
+        if p_s.startswith("/sys/bus/pci/devices/") and p_s.endswith("/device"):
+            raise FileNotFoundError(p_s)
+    return open(file, *args, **kwargs)
+
+
+def setUpModule():
+    vb.open = _offline_vb_open
+
+
+def tearDownModule():
+    if _ORIG_VB_OPEN is None:
+        if hasattr(vb, "open"):
+            delattr(vb, "open")
+    else:
+        vb.open = _ORIG_VB_OPEN
+
 
 if __name__ == "__main__":
     unittest.main()

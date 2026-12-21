@@ -6,6 +6,12 @@ exclusion, burnstate idle checks, URL credential redaction, and TUI restart lock
 """
 from __future__ import annotations
 
+import os as _os_g, sys as _sys_g
+_tdir_g = _os_g.path.dirname(_os_g.path.abspath(__file__))
+if _tdir_g not in _sys_g.path:
+    _sys_g.path.insert(0, _tdir_g)
+import _hw_guard as _HW_GUARD  # noqa: E402
+_HW_GUARD.bootstrap_test_process(__file__)
 import fcntl
 import io
 import json
@@ -49,6 +55,11 @@ def _copy_frozen_core_files(dest_repo: Path) -> None:
 
 def _make_bare_and_clone(td: Path, *, with_frozen_core: bool = True) -> tuple[Path, Path, Path]:
     """Create a bare origin repo, an upstream writer clone, and a user clone on `main`."""
+    if _HW_GUARD.landlock_blocks_reparenting():
+        raise unittest.SkipTest(
+            "Landlock ABI 1 (kernels 5.13-5.18) denies every cross-directory rename or link, which git object "
+            "writes need; run the updater repo tests on kernel 5.19 or newer"
+        )
     bare = td / "origin.git"
     bare.mkdir()
     _git(bare, "init", "--bare", "-b", "main")

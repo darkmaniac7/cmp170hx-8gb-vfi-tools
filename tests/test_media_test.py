@@ -3,6 +3,12 @@
 bootrun NOCYCLE=auto probe, adaptive_shots stall/boot-budget guards, and goldilocks_hunt."""
 from __future__ import annotations
 
+import os as _os_g, sys as _sys_g
+_tdir_g = _os_g.path.dirname(_os_g.path.abspath(__file__))
+if _tdir_g not in _sys_g.path:
+    _sys_g.path.insert(0, _tdir_g)
+import _hw_guard as _HW_GUARD  # noqa: E402
+_HW_GUARD.bootstrap_test_process(__file__)
 import ast
 import base64
 import ctypes
@@ -384,7 +390,13 @@ class TestTempDriverWrapperExecution(unittest.TestCase):
         ]
         if die_stage_dir:
             cmd.extend([die_stage_dir, die_ref_sha, die_expect_id, sys.executable, die_tool_shas])
-        proc = subprocess.run(cmd, input=cm.TEMP_DRIVER_WRAPPER_SH, env=env, capture_output=True, text=True, timeout=30)
+        def _reset_sig():
+            signal.signal(signal.SIGINT, signal.SIG_DFL)
+            signal.signal(signal.SIGQUIT, signal.SIG_DFL)
+        proc = subprocess.run(
+            cmd, input=cm.TEMP_DRIVER_WRAPPER_SH, env=env, capture_output=True, text=True, timeout=30,
+            preexec_fn=_reset_sig,
+        )
         info = {
             "events": events_file.read_text(encoding="utf-8").splitlines(),
             "unbind_stub": (stub_drv / "unbind").read_text(encoding="utf-8").strip(),
@@ -411,6 +423,25 @@ class TestTempDriverWrapperExecution(unittest.TestCase):
             self.assertEqual(info["drivers_probe"], "0000:0c:00.0")
             rmmods = [e for e in info["events"] if e.startswith("rmmod ")]
             self.assertEqual(rmmods, ["rmmod nvidia_uvm", "rmmod nvidia"])
+            # The ECC helper module load goes through PATH (the fake modprobe), never an absolute path.
+            self.assertIn("modprobe ecc", info["events"])
+
+    def test_kernel_module_tools_are_called_by_name_so_tests_can_stub_them(self):
+        """An absolute /sbin/modprobe, /usr/sbin/rmmod or kmod path would bypass every PATH stub in the tests
+        and reach the host's real kernel module tools."""
+        import re
+        abs_kmod = re.compile(r"(?<![\w.-])/(?:usr/)?s?bin/(?:modprobe|insmod|rmmod|kmod)\b")
+        srcs = [
+            TOOLS / "cimp" / "cimp_media.py", TOOLS / "cimp" / "cimp_mem.py", TOOLS / "cimp" / "cimp_a100.py",
+            TOOLS / "mem" / "mem_runner.py", TOOLS / "ten_gb" / "rir.py", TOOLS / "ten_gb" / "bar0.py",
+        ]
+        hits = []
+        for src in srcs:
+            for n, line in enumerate(src.read_text(encoding="utf-8").splitlines(), 1):
+                if abs_kmod.search(line):
+                    hits.append("%s:%d: %s" % (src.relative_to(REPO), n, line.strip()))
+        self.assertEqual(hits, [])
+        self.assertIn("modprobe ecc 2>/dev/null || true", cm.TEMP_DRIVER_WRAPPER_SH)
 
     def test_wrapper_crashed_python_preflight_exits_nonzero_before_unbind_insmod(self):
         with tempfile.TemporaryDirectory() as td:

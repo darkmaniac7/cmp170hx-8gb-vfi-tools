@@ -2242,12 +2242,22 @@ def setup_host_package(exec_ctx: TargetExec, *, upstream_dir: str | None = None,
                 "D=$(mktemp -d /tmp/cimp-ga100vfi-install.XXXXXX)\n"
                 "trap 'rm -rf \"$D\"' EXIT\n"
                 "tar -xzf %s -C \"$D\"\n"
+                "if ! %s -c 'import importlib.util as u, sys; "
+                "sys.exit(0 if (u.find_spec(\"setuptools\") and "
+                "(u.find_spec(\"setuptools.command.bdist_wheel\") or u.find_spec(\"wheel\"))) else 1)' >/dev/null 2>&1; then\n"
+                "  %s -m pip install -q setuptools wheel "
+                "|| %s -m pip install -q --break-system-packages setuptools wheel "
+                "|| { echo 'CIMP_SETUPTOOLS_INSTALL_FAILED' >&2; exit 42; }\n"
+                "fi\n"
                 "%s -m pip install --no-build-isolation --no-deps --force-reinstall \"$D/host\" "
                 "|| %s -m pip install --break-system-packages --no-build-isolation --no-deps --force-reinstall \"$D/host\"\n"
-            ) % (shlex.quote(remote_tar), py_bin, py_bin)
-            p = exec_ctx.run_sh(install_sh, timeout=90.0)
+            ) % (shlex.quote(remote_tar), py_bin, py_bin, py_bin, py_bin, py_bin)
+            p = exec_ctx.run_sh(install_sh, timeout=180.0)
             if p.returncode != 0:
-                raise RuntimeError("pip install ga100vfi failed: %s" % (p.stderr or p.stdout).strip())
+                detail = (p.stderr or p.stdout).strip()
+                if p.returncode == 42 or "CIMP_SETUPTOOLS_INSTALL_FAILED" in detail:
+                    raise RuntimeError("pip install setuptools/wheel failed: %s" % detail)
+                raise RuntimeError("pip install ga100vfi failed: %s" % detail)
         finally:
             exec_ctx.run_sh("rm -f %s" % shlex.quote(remote_tar), timeout=10.0)
     post = probe_target(exec_ctx, skip_serial=True)

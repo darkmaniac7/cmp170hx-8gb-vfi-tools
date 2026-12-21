@@ -35,4 +35,29 @@ OFFWAIT=$((10#$_ow_trim))
 . "$HERE/power.sh"
 : "${BENCH_SSH:?set BENCH_SSH in $CONF}"
 echo "offwait=$OFFWAIT"
+if declare -F ssh_batch >/dev/null 2>&1; then
+_10g_hrc=0
+IFS= read -r -d '' _10g_hprobe <<'CIMP_10G_HOLD_EOF' || true
+if [ ! -e /var/lib/cimp ] && [ ! -L /var/lib/cimp ]; then exit 0; fi
+if [ "$(id -u)" -eq 0 ]; then
+  if [ -d /var/lib/cimp/holds ]; then [ -r /var/lib/cimp/holds ] || exit 44; set -- /var/lib/cimp/holds/*.json; { [ -e "$1" ] || [ -L "$1" ]; } && exit 42; fi
+  if [ -d /var/lib/cimp/in_progress ]; then [ -r /var/lib/cimp/in_progress ] || exit 44; set -- /var/lib/cimp/in_progress/*.json; { [ -e "$1" ] || [ -L "$1" ]; } && exit 43; fi
+  exit 0
+else
+  sudo -n true || exit 45
+  sudo -n sh -c 'if [ -d /var/lib/cimp/holds ]; then [ -r /var/lib/cimp/holds ] || exit 44; set -- /var/lib/cimp/holds/*.json; { [ -e "$1" ] || [ -L "$1" ]; } && exit 42; fi; if [ -d /var/lib/cimp/in_progress ]; then [ -r /var/lib/cimp/in_progress ] || exit 44; set -- /var/lib/cimp/in_progress/*.json; { [ -e "$1" ] || [ -L "$1" ]; } && exit 43; fi; exit 0'
+fi
+CIMP_10G_HOLD_EOF
+# shellcheck disable=SC2046
+timeout "${CIMP_HOLD_PROBE_TIMEOUT:-15}" ssh -o ConnectTimeout=5 $(ssh_batch) "$BENCH_SSH" "$_10g_hprobe" >/dev/null 2>&1 || _10g_hrc=$?
+case "$_10g_hrc" in
+  42|43|44|45)
+    echo "REFUSED: DO NOT COLD-BOOT! Active or unreadable 10 GB hold/in_progress state on bench (rc=$_10g_hrc): stop" >&2
+    exit 3
+    ;;
+  124|255)
+    # Timed out (124) or bench unreachable (255): proceed to power_cycle so a hung bench can still be recovered.
+    ;;
+esac
+fi
 power_cycle cycle_command

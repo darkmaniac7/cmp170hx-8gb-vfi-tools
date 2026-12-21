@@ -411,10 +411,27 @@ def _verify_disk_core_pin(
 
 
 def _cimp_config_root(cimp_mod=None) -> Path:
+    if cimp_mod is not None and hasattr(cimp_mod, "_config_root"):
+        return Path(os.path.abspath(cimp_mod._config_root()))
+    cfg = None
     if cimp_mod is not None and hasattr(cimp_mod, "config_path"):
-        return Path(os.path.dirname(os.path.abspath(cimp_mod.config_path())))
-    if os.environ.get("CIMP_CONFIG"):
-        return Path(os.path.dirname(os.path.abspath(os.path.expanduser(os.environ["CIMP_CONFIG"]))))
+        cfg = cimp_mod.config_path()
+    elif os.environ.get("CIMP_CONFIG"):
+        cfg = os.path.expanduser(os.environ["CIMP_CONFIG"])
+    if cfg:
+        try:
+            is_special = (os.path.realpath(cfg) == os.path.realpath(os.devnull)) or (
+                os.path.exists(cfg) and not os.path.isfile(cfg)
+            )
+        except OSError:
+            is_special = False
+        if is_special:
+            env_dir = os.environ.get("CIMP_CONFIG_DIR")
+            if env_dir:
+                return Path(os.path.abspath(os.path.expanduser(env_dir)))
+            xdg = os.environ.get("XDG_CONFIG_HOME") or os.path.join(os.path.expanduser("~"), ".config")
+            return Path(os.path.abspath(os.path.join(xdg, "cimp")))
+        return Path(os.path.dirname(os.path.abspath(cfg)))
     base = os.environ.get("XDG_CONFIG_HOME") or os.path.join(os.path.expanduser("~"), ".config")
     return Path(base) / "cimp"
 

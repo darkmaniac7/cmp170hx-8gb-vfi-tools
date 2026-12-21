@@ -176,8 +176,9 @@ FLOOR=331 TMIN=360 TCAP=300 PARK_EACH=1 REPEAT=1 LOSTRUN=1 CELLLOST=1 BAD0_FOLLO
    kernel's boot id goes into the log, so two runs can be told apart as two boots.
 3. **Plan checksum** (only when the card names `PLAN_FILES`): every file must hash on both sides, and the hash lines
    (with the file names) must match. A file missing on both sides is a failure, not a match (exit 4).
-4. **Copy** the runner, `park.py`, `preflight.py`, `vfi_snap.py` and `vfi_common.py` to `BENCH_DIR`
-   (`RUNNER TRANSFER FAILED`, exit 8). `RUNNER=<file>` copies another runner.
+4. **Copy** the runner, `park.py`, `preflight.py`, `vfi_snap.py`, and `vfi_common.py` to `BENCH_DIR` (burner staging places
+   `cardlock.py` and core burn scripts under `BENCH_DIR/burn-<pin8>/`; `cimp_a100.py` also includes a stdlib BAR0 fallback
+   when `cardlock.py` is not on `PYTHONPATH`) (`RUNNER TRANSFER FAILED`, exit 8). `RUNNER=<file>` copies another runner.
 5. **Host guard**: optional kernel command line word (`GLITCH_CMDLINE`), no `nvidia` or `nouveau` module, no kernel
    lockdown, exactly one `10de:20c2` card (or `CARD_BDF`, whose vendor and device are checked in sysfs before any
    config access) bound to `pci-stub` or nothing, the Pico's port present, memory decode on (only the decode bit is
@@ -220,6 +221,27 @@ Both stop on a held goldilocks or partial, on any stop line
 (controller off, no dip, mistimed, preflight, identity, checksum, temperature, transfer, park failure in `campaign.sh`,
 a Python error) and on any `bootrun.sh` exit other than 0 or 10. They print a summary per boot and keep every boot's
 full output in `LOGDIR` (default `logs/` next to the scripts).
+
+### Troubleshooting: AMD EPYC sync-flood warm reset on power-off
+
+On some AMD EPYC server boards with a BMC, shutting down the bench after any boot where the Pico pulsed `PEX_RST`
+can trigger a fatal PCI SERR / data-fabric sync flood and warm-reset the host instead of powering off, so the clean
+shutdown wait never observes `Chassis Power is off` (forcing `power_cycle` into a hard BMC power-off, or stopping with
+exit 7 if the BMC still reports power on). After `PEX_RST` the un-enumerated card answers `PME_Turn_Off` with
+`PME_TO_Ack` carrying requester ID `00:00.0`, which the root port rejects when ACS Source Validation
+(`ACSCtl: SrcValid+`) is active. On kernels that support `config_acs`, disable ACS Source Validation on that single
+root port for the glitch GRUB entry only:
+
+```text
+pci=noaer,config_acs=0@<root-port-BDF>
+```
+
+Confirm `lspci -vv -s <root-port-BDF>` reports `ACSCtl: SrcValid-`, update `<root-port-BDF>` if you move the card to
+another slot, and remove the parameter once the card is finished.
+
+In `POWER=ipmi` mode, `power_cycle` retries `ipmi chassis power on` up to 3 times if `chassis power status` does not
+confirm `is on` (sleeping `IPMI_ON_RETRY_DELAY` seconds between attempts, default `2`, non-negative integer up to `60`s
+max; values above `60` or invalid values fall back to `2`s).
 
 ## Tests
 

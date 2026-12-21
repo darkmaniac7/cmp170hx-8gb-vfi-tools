@@ -1,6 +1,12 @@
 """Offline unit tests for next-wave fast-shot engine, A/B speed bench, console wins, and Stage 4/6 TUI fixes."""
 from __future__ import annotations
 
+import os as _os_g, sys as _sys_g
+_tdir_g = _os_g.path.dirname(_os_g.path.abspath(__file__))
+if _tdir_g not in _sys_g.path:
+    _sys_g.path.insert(0, _tdir_g)
+import _hw_guard as _HW_GUARD  # noqa: E402
+_HW_GUARD.bootstrap_test_process(__file__)
 import argparse
 import io
 import json
@@ -1610,6 +1616,7 @@ class TestB279FastTraceAndSmartAutoTrace(unittest.TestCase):
                 "FAKE_TRACE_BASE": "756",
                 "VFI_BDF": "0000:05:00.0",
                 "VFI_PORT": "/dev/null",
+                "VFI_PICO_LOCK": str(sub / "vfi-pico.lock"),
                 "FLOOR": "338",
                 "ADAPT_STATE": str(sub / "state.json"),
                 "ADAPT_WIN": str(sub / "win.json"),

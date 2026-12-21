@@ -2,6 +2,12 @@
 """Offline test suite for CiMP v2 adaptive hunting, Stage 4 UX, and a100 verify-live."""
 from __future__ import annotations
 
+import os as _os_g, sys as _sys_g
+_tdir_g = _os_g.path.dirname(_os_g.path.abspath(__file__))
+if _tdir_g not in _sys_g.path:
+    _sys_g.path.insert(0, _tdir_g)
+import _hw_guard as _HW_GUARD  # noqa: E402
+_HW_GUARD.bootstrap_test_process(__file__)
 import json
 import os
 import random

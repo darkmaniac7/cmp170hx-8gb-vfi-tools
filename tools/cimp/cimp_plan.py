@@ -10,7 +10,8 @@ from __future__ import annotations
 
 import argparse
 import contextlib
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
+import errno
 import fcntl
 import getpass
 import glob
@@ -455,7 +456,12 @@ _KNOWN_BURNSTATE_KEYS = frozenset({
     "bench_endpoints", "bench_hka", "bench_host", "bench_id", "bench_key",
     "bench_mac", "bench_port", "burnstate_format", "card", "cycled_boot_id",
     "die_id_sha256", "fresh_cold_captures", "ipmi_host", "jump_host",
-    "last_suspect_ack_at", "last_verified_at", "last_verified_rc",
+    "last_burn_boot_id", "last_burn_card", "last_burn_by_card",
+    "prev_last_burn_boot_id", "prev_last_burn_card",
+    "last_suspect_ack_at", "last_verified_after_boot_id", "last_verified_at",
+    "last_verified_burn_boot_id", "last_verified_by_card", "last_verified_card",
+    "last_verified_sync_at", "legacy_unscoped_verified_at", "writer_stamp",
+    "last_verified_plan_sha256", "last_verified_rc",
     "last_verify_boot_id", "last_verify_card", "last_verify_detail",
     "last_verify_dsov", "last_verify_plan_sha256", "last_verify_rc",
     "last_media_ack_at", "last_verify_snapshot_sha256", "last_verify_ts",
@@ -520,6 +526,281 @@ def _preserve_unknown_keys(dst: dict, *sources: dict) -> dict:
                 dst[ks] = merged_dict
     return dst
 
+
+
+
+def _compute_writer_stamp(d: dict) -> dict:
+    """Snapshot the fields older builds rewrite so any foreign/older writer is detected on next read."""
+    return {
+        "v": 1,
+        "ts": str(d.get("ts") or "").strip(),
+        "armed_boot_id": str(d.get("armed_boot_id") or "").strip(),
+        "cycled_boot_id": str(d.get("cycled_boot_id") or "").strip(),
+        "last_verified_at": str(d.get("last_verified_at") or "").strip(),
+        "last_verified_rc": d.get("last_verified_rc"),
+        "card": str(d.get("card") or "").strip(),
+    }
+
+
+def _max_iso(cands) -> str:
+    best = ""
+    for c in cands:
+        s_val = str(c or "").strip()
+        if s_val and (not best or _ts_after(s_val, best)):
+            best = s_val
+    return best
+
+
+def _bump_iso_after(ts_now: str, floor_ts: str) -> str:
+    """Return an ISO-8601 UTC timestamp guaranteed strictly greater than floor_ts (immune to backward clock skew)."""
+    cur = str(ts_now or "").strip()
+    flr = str(floor_ts or "").strip()
+    if not flr:
+        return cur or _utc_now_iso()
+    if cur and _ts_after(cur, flr):
+        return cur
+    dt = _parse_utc_iso(flr)
+    if dt is not None:
+        try:
+            return (dt + timedelta(microseconds=1)).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+        except OverflowError:
+            return flr + "1"
+    return flr + "1"
+
+
+_RUNTIME_MERGED_TOKEN = os.urandom(16).hex()
+
+
+def _extract_card_binding_maps(src: dict) -> tuple[dict[str, dict], dict[str, dict], str]:
+    """Extract per-card last_burn and last_verified maps plus legacy unscoped verified watermark from a burnstate dict."""
+    lb_map: dict[str, dict] = {}
+    lv_map: dict[str, dict] = {}
+    unscoped_vat = ""
+    if not isinstance(src, dict):
+        return lb_map, lv_map, unscoped_vat
+
+    raw_lb = src.get("last_burn_by_card")
+    if isinstance(raw_lb, dict):
+        for k, v in raw_lb.items():
+            ck = str(k or "").strip()
+            if ck and isinstance(v, dict):
+                bid = str(v.get("boot_id") or "").strip()
+                if bid:
+                    ent = {
+                        "boot_id": bid,
+                        "plan_sha256": str(v.get("plan_sha256") or "").strip().lower(),
+                        "ts": str(v.get("ts") or "").strip(),
+                    }
+                    pbid = str(v.get("prev_boot_id") or "").strip()
+                    if pbid:
+                        ent["prev_boot_id"] = pbid
+                        ent["prev_plan_sha256"] = str(v.get("prev_plan_sha256") or "").strip().lower()
+                        ent["prev_ts"] = str(v.get("prev_ts") or "").strip()
+                    lb_map[ck] = ent
+
+    raw_lv = src.get("last_verified_by_card")
+    if isinstance(raw_lv, dict):
+        for k, v in raw_lv.items():
+            ck = str(k or "").strip()
+            if ck and isinstance(v, dict):
+                at = str(v.get("at") or "").strip()
+                vbb = str(v.get("burn_boot_id") or "").strip()
+                vps = str(v.get("plan_sha256") or "").strip().lower()
+                vab = str(v.get("after_boot_id") or "").strip()
+                if at or vbb or vps or vab:
+                    lv_map[ck] = {
+                        "at": at,
+                        "burn_boot_id": vbb,
+                        "plan_sha256": vps,
+                        "after_boot_id": vab,
+                    }
+
+    unscoped_vat = str(src.get("legacy_unscoped_verified_at") or "").strip()
+
+    # Fold legacy single-slot fields (including older builds that do not write per-card maps)
+    d_ts = str(src.get("ts") or "").strip()
+    d_reason = str(src.get("reason") or "").strip()
+    d_armed = str(src.get("armed_boot_id") or "").strip()
+    d_card = str(src.get("card") or "").strip()
+    d_psha = str(src.get("plan_sha256") or "").strip().lower()
+    if d_armed and d_armed not in _SENTINEL_ARMED and d_reason in ("", "burn"):
+        arm_c = d_card or str(src.get("last_burn_card") or "").strip()
+        if arm_c:
+            cur_e = lb_map.get(arm_c)
+            if cur_e is None or (d_ts >= str(cur_e.get("ts") or "")):
+                new_e = {"boot_id": d_armed, "plan_sha256": d_psha, "ts": d_ts}
+                if cur_e and cur_e.get("boot_id") == d_armed and cur_e.get("prev_boot_id"):
+                    new_e["prev_boot_id"] = cur_e["prev_boot_id"]
+                    new_e["prev_plan_sha256"] = cur_e.get("prev_plan_sha256", "")
+                    new_e["prev_ts"] = cur_e.get("prev_ts", "")
+                lb_map[arm_c] = new_e
+
+    top_lbb = str(src.get("last_burn_boot_id") or "").strip()
+    top_lbc = str(src.get("last_burn_card") or d_card or "").strip()
+    if top_lbb:
+        if top_lbc:
+            cur_e = lb_map.get(top_lbc)
+            if cur_e is None or (d_ts and d_ts > str(cur_e.get("ts") or "")):
+                new_e = {
+                    "boot_id": top_lbb,
+                    "plan_sha256": d_psha if d_reason != "burn-refused" else "",
+                    "ts": d_ts,
+                }
+                p_top = str(src.get("prev_last_burn_boot_id") or "").strip()
+                p_top_c = str(src.get("prev_last_burn_card") or "").strip()
+                if p_top and (not p_top_c or p_top_c == top_lbc):
+                    new_e["prev_boot_id"] = p_top
+                    new_e["prev_plan_sha256"] = ""
+                    new_e["prev_ts"] = ""
+                lb_map[top_lbc] = new_e
+
+    top_lvat = str(src.get("last_verified_at") or "").strip()
+    top_lvbb = str(src.get("last_verified_burn_boot_id") or "").strip()
+    top_lvps = str(src.get("last_verified_plan_sha256") or "").strip().lower()
+    top_lvab = str(src.get("last_verified_after_boot_id") or "").strip()
+    top_lvc = str(src.get("last_verified_card") or "").strip()
+    sync_at = str(src.get("last_verified_sync_at") or "").strip()
+    has_raw_lv = isinstance(raw_lv, dict) and bool(raw_lv)
+    has_raw_lb = isinstance(raw_lb, dict) and bool(raw_lb)
+
+    # Evaluate foreign-writer detection on raw on-disk dicts only; an in-memory dict returned by
+    # load_burnstate already ran this check across every raw source file and carries its merged maps/watermark.
+    already_evaluated = src.get("_maps_merged_from_disk") == _RUNTIME_MERGED_TOKEN
+    rebound_at = str(src.get("rebound_at") or "").strip()
+    has_rebound = bool(rebound_at or str(src.get("rebound_by_profile") or "").strip())
+
+    # Writer-stamp detection: older builds preserve unknown key "writer_stamp" verbatim while
+    # rewriting ts/armed_boot_id/cycled_boot_id/last_verified_at/last_verified_rc/card.
+    # Pre-stamp builds that wrote per-card maps, last_verified_sync_at, or an unstamped rebind
+    # without writer_stamp are also treated as foreign writes so mixed-version upgrades fail closed.
+    ws_stamp = src.get("writer_stamp")
+    foreign_write = False
+    if not already_evaluated:
+        if isinstance(ws_stamp, dict):
+            if ws_stamp != _compute_writer_stamp(src):
+                foreign_write = True
+        elif ws_stamp is not None:
+            foreign_write = True
+        elif has_raw_lv or has_raw_lb or bool(sync_at) or has_rebound:
+            foreign_write = True
+
+    if foreign_write:
+        cands = [
+            unscoped_vat,
+            top_lvat,
+            sync_at,
+            d_ts,
+            rebound_at,
+            str(ws_stamp.get("ts") or "").strip() if isinstance(ws_stamp, dict) else "",
+            str(ws_stamp.get("last_verified_at") or "").strip() if isinstance(ws_stamp, dict) else "",
+        ]
+        cands.extend(str(v.get("at") or "").strip() for v in lv_map.values())
+        best_wm = _max_iso(cands) or _utc_now_iso()
+        if _ts_after(best_wm, unscoped_vat):
+            unscoped_vat = best_wm
+    elif (not already_evaluated) and (top_lvat or top_lvbb or top_lvps or top_lvab):
+        # Fold single-slot last_verified_* into top_lvc ONLY when sync_at matches top_lvat (written
+        # together by this build) or on a pre-map legacy file with no raw last_verified_by_card and no sync_at.
+        synced_top = bool(top_lvc) and (
+            (bool(sync_at) and sync_at == top_lvat)
+            or (not has_raw_lv and not sync_at)
+        )
+        if synced_top:
+            cur_v = lv_map.get(top_lvc)
+            if cur_v is None or (top_lvat and top_lvat > str(cur_v.get("at") or "")):
+                lv_map[top_lvc] = {
+                    "at": top_lvat,
+                    "burn_boot_id": top_lvbb,
+                    "plan_sha256": top_lvps,
+                    "after_boot_id": top_lvab,
+                }
+        elif top_lvat:
+            matched_existing = any(str(v.get("at") or "") == top_lvat for v in lv_map.values())
+            if not matched_existing:
+                # Clock-skew-safe watermark: max(foreign last_verified_at, sync_at, existing map timestamps)
+                cands_u = [unscoped_vat, top_lvat, sync_at]
+                cands_u.extend(str(v.get("at") or "").strip() for v in lv_map.values())
+                best_u = _max_iso(cands_u)
+                if best_u and _ts_after(best_u, unscoped_vat):
+                    unscoped_vat = best_u
+
+    return lb_map, lv_map, unscoped_vat
+
+
+def _merge_card_binding_maps(dst: dict, *sources: dict) -> tuple[dict[str, dict], dict[str, dict]]:
+    """Merge per-card last_burn and last_verified maps from sources into dst, keeping newest per card."""
+    lb_all: dict[str, dict] = {}
+    lv_all: dict[str, dict] = {}
+    max_uvat = ""
+    for src in (sources if sources else (dst,)):
+        if not isinstance(src, dict):
+            continue
+        lb_m, lv_m, uvat = _extract_card_binding_maps(src)
+        for ck, ent in lb_m.items():
+            prev = lb_all.get(ck)
+            if prev is None:
+                lb_all[ck] = dict(ent)
+            else:
+                e_ts = str(ent.get("ts") or "")
+                p_ts = str(prev.get("ts") or "")
+                if e_ts > p_ts or (e_ts == p_ts and ent.get("boot_id") != prev.get("boot_id") and not prev.get("boot_id")):
+                    lb_all[ck] = dict(ent)
+                elif e_ts == p_ts and ent.get("boot_id") == prev.get("boot_id"):
+                    merged = dict(prev)
+                    if ent.get("plan_sha256") and not merged.get("plan_sha256"):
+                        merged["plan_sha256"] = ent["plan_sha256"]
+                    if ent.get("prev_boot_id") and not merged.get("prev_boot_id"):
+                        merged["prev_boot_id"] = ent["prev_boot_id"]
+                        merged["prev_plan_sha256"] = ent.get("prev_plan_sha256", "")
+                        merged["prev_ts"] = ent.get("prev_ts", "")
+                    lb_all[ck] = merged
+        for ck, ent in lv_m.items():
+            prev = lv_all.get(ck)
+            if prev is None:
+                lv_all[ck] = dict(ent)
+            else:
+                e_at = str(ent.get("at") or "")
+                p_at = str(prev.get("at") or "")
+                if e_at > p_at or (e_at == p_at and not prev.get("burn_boot_id") and ent.get("burn_boot_id")):
+                    lv_all[ck] = dict(ent)
+        if uvat and _ts_after(uvat, max_uvat):
+            max_uvat = uvat
+
+    if lb_all:
+        dst["last_burn_by_card"] = lb_all
+    else:
+        dst.pop("last_burn_by_card", None)
+    if lv_all:
+        dst["last_verified_by_card"] = lv_all
+    else:
+        dst.pop("last_verified_by_card", None)
+    if max_uvat:
+        dst["legacy_unscoped_verified_at"] = max_uvat
+    dst.pop("legacy_unscoped_burn_ts", None)
+    return lb_all, lv_all
+
+
+def _card_has_abandoned_or_retired_history(bs: dict, card_lbl: str, *, die_id: str = "") -> bool:
+    """Return True if bs carries retired/suspect/replan/acked burn history for card_lbl."""
+    if not isinstance(bs, dict):
+        return False
+    want_c = (card_lbl or "").strip()
+    want_d = (die_id or "").strip().lower()
+    for ent in _extract_retired_entries(bs):
+        ec = str(ent.get("card") or "").strip()
+        ed = str(ent.get("die_id_sha256") or "").strip().lower()
+        if (want_c and ec == want_c) or (want_d and ed and ed == want_d) or (not ec and not ed):
+            return True
+    for rp in _extract_replan_list(bs):
+        rc = str(rp.get("card") or "").strip()
+        rd = str(rp.get("die_id_sha256") or "").strip().lower()
+        if (want_c and rc == want_c) or (want_d and rd and rd == want_d) or (not rc and not rd):
+            return True
+    for sp_e in _extract_susp_list(bs):
+        sc_e = str(sp_e.get("card") or "").strip()
+        if (want_c and sc_e == want_c) or not sc_e:
+            return True
+    return False
 
 def _format_extended_state_refusal(detail: str = "") -> str:
     extra = (" (%s)" % detail.strip()) if (detail or "").strip() else ""
@@ -659,7 +940,7 @@ def _parse_utc_iso(ts: str) -> datetime | None:
         if dt.tzinfo is None:
             dt = dt.replace(tzinfo=timezone.utc)
         return dt.astimezone(timezone.utc)
-    except ValueError:
+    except (ValueError, OverflowError):
         return None
 
 
@@ -2254,6 +2535,55 @@ def _cached_live_macs_for_profile(cimp_mod, profile: str, ident: dict | None = N
     return []
 
 
+def cached_wire_macs_for_profile(cimp_mod, profile: str) -> list[str]:
+    """Return cached OS-set/cloned wire MACs last observed on this profile's bench (ARP discovery hint only, never identity)."""
+    cache = load_anchor_cache(cimp_mod, profile)
+    if cache.get("_corrupt"):
+        return []
+    ent = (cache.get("profiles") or {}).get(str(profile or "default"))
+    if not isinstance(ent, dict):
+        return []
+    out: list[str] = []
+    for raw in (ent.get("wire_macs") or ()):
+        if isinstance(raw, str):
+            m = _canon_mac(raw)
+            if m and m not in out:
+                out.append(m)
+    return out
+
+
+def cache_profile_wire_macs(cimp_mod, profile: str, wire_macs: list[str] | tuple[str, ...]) -> None:
+    """Update only this profile's cached wire_macs ARP-discovery hints in anchor-cache.json (never alters identity maps)."""
+    norm_wire = sorted({_canon_mac(m) for m in (wire_macs or ()) if isinstance(m, str) and _canon_mac(m)})
+    if not norm_wire:
+        return
+    try:
+        if cimp_mod.config_path() == os.devnull:
+            return
+    except Exception:
+        pass
+    p = anchor_cache_path(cimp_mod, profile)
+    cur = load_anchor_cache(cimp_mod, profile)
+    if cur.get("_corrupt"):
+        return
+    profs = dict(cur.get("profiles") or {})
+    pkey = str(profile or "default")
+    ent = dict(profs.get(pkey) or {}) if isinstance(profs.get(pkey), dict) else {}
+    if ent.get("wire_macs") == norm_wire:
+        return
+    ent["wire_macs"] = norm_wire
+    ent["wire_ts"] = _utc_now_iso()
+    profs[pkey] = ent
+    doc = {k: cur.get(k) or {} for k in ("profiles", "macs", "by_bench_id", "by_mac")}
+    doc["profiles"] = profs
+    if cur.get("bmc"):
+        doc["bmc"] = dict(cur["bmc"])
+    try:
+        _write_private_bytes(p, (json.dumps(doc, indent=2, sort_keys=True) + "\n").encode("utf-8"), mode=0o600)
+    except OSError:
+        pass
+
+
 def _anchor_cache_prior_ids(cache: dict, profile: str, live_macs: set[str], local_macs: set[str]) -> list[str]:
     """Return sorted unique prior bench_ids recorded in anchor-cache.json for this profile or physical NICs."""
     ids: set[str] = set()
@@ -2344,6 +2674,7 @@ def _check_anchor_cache_clone(cache: dict, bench_id: str, live_macs: set[str],
 def record_anchor_cache(cimp_mod, profile: str, bench_id: str = "", nic_macs: list[str] | None = None,
                         mac_set: list[str] | None = None, *, live_macs: list[str] | None = None,
                         anchor_macs: list[str] | None = None, usb_macs: list[str] | None = None,
+                        wire_macs: list[str] | None = None,
                         supersede: bool = False) -> str:
     """Atomically record physical live_macs, bench_id, anchor_macs and global by_bench_id/by_mac history (mode 0600).
 
@@ -2375,11 +2706,24 @@ def record_anchor_cache(cimp_mod, profile: str, bench_id: str = "", nic_macs: li
         "ts": stamp,
     }
     norm_usb = [m for m in _canon_mac_list(usb_macs) if m not in norm_live]
+    norm_wire = sorted({
+        _canon_mac(m) for m in (wire_macs or ())
+        if isinstance(m, str) and _canon_mac(m) and _canon_mac(m) not in norm_live
+    })
     profs = dict(cur.get("profiles") or {})
     macs_map = dict(cur.get("macs") or {})
     by_bid = dict(cur.get("by_bench_id") or {})
     by_mac = dict(cur.get("by_mac") or {})
-    profs[str(profile or "default")] = dict(rec, usb_macs=norm_usb) if norm_usb else rec
+    prof_rec = dict(rec)
+    if norm_usb:
+        prof_rec["usb_macs"] = norm_usb
+    if norm_wire:
+        prof_rec["wire_macs"] = norm_wire
+    else:
+        prev_prof = profs.get(str(profile or "default"))
+        if isinstance(prev_prof, dict) and prev_prof.get("wire_macs") and wire_macs is None:
+            prof_rec["wire_macs"] = list(prev_prof["wire_macs"])
+    profs[str(profile or "default")] = prof_rec
     if supersede and bid:
         for m, m_old in list(macs_map.items()):
             if (isinstance(m_old, dict) and _canon_bench_id(m_old.get("bench_id") or "") == bid
@@ -2444,14 +2788,16 @@ def read_bmc_lan_mac(eff: dict, env: dict | None = None, timeout: int = 20) -> t
         p = subprocess.run(cmd, env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=timeout)
     except (OSError, subprocess.TimeoutExpired) as e:
         return "", "ipmitool lan print failed (%s)" % e
-    if p.returncode != 0:
-        return "", "ipmitool lan print rc=%d" % p.returncode
     # BMC identity, not bench-NIC identity: a locally administered BMC LAN MAC is recordable; multicast never is.
+    # Parse stdout before rejecting rc != 0: ipmitool 1.8.19 on some BMCs (e.g. Supermicro H12SSL-NT)
+    # prints a valid MAC Address line and then exits rc=1 on unsupported trailing LAN parameters.
     macs = sorted({m for m in (_canon_mac(x) for x in _BMC_LAN_MAC_RE.findall(p.stdout or ""))
                    if m and not int(m[:2], 16) & 0x01})
-    if len(macs) != 1:
-        return "", "ipmitool lan print did not report exactly one BMC LAN MAC"
-    return macs[0], ""
+    if len(macs) == 1:
+        return macs[0], ""
+    if p.returncode != 0:
+        return "", "ipmitool lan print rc=%d" % p.returncode
+    return "", "ipmitool lan print did not report exactly one BMC LAN MAC"
 
 
 def _bmc_offline_exit(prof: str) -> str:
@@ -3459,18 +3805,49 @@ def append_burnstate_journal(cimp_mod, profile: str, event: dict) -> str:
     old = os.umask(0o077)
     try:
         os.makedirs(parent, mode=0o700, exist_ok=True)
-        flags = os.O_WRONLY | os.O_APPEND | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
+        flags = os.O_RDWR | os.O_APPEND | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
         fd = os.open(path, flags, 0o600)
         try:
-            os.fchmod(fd, 0o600)
-            view = memoryview(line)
-            written = 0
-            while written < len(view):
-                n = os.write(fd, view[written:])
-                if n <= 0:
-                    raise OSError("short write to burnstate journal")
-                written += n
-            os.fsync(fd)
+            _j_deadline = time.monotonic() + 5.0
+            while True:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    if time.monotonic() >= _j_deadline:
+                        raise TimeoutError("timed out after 5.0s waiting for burnstate journal lock on %s" % path)
+                    time.sleep(0.02)
+                except OSError as _fe:
+                    if _fe.errno in (errno.EAGAIN, errno.EWOULDBLOCK):
+                        if time.monotonic() >= _j_deadline:
+                            raise TimeoutError("timed out after 5.0s waiting for burnstate journal lock on %s" % path)
+                        time.sleep(0.02)
+                    elif _fe.errno == errno.EINTR:
+                        continue
+                    else:
+                        raise
+            try:
+                os.fchmod(fd, 0o600)
+                st_j = os.fstat(fd)
+                if st_j.st_size > 0:
+                    try:
+                        if os.pread(fd, 1, st_j.st_size - 1) != b"\n":
+                            line = b"\n" + line
+                    except OSError:
+                        pass
+                view = memoryview(line)
+                written = 0
+                while written < len(view):
+                    n = os.write(fd, view[written:])
+                    if n <= 0:
+                        raise OSError("short write to burnstate journal")
+                    written += n
+                os.fsync(fd)
+            finally:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+                except OSError:
+                    pass
         finally:
             os.close(fd)
         _fsync_dir(parent)
@@ -3480,7 +3857,7 @@ def append_burnstate_journal(cimp_mod, profile: str, event: dict) -> str:
 
 
 def _strip_runtime_keys(data: dict) -> dict:
-    return {k: v for k, v in data.items() if not str(k).startswith("_")}
+    return {k: v for k, v in data.items() if not str(k).startswith("_") and k != "writer_stamp"}
 
 
 def _apply_current_identity(out: dict, profile: str, ident: dict, *,
@@ -3548,6 +3925,7 @@ def _write_burnstate_synced(cimp_mod, profile: str, data: dict, card_label: str 
     _set_media_owed_list(out, out_mf)
     _set_partial_pending_list(out, out_pp)
     _apply_current_identity(out, profile, ident, live_macs=eff_live)
+    out["writer_stamp"] = _compute_writer_stamp(out)
 
     primary = burnstate_path(cimp_mod, profile, card_label)
     shared_targets, _conflicts, _cfiles = _bench_shared_paths(
@@ -4385,6 +4763,12 @@ def load_burnstate(cimp_mod, profile: str, card_label: str = "", cfg: dict | Non
 
     for _el, _p, d in parsed:
         _preserve_unknown_keys(base, d)
+    if parsed:
+        for _el, _p, _d in parsed:
+            if isinstance(_d, dict):
+                _d.pop("_maps_merged_from_disk", None)
+        _merge_card_binding_maps(base, *[d for _el, _p, d in parsed])
+        base["_maps_merged_from_disk"] = _RUNTIME_MERGED_TOKEN
 
     _set_vr_list(base, merged_vrs)
     _set_susp_list(base, merged_susps)
@@ -4690,7 +5074,43 @@ def rebind_bench_identity(cimp_mod, profile: str, typed_token: str,
         _set_fresh_captures(data, merged_caps)
         _set_media_owed_list(data, merged_mf)
         _set_partial_pending_list(data, merged_partial)
+
+        # Preserve per-card last_burn / last_verified maps, foreign-write watermark, and newest top-level
+        # verification/burn metadata across rebind so Stage 7 [D] evidence and mixed-version detection survive.
+        best_lv_src: dict | None = None
+        best_lv_at = ""
+        best_lb_src: dict | None = None
+        best_lb_ts = ""
+        for _rp, d in parsed_dicts:
+            d_lvat = str(d.get("last_verified_at") or "").strip()
+            if d_lvat and (best_lv_src is None or _ts_after(d_lvat, best_lv_at)):
+                best_lv_src = d
+                best_lv_at = d_lvat
+            elif best_lv_src is None and any(d.get(k) for k in ("last_verified_burn_boot_id", "last_verified_plan_sha256", "last_verified_after_boot_id", "last_verified_card")):
+                best_lv_src = d
+            d_lbb = str(d.get("last_burn_boot_id") or "").strip()
+            d_ts_b = str(d.get("ts") or "").strip()
+            if d_lbb and (best_lb_src is None or _ts_after(d_ts_b, best_lb_ts)):
+                best_lb_src = d
+                best_lb_ts = d_ts_b
+        if best_lv_src is not None:
+            for lk in (
+                "last_verified_at", "last_verified_sync_at", "last_verified_rc",
+                "last_verified_card", "last_verified_burn_boot_id",
+                "last_verified_plan_sha256", "last_verified_after_boot_id",
+            ):
+                if lk in best_lv_src and best_lv_src[lk] not in (None, ""):
+                    data[lk] = best_lv_src[lk]
+        if best_lb_src is not None:
+            for bk in ("last_burn_boot_id", "last_burn_card", "prev_last_burn_boot_id", "prev_last_burn_card"):
+                if bk in best_lb_src and best_lb_src[bk] not in (None, ""):
+                    data[bk] = best_lb_src[bk]
+        for _rp, _d in parsed_dicts:
+            if isinstance(_d, dict):
+                _d.pop("_maps_merged_from_disk", None)
+        merged_lb, merged_lv = _merge_card_binding_maps(data, *(d for _rp, d in parsed_dicts))
         _apply_current_identity(data, prof, ident, live_macs=eff_live)
+        data["writer_stamp"] = _compute_writer_stamp(data)
 
         cur_shared: list[str] = []
         if bdir:
@@ -4709,7 +5129,9 @@ def rebind_bench_identity(cimp_mod, profile: str, typed_token: str,
             data["armed_boot_id"] or data["cycled_boot_id"] or merged_vrs or merged_susps
             or merged_replans or merged_acked or merged_ret_plans or merged_ret_raws
             or merged_ret_canons or merged_ret_entries or merged_caps or merged_mf
-            or merged_partial or _record_has_extended_state(data)
+            or merged_partial or merged_lb or merged_lv
+            or data.get("legacy_unscoped_verified_at")
+            or _record_has_extended_state(data)
         )
         jpath = append_burnstate_journal(cimp_mod, prof, {
             "event": "rebind_bench_identity",
@@ -4864,6 +5286,34 @@ def mark_boot_armed(cimp_mod, profile: str, card_label: str, boot_id: str, reaso
         }
         if prev_ok:
             _preserve_unknown_keys(data, prev)
+            _merge_card_binding_maps(data, prev)
+            for _lvk in (
+                "last_burn_boot_id", "last_burn_card", "prev_last_burn_boot_id", "prev_last_burn_card",
+                "last_verified_at",
+            ):
+                if prev.get(_lvk) not in (None, ""):
+                    data[_lvk] = prev[_lvk]
+            _prev_has_lv = isinstance(prev.get("last_verified_by_card"), dict) and bool(prev.get("last_verified_by_card"))
+            _prev_sync = str(prev.get("last_verified_sync_at") or "").strip()
+            _prev_lvat = str(prev.get("last_verified_at") or "").strip()
+            _prev_lv_synced = (bool(_prev_sync) and _prev_sync == _prev_lvat) or (not _prev_has_lv and not _prev_sync)
+            if _prev_lv_synced:
+                for _lvk in (
+                    "last_verified_burn_boot_id", "last_verified_plan_sha256",
+                    "last_verified_card", "last_verified_after_boot_id",
+                ):
+                    if prev.get(_lvk) not in (None, ""):
+                        data[_lvk] = prev[_lvk]
+                if _prev_sync:
+                    data["last_verified_sync_at"] = _prev_sync
+                else:
+                    data.pop("last_verified_sync_at", None)
+            else:
+                for _lvk in (
+                    "last_verified_burn_boot_id", "last_verified_plan_sha256",
+                    "last_verified_card", "last_verified_after_boot_id", "last_verified_sync_at",
+                ):
+                    data.pop(_lvk, None)
         if psha:
             data["plan_sha256"] = psha
         if ssha:
@@ -4878,6 +5328,35 @@ def mark_boot_armed(cimp_mod, profile: str, card_label: str, boot_id: str, reaso
             data["die_id_sha256"] = die_sha
         want_pending = (reason == "burn") if set_verify_pending is None else bool(set_verify_pending)
         if want_pending:
+            _arm_c = str(card_label or "").strip()
+            _prev_lbb = str(prev.get("last_burn_boot_id") or "").strip() if prev_ok else ""
+            _prev_lbc = str(prev.get("last_burn_card") or prev.get("card") or "").strip() if prev_ok else ""
+            if _prev_lbb and _prev_lbb != bid:
+                data["prev_last_burn_boot_id"] = _prev_lbb
+                if _prev_lbc:
+                    data["prev_last_burn_card"] = _prev_lbc
+                else:
+                    data.pop("prev_last_burn_card", None)
+            elif not _prev_lbb:
+                data.pop("prev_last_burn_boot_id", None)
+                data.pop("prev_last_burn_card", None)
+            data["last_burn_boot_id"] = bid
+            data["last_burn_card"] = _arm_c
+            if _arm_c:
+                _lb_m = dict(data.get("last_burn_by_card") or {})
+                _old_ce = _lb_m.get(_arm_c) if isinstance(_lb_m.get(_arm_c), dict) else {}
+                _new_ce: dict[str, str] = {"boot_id": bid, "plan_sha256": psha, "ts": stamp}
+                _old_cbid = str(_old_ce.get("boot_id") or "").strip()
+                if _old_cbid and _old_cbid != bid:
+                    _new_ce["prev_boot_id"] = _old_cbid
+                    _new_ce["prev_plan_sha256"] = str(_old_ce.get("plan_sha256") or "").strip().lower()
+                    _new_ce["prev_ts"] = str(_old_ce.get("ts") or "").strip()
+                elif _old_cbid == bid and _old_ce.get("prev_boot_id"):
+                    _new_ce["prev_boot_id"] = str(_old_ce.get("prev_boot_id") or "").strip()
+                    _new_ce["prev_plan_sha256"] = str(_old_ce.get("prev_plan_sha256") or "").strip().lower()
+                    _new_ce["prev_ts"] = str(_old_ce.get("prev_ts") or "").strip()
+                _lb_m[_arm_c] = _new_ce
+                data["last_burn_by_card"] = _lb_m
             new_vr = {
                 "rc": "pending",
                 "burn_boot_id": bid,
@@ -4955,6 +5434,52 @@ def clear_pending_verify_on_clean_refusal(cimp_mod, profile: str, card_label: st
         _set_vr_list(data, kept)
         if (data.get("reason") or "").strip() in ("", "burn"):
             data["reason"] = "burn-refused"
+        _merge_card_binding_maps(data, bs)
+        _ref_c = str(card_label or data.get("card") or "").strip()
+        _lb_m = dict(data.get("last_burn_by_card") or {})
+        _lv_m = dict(data.get("last_verified_by_card") or {})
+        if _ref_c and isinstance(_lb_m.get(_ref_c), dict) and str(_lb_m[_ref_c].get("boot_id") or "").strip() == bid:
+            _ce = dict(_lb_m[_ref_c])
+            _p_bid = str(_ce.get("prev_boot_id") or "").strip()
+            if _p_bid:
+                _lb_m[_ref_c] = {
+                    "boot_id": _p_bid,
+                    "plan_sha256": str(_ce.get("prev_plan_sha256") or "").strip().lower(),
+                    "ts": str(_ce.get("prev_ts") or "").strip(),
+                }
+            else:
+                _lv_ce = _lv_m.get(_ref_c) if isinstance(_lv_m.get(_ref_c), dict) else {}
+                _lv_cbid = str(_lv_ce.get("burn_boot_id") or "").strip()
+                if _lv_cbid and _lv_cbid != bid and not _card_has_abandoned_or_retired_history(data, _ref_c):
+                    _lb_m[_ref_c] = {
+                        "boot_id": _lv_cbid,
+                        "plan_sha256": str(_lv_ce.get("plan_sha256") or "").strip().lower(),
+                        "ts": str(_lv_ce.get("at") or "").strip(),
+                    }
+                else:
+                    _lb_m.pop(_ref_c, None)
+            if _lb_m:
+                data["last_burn_by_card"] = _lb_m
+            else:
+                data.pop("last_burn_by_card", None)
+        if str(data.get("last_burn_boot_id") or "").strip() == bid:
+            _rest_lbb = str(data.pop("prev_last_burn_boot_id", "") or "").strip()
+            _rest_lbc = str(data.pop("prev_last_burn_card", "") or "").strip()
+            if not _rest_lbb:
+                _lv_bb = str(data.get("last_verified_burn_boot_id") or "").strip()
+                _lv_c_top = str(data.get("last_verified_card") or "").strip()
+                if _lv_bb and _lv_bb != bid and not _card_has_abandoned_or_retired_history(data, _lv_c_top or _ref_c):
+                    _rest_lbb = _lv_bb
+                    _rest_lbc = _lv_c_top
+            if _rest_lbb:
+                data["last_burn_boot_id"] = _rest_lbb
+                if _rest_lbc:
+                    data["last_burn_card"] = _rest_lbc
+                else:
+                    data.pop("last_burn_card", None)
+            else:
+                data.pop("last_burn_boot_id", None)
+                data.pop("last_burn_card", None)
         _write_burnstate_synced(cimp_mod, profile, data, card_label=card_label, cfg=cfg, live_macs=eff_live)
         return True
 
@@ -5175,6 +5700,17 @@ def record_burn_outcome(cimp_mod, profile: str, card_label: str, burn_boot_id: s
         data = _strip_runtime_keys(bs)
         if not (data.get("armed_boot_id") or "").strip():
             data["armed_boot_id"] = bid
+        _merge_card_binding_maps(data, bs)
+        if bid and burn_rc_requires_verify(rc_i):
+            _rbo_c = str(card_label or data.get("card") or "").strip()
+            data["last_burn_boot_id"] = bid
+            data["last_burn_card"] = _rbo_c
+            data.pop("prev_last_burn_boot_id", None)
+            data.pop("prev_last_burn_card", None)
+            if _rbo_c:
+                _lb_m = dict(data.get("last_burn_by_card") or {})
+                _lb_m[_rbo_c] = {"boot_id": bid, "plan_sha256": psha, "ts": stamp}
+                data["last_burn_by_card"] = _lb_m
         if not data.get("card"):
             data["card"] = card_label or "default"
         data.setdefault("cycled_boot_id", "")
@@ -5450,15 +5986,82 @@ def clear_verify_required(cimp_mod, profile: str, card_label: str, verify_rc: in
 
         vr_list = _extract_vr_list(bs)
         if not vr_list:
-            if rc_i in (7, 8) and after_bid:
-                data_mf = _strip_runtime_keys(bs) if bs else {"armed_boot_id": "", "cycled_boot_id": after_bid}
-                if not (data_mf.get("armed_boot_id") or "").strip() and not (data_mf.get("cycled_boot_id") or "").strip():
-                    data_mf["cycled_boot_id"] = after_bid
-                mf_next = _union_media_owed_lists(_extract_media_owed_list(bs), [_build_mf_entry(None)])
-                _set_media_owed_list(data_mf, mf_next)
-                data_mf["last_verified_rc"] = rc_i
-                data_mf["last_verified_at"] = stamp
-                _write_burnstate_synced(cimp_mod, profile, data_mf, card_label=card_label, cfg=cfg, live_macs=eff_live)
+            if rc_i in (0, 6, 7, 8) and after_bid:
+                need_write_nv = (rc_i in (7, 8))
+                _bs_nv = _strip_runtime_keys(bs) if bs else {"armed_boot_id": "", "cycled_boot_id": after_bid}
+                _merge_card_binding_maps(_bs_nv, bs or {})
+                _lv_nv = dict(_bs_nv.get("last_verified_by_card") or {})
+                _lb_nv = dict(_bs_nv.get("last_burn_by_card") or {})
+                _prev_lv_c0 = _lv_nv.get(want_card) if (want_card and isinstance(_lv_nv.get(want_card), dict)) else {}
+                _prev_lb_c0 = _lb_nv.get(want_card) if (want_card and isinstance(_lb_nv.get(want_card), dict)) else {}
+                _prev_lb_bid0 = str(_prev_lb_c0.get("boot_id") or "").strip()
+                _prev_lv_bid0 = str(_prev_lv_c0.get("burn_boot_id") or "").strip()
+                _own_abandoned_burn = bool(
+                    _prev_lb_bid0
+                    and any(
+                        str(re_e.get("burn_boot_id") or re_e.get("abandoned_burn_boot_id") or "").strip() == _prev_lb_bid0
+                        for re_e in _extract_retired_entries(bs or {})
+                    )
+                )
+                _own_unverified_burn = _own_abandoned_burn or bool(
+                    _prev_lb_bid0 and _prev_lv_bid0 and _prev_lb_bid0 != _prev_lv_bid0
+                )
+                _prev_lv_at0 = str(_prev_lv_c0.get("at") or "").strip()
+                _uvat_nv = str(_bs_nv.get("legacy_unscoped_verified_at") or "").strip()
+                if (
+                    want_card
+                    and rc_i in (0, 6)
+                    and not _own_unverified_burn
+                    and (
+                        want_card not in _lv_nv
+                        or (_prev_lb_bid0 and not _prev_lv_bid0)
+                        or not str(_prev_lv_c0.get("after_boot_id") or "").strip()
+                        or (_uvat_nv and (not _prev_lv_at0 or not _ts_after(_prev_lv_at0, _uvat_nv)))
+                    )
+                ):
+                    need_write_nv = True
+                if need_write_nv:
+                    data_mf = _bs_nv
+                    _nv_floor_cands = [_uvat_nv]
+                    if want_card:
+                        if isinstance(_prev_lv_c0, dict):
+                            _nv_floor_cands.append(_prev_lv_c0.get("at"))
+                    else:
+                        _nv_floor_cands.append(data_mf.get("last_verified_at"))
+                        _nv_floor_cands.extend(v.get("at") for v in _lv_nv.values() if isinstance(v, dict))
+                    _floor_nv = _max_iso(_nv_floor_cands)
+                    stamp_nv = _bump_iso_after(stamp, _floor_nv)
+                    if not (data_mf.get("armed_boot_id") or "").strip() and not (data_mf.get("cycled_boot_id") or "").strip():
+                        data_mf["cycled_boot_id"] = after_bid
+                    if rc_i in (7, 8):
+                        mf_next = _union_media_owed_lists(_extract_media_owed_list(bs), [_build_mf_entry(None)])
+                        _set_media_owed_list(data_mf, mf_next)
+                    data_mf["last_verified_rc"] = rc_i
+                    data_mf["last_verified_at"] = stamp_nv
+                    data_mf["last_verified_sync_at"] = stamp_nv
+                    data_mf["last_verified_after_boot_id"] = after_bid
+                    if want_card:
+                        _prev_lv_c = _prev_lv_c0
+                        _prev_lb_c = _prev_lb_c0
+                        _nv_bbid = str(_prev_lv_c.get("burn_boot_id") or _prev_lb_c.get("boot_id") or "").strip()
+                        _nv_psha = got_psha or str(_prev_lv_c.get("plan_sha256") or _prev_lb_c.get("plan_sha256") or "").strip().lower()
+                        data_mf["last_verified_card"] = want_card
+                        if _nv_bbid:
+                            data_mf["last_verified_burn_boot_id"] = _nv_bbid
+                        else:
+                            data_mf.pop("last_verified_burn_boot_id", None)
+                        if _nv_psha:
+                            data_mf["last_verified_plan_sha256"] = _nv_psha
+                        else:
+                            data_mf.pop("last_verified_plan_sha256", None)
+                        _lv_nv[want_card] = {
+                            "at": stamp_nv,
+                            "burn_boot_id": _nv_bbid,
+                            "plan_sha256": _nv_psha,
+                            "after_boot_id": after_bid,
+                        }
+                        data_mf["last_verified_by_card"] = _lv_nv
+                    _write_burnstate_synced(cimp_mod, profile, data_mf, card_label=card_label, cfg=cfg, live_macs=eff_live)
             return True
         if rc_i not in (0, 6, 7, 8):
             return False
@@ -5537,8 +6140,47 @@ def clear_verify_required(cimp_mod, profile: str, card_label: str, verify_rc: in
             _set_replan_list(data, kept_replans)
         if not (data.get("armed_boot_id") or "").strip() and not (data.get("cycled_boot_id") or "").strip():
             data["cycled_boot_id"] = after_bid
+        _merge_card_binding_maps(data, bs)
+        _ver_bbid = str(vr.get("burn_boot_id") or "").strip()
+        _ver_card = str(vr.get("card") or want_card or "").strip()
+        _lv_cur_m = data.get("last_verified_by_card") or {}
+        _ver_floor_cands = [data.get("legacy_unscoped_verified_at")]
+        if _ver_card:
+            if isinstance(_lv_cur_m, dict) and isinstance(_lv_cur_m.get(_ver_card), dict):
+                _ver_floor_cands.append(_lv_cur_m[_ver_card].get("at"))
+        else:
+            _ver_floor_cands.append(data.get("last_verified_at"))
+            if isinstance(_lv_cur_m, dict):
+                _ver_floor_cands.extend(v.get("at") for v in _lv_cur_m.values() if isinstance(v, dict))
+        _floor_ver = _max_iso(_ver_floor_cands)
+        stamp = _bump_iso_after(stamp, _floor_ver)
+        _ver_psha = (got_psha or str(vr.get("plan_sha256") or "")).strip().lower()
         data["last_verified_rc"] = rc_i
         data["last_verified_at"] = stamp
+        data["last_verified_sync_at"] = stamp
+        data["last_verified_burn_boot_id"] = _ver_bbid
+        data["last_verified_plan_sha256"] = _ver_psha
+        data["last_verified_card"] = _ver_card
+        data["last_verified_after_boot_id"] = after_bid
+        if _ver_bbid:
+            data["last_burn_boot_id"] = _ver_bbid
+            if _ver_card:
+                data["last_burn_card"] = _ver_card
+            data.pop("prev_last_burn_boot_id", None)
+            data.pop("prev_last_burn_card", None)
+        if _ver_card:
+            _lv_m = dict(data.get("last_verified_by_card") or {})
+            _lv_m[_ver_card] = {
+                "at": stamp,
+                "burn_boot_id": _ver_bbid,
+                "plan_sha256": _ver_psha,
+                "after_boot_id": after_bid,
+            }
+            data["last_verified_by_card"] = _lv_m
+            if _ver_bbid:
+                _lb_m = dict(data.get("last_burn_by_card") or {})
+                _lb_m[_ver_card] = {"boot_id": _ver_bbid, "plan_sha256": _ver_psha, "ts": stamp}
+                data["last_burn_by_card"] = _lb_m
         _write_burnstate_synced(cimp_mod, profile, data, card_label=card_label, cfg=cfg, live_macs=eff_live)
         return True
 
@@ -6448,6 +7090,17 @@ def abandon_verify_required(cimp_mod, profile: str, card_label: str, typed_token
             "last_verify_plan_sha256", "last_verify_snapshot_sha256",
         ):
             data.pop(stale_k, None)
+        _merge_card_binding_maps(data, bs)
+        if burn_bid:
+            _ab_c = str(vr_card or label).strip()
+            data["last_burn_boot_id"] = burn_bid
+            data["last_burn_card"] = _ab_c
+            data.pop("prev_last_burn_boot_id", None)
+            data.pop("prev_last_burn_card", None)
+            if _ab_c:
+                _lb_m = dict(data.get("last_burn_by_card") or {})
+                _lb_m[_ab_c] = {"boot_id": burn_bid, "plan_sha256": vr_psha, "ts": stamp}
+                data["last_burn_by_card"] = _lb_m
         _set_vr_list(data, remaining_vrs)
         _set_susp_list(data, susp_list)
         _set_replan_list(data, replan_list)
@@ -7324,8 +7977,70 @@ def record_cold_cycle(cimp_mod, profile: str, cycled_boot_id: str, card_label: s
             "reason": "cold-cycle",
             "ts": stamp,
         }
+        best_lv_src = None
+        best_lv_ts = ""
+        best_lbbid = ""
+        best_lbc = ""
+        best_lbbid_ts = ""
         for _el, _p, d in parsed:
             _preserve_unknown_keys(data, d)
+            _cand_ts = str(d.get("last_verified_at") or "").strip()
+            if _cand_ts and (_cand_ts >= best_lv_ts):
+                best_lv_ts = _cand_ts
+                best_lv_src = d
+            elif best_lv_src is None and any(
+                d.get(k) not in (None, "")
+                for k in (
+                    "last_verified_burn_boot_id", "last_verified_plan_sha256",
+                    "last_verified_card", "last_verified_after_boot_id",
+                )
+            ):
+                best_lv_src = d
+            _d_reason = str(d.get("reason") or "").strip()
+            _d_armed = str(d.get("armed_boot_id") or "").strip()
+            if _d_armed and _d_armed not in _SENTINEL_ARMED and _d_reason in ("", "burn"):
+                _d_lbbid = _d_armed
+                _d_lbc = str(d.get("card") or d.get("last_burn_card") or "").strip()
+            else:
+                _d_lbbid = str(d.get("last_burn_boot_id") or "").strip()
+                _d_lbc = str(d.get("last_burn_card") or d.get("card") or "").strip()
+            _d_ts = str(d.get("ts") or "").strip()
+            if _d_lbbid and (_d_ts >= best_lbbid_ts or not best_lbbid):
+                best_lbbid = _d_lbbid
+                best_lbc = _d_lbc
+                best_lbbid_ts = _d_ts
+        for _el, _p, _d in parsed:
+            if isinstance(_d, dict):
+                _d.pop("_maps_merged_from_disk", None)
+        _merge_card_binding_maps(data, *[d for _el, _p, d in parsed])
+        if isinstance(best_lv_src, dict):
+            if best_lv_src.get("last_verified_at") not in (None, ""):
+                data["last_verified_at"] = best_lv_src["last_verified_at"]
+            _blv_has_map = isinstance(best_lv_src.get("last_verified_by_card"), dict) and bool(best_lv_src.get("last_verified_by_card"))
+            _blv_sync = str(best_lv_src.get("last_verified_sync_at") or "").strip()
+            _blv_lvat = str(best_lv_src.get("last_verified_at") or "").strip()
+            _blv_synced = (bool(_blv_sync) and _blv_sync == _blv_lvat) or (not _blv_has_map and not _blv_sync)
+            if _blv_synced:
+                for _lvk in (
+                    "last_verified_burn_boot_id", "last_verified_plan_sha256",
+                    "last_verified_card", "last_verified_after_boot_id",
+                ):
+                    if best_lv_src.get(_lvk) not in (None, ""):
+                        data[_lvk] = best_lv_src[_lvk]
+                if _blv_sync:
+                    data["last_verified_sync_at"] = _blv_sync
+                else:
+                    data.pop("last_verified_sync_at", None)
+            else:
+                for _lvk in (
+                    "last_verified_burn_boot_id", "last_verified_plan_sha256",
+                    "last_verified_card", "last_verified_after_boot_id", "last_verified_sync_at",
+                ):
+                    data.pop(_lvk, None)
+        if best_lbbid:
+            data["last_burn_boot_id"] = best_lbbid
+            if best_lbc:
+                data["last_burn_card"] = best_lbc
         _set_vr_list(data, next_vrs)
         _set_susp_list(data, salvaged_susps)
         _set_replan_list(data, salvaged_replans)
@@ -7445,7 +8160,9 @@ def _anchor_recovery_hint(profile: str) -> str:
 
 
 _IDENTITY_NONCE_RE = re.compile(r"[0-9a-f]{32}")
-_IDENTITY_NIC_LINE_RE = re.compile(r"(phys|usb) (\S+) (\S+)")
+_IDENTITY_NIC_LINE_RE = re.compile(
+    r"(phys|usb) (\S+) (\S+)(?: (permaddr)(?: wire=([0-9A-Fa-f]{2}(?::[0-9A-Fa-f]{2}){5}))?)?"
+)
 
 
 def _identity_markers(nonce: str) -> tuple[str, str, str, str]:
@@ -7504,10 +8221,12 @@ def _parse_remote_identity_stdout(stdout: str, nonce: str) -> dict:
     """
     lines = (stdout or "").splitlines()
 
-    def _err(msg: str, live: list[str] | None = None, usb: list[str] | None = None, present: bool = False) -> dict:
+    def _err(msg: str, live: list[str] | None = None, usb: list[str] | None = None, present: bool = False,
+             perm: list[str] | None = None, wire: list[str] | None = None) -> dict:
         return {
             "anchor_present": present, "bench_id": "", "anchor_macs": [],
-            "live_macs": list(live or []), "usb_macs": list(usb or []), "err": msg,
+            "live_macs": list(live or []), "usb_macs": list(usb or []),
+            "permaddr_nics": list(perm or []), "wire_macs": list(wire or []), "err": msg,
         }
 
     if not _IDENTITY_NONCE_RE.fullmatch(str(nonce or "")):
@@ -7526,6 +8245,8 @@ def _parse_remote_identity_stdout(stdout: str, nonce: str) -> dict:
 
     phys_macs: set[str] = set()
     usb_macs: set[str] = set()
+    perm_nics: set[str] = set()
+    wire_macs: set[str] = set()
     for ln in m_block:
         mm = _IDENTITY_NIC_LINE_RE.fullmatch(ln)
         if not mm:
@@ -7534,51 +8255,53 @@ def _parse_remote_identity_stdout(stdout: str, nonce: str) -> dict:
         if not m:
             continue
         (phys_macs if mm.group(1) == "phys" else usb_macs).add(m)
+        if mm.group(4) == "permaddr":
+            perm_nics.add("%s=%s" % (mm.group(2), m))
+            w = _canon_mac(mm.group(5) or "")
+            if w and w != m:
+                wire_macs.add(w)
     # Prefer non-USB physical NICs whenever any exist so transient USB NICs never pollute anchors/cache.
     live_macs = sorted(phys_macs) if phys_macs else sorted(usb_macs)
     usb_sorted = sorted(usb_macs)
+    perm_sorted = sorted(perm_nics)
+    wire_sorted = sorted(wire_macs)
 
     if not a_block or not a_block[0].startswith("CIMP_ANCHOR_STATE="):
-        return _err("malformed remote anchor state", live_macs, usb_sorted)
+        return _err("malformed remote anchor state", live_macs, usb_sorted, perm=perm_sorted, wire=wire_sorted)
     state = a_block[0].split("=", 1)[1].strip()
     body_lines = a_block[1:]
     if state == "missing" and not body_lines:
         return {
             "anchor_present": False, "bench_id": "", "anchor_macs": [],
-            "live_macs": live_macs, "usb_macs": usb_sorted, "err": "",
+            "live_macs": live_macs, "usb_macs": usb_sorted,
+            "permaddr_nics": perm_sorted, "wire_macs": wire_sorted, "err": "",
         }
     if state == "unreadable" or any(ln.strip() == "CIMP_ANCHOR_READ_ERR" for ln in body_lines):
-        return _err("anchor file unreadable or not a regular file", live_macs, usb_sorted, present=True)
+        return _err("anchor file unreadable or not a regular file", live_macs, usb_sorted, present=True, perm=perm_sorted, wire=wire_sorted)
     if state != "present":
-        return _err("malformed remote anchor state", live_macs, usb_sorted)
+        return _err("malformed remote anchor state", live_macs, usb_sorted, perm=perm_sorted, wire=wire_sorted)
     non_empty = [ln.strip() for ln in body_lines if ln.strip()]
     if not non_empty:
-        return _err("anchor file is empty", live_macs, usb_sorted, present=True)
+        return _err("anchor file is empty", live_macs, usb_sorted, present=True, perm=perm_sorted, wire=wire_sorted)
     if len(non_empty) > 1:
-        return _err("garbled multiline anchor file (%d lines)" % len(non_empty), live_macs, usb_sorted, present=True)
+        return _err("garbled multiline anchor file (%d lines)" % len(non_empty), live_macs, usb_sorted, present=True, perm=perm_sorted, wire=wire_sorted)
     remote_id, anchor_macs, parse_err = _parse_anchor_line(non_empty[0])
     if parse_err:
-        return _err(parse_err, live_macs, usb_sorted, present=True)
+        return _err(parse_err, live_macs, usb_sorted, present=True, perm=perm_sorted, wire=wire_sorted)
     return {
         "anchor_present": True, "bench_id": remote_id, "anchor_macs": anchor_macs,
-        "live_macs": live_macs, "usb_macs": usb_sorted, "err": "",
+        "live_macs": live_macs, "usb_macs": usb_sorted,
+        "permaddr_nics": perm_sorted, "wire_macs": wire_sorted, "err": "",
     }
 
 
-def read_remote_bench_anchor(env: dict, batch: list[str], eff: dict,
-                             timeout: int = 12, *,
-                             usb_out: list | None = None) -> tuple[bool, str, list[str], list[str], str]:
-    """Read <bench_dir>/bench_id and physical NIC MACs over SSH (read-only; never touches vfi tools or Pico).
-
-    Returns (ok_ssh, remote_id, anchor_macs, live_macs, err). When usb_out is a list, the present USB NIC MACs
-    (dropped from live_macs whenever a non-USB NIC exists) are appended to it.
-    """
+def _build_remote_identity_probe_cmd(eff: dict, nonce: str) -> tuple[str, str]:
+    """Build the read-only remote anchor + permanent physical NIC probe shell command."""
     bench_dir = str((eff or {}).get("bench_dir") or "/opt/vfi").strip()
     if not re.fullmatch(r"/[A-Za-z0-9._/@+-]+", bench_dir):
-        return False, "", [], [], "unsafe bench_dir %r" % bench_dir
+        return "", "unsafe bench_dir %r" % bench_dir
     remote_p = os.path.join(bench_dir, "bench_id")
     q_remote = "'" + remote_p.replace("'", "'\\''") + "'"
-    nonce = uuid.uuid4().hex
     cmd = (
         "CIMP_N=%s; P=%s; "
         "printf -- '---CIMP_ANCHOR_BEGIN-%%s---\\n' \"$CIMP_N\"; "
@@ -7589,19 +8312,60 @@ def read_remote_bench_anchor(env: dict, batch: list[str], eff: dict,
         "else printf 'CIMP_ANCHOR_STATE=missing\\n'; fi; "
         "printf -- '---CIMP_ANCHOR_END-%%s---\\n' \"$CIMP_N\"; "
         "printf -- '---CIMP_MACS_BEGIN-%%s---\\n' \"$CIMP_N\"; "
+        "IP_BIN=\"$(command -v ip 2>/dev/null || ([ -x /usr/sbin/ip ] && echo /usr/sbin/ip) || ([ -x /sbin/ip ] && echo /sbin/ip) || true)\"; "
+        "ETH_BIN=\"$(command -v ethtool 2>/dev/null || ([ -x /usr/sbin/ethtool ] && echo /usr/sbin/ethtool) || ([ -x /sbin/ethtool ] && echo /sbin/ethtool) || true)\"; "
         "for d in /sys/class/net/*; do "
         "  [ -d \"$d\" ] || continue; i=\"${d##*/}\"; [ \"$i\" = 'lo' ] && continue; "
+        "  case \"$i\" in -*) continue ;; esac; "
         "  [ -e \"$d/device\" ] || continue; "
+        "  src=''; "
         "  t=\"$(cat \"$d/addr_assign_type\" 2>/dev/null || true)\"; "
         "  if [ \"$t\" = '0' ]; then m=\"$(cat \"$d/address\" 2>/dev/null || true)\"; "
         "  elif [ -r \"$d/bonding_slave/perm_hwaddr\" ]; then m=\"$(cat \"$d/bonding_slave/perm_hwaddr\" 2>/dev/null || true)\"; "
-        "  else continue; fi; [ -n \"$m\" ] || continue; "
+        "  else "
+        "    m=''; "
+        "    if [ -n \"$IP_BIN\" ]; then "
+        "      m=\"$(\"$IP_BIN\" -o link show dev \"$i\" 2>/dev/null | awk '{for(k=1;k<NF;k++) if($k==\"permaddr\"){v=$(k+1); sub(/\\\\$/, \"\", v); print v; exit}}' || true)\"; "
+        "    fi; "
+        "    case \"$m\" in ??:??:??:??:??:??) ;; *) m='' ;; esac; "
+        "    if [ -z \"$m\" ] || [ \"$m\" = '00:00:00:00:00:00' ]; then "
+        "      m=''; "
+        "      if [ -n \"$ETH_BIN\" ]; then "
+        "        m=\"$(\"$ETH_BIN\" -P \"$i\" 2>/dev/null | awk 'tolower($1)==\"permanent\" && tolower($2)==\"address:\" {print $3; exit}' || true)\"; "
+        "      fi; "
+        "      case \"$m\" in ??:??:??:??:??:??) ;; *) m='' ;; esac; "
+        "    fi; "
+        "    if [ -n \"$m\" ] && [ \"$m\" != '00:00:00:00:00:00' ]; then "
+        "      w=\"$(cat \"$d/address\" 2>/dev/null || true)\"; "
+        "      case \"$w\" in ??:??:??:??:??:??) ;; *) w='' ;; esac; "
+        "      if [ -n \"$w\" ] && [ \"$w\" != '00:00:00:00:00:00' ] && [ \"$w\" != \"$m\" ]; then src=\" permaddr wire=$w\"; else src=' permaddr'; fi; "
+        "    else continue; fi; "
+        "  fi; [ -n \"$m\" ] || continue; "
         "  devp=\"$(readlink -f \"$d/device\" 2>/dev/null || true)\"; "
         "  case \"$devp\" in */usb*|*/USB*) bus=usb ;; *) bus=phys ;; esac; "
-        "  printf '%%s %%s %%s\\n' \"$bus\" \"$i\" \"$m\"; "
+        "  printf '%%s %%s %%s%%s\\n' \"$bus\" \"$i\" \"$m\" \"$src\"; "
         "done; "
         "printf -- '---CIMP_MACS_END-%%s---\\n' \"$CIMP_N\""
     ) % (nonce, q_remote)
+    return cmd, ""
+
+
+def read_remote_bench_anchor(env: dict, batch: list[str], eff: dict,
+                             timeout: int = 12, *,
+                             usb_out: list | None = None,
+                             permaddr_out: list | None = None,
+                             wire_out: list | None = None) -> tuple[bool, str, list[str], list[str], str]:
+    """Read <bench_dir>/bench_id and physical NIC MACs over SSH (read-only; never touches vfi tools or Pico).
+
+    Returns (ok_ssh, remote_id, anchor_macs, live_macs, err). When usb_out is a list, the present USB NIC MACs
+    (dropped from live_macs whenever a non-USB NIC exists) are appended to it. When permaddr_out is a list,
+    any accepted NICs whose permanent hardware MAC was read via `ip -o link` permaddr or `ethtool -P` are appended.
+    When wire_out is a list, any differing OS-set/cloned wire MACs observed on those NICs are appended (ARP hint only).
+    """
+    nonce = uuid.uuid4().hex
+    cmd, cmd_err = _build_remote_identity_probe_cmd(eff, nonce)
+    if cmd_err:
+        return False, "", [], [], cmd_err
     ct = max(2, min(6, int(timeout)))
     try:
         p = subprocess.run(
@@ -7620,6 +8384,10 @@ def read_remote_bench_anchor(env: dict, batch: list[str], eff: dict,
     parsed = _parse_remote_identity_stdout(p.stdout or "", nonce)
     if usb_out is not None:
         usb_out.extend(parsed.get("usb_macs") or [])
+    if permaddr_out is not None:
+        permaddr_out.extend(parsed.get("permaddr_nics") or [])
+    if wire_out is not None:
+        wire_out.extend(parsed.get("wire_macs") or [])
     if parsed["err"]:
         return True, "", [], parsed["live_macs"], parsed["err"]
     return True, parsed["bench_id"], parsed["anchor_macs"], parsed["live_macs"], ""
@@ -7641,6 +8409,8 @@ def read_remote_bench_identity(env: dict, batch: list[str], eff: dict, *,
                 "anchor_macs": _canon_mac_list(raw.get("anchor_macs")),
                 "live_macs": _canon_mac_list(raw.get("live_macs")),
                 "usb_macs": _canon_mac_list(raw.get("usb_macs")),
+                "permaddr_nics": list(raw.get("permaddr_nics") or ()),
+                "wire_macs": sorted({_canon_mac(m) for m in (raw.get("wire_macs") or ()) if isinstance(m, str) and _canon_mac(m)}),
                 "err": str(raw.get("err") or ""),
             }
         ok_ssh, remote_id, anchor_macs, live_macs, err = raw
@@ -7651,12 +8421,16 @@ def read_remote_bench_identity(env: dict, batch: list[str], eff: dict, *,
             "anchor_macs": _canon_mac_list(anchor_macs),
             "live_macs": _canon_mac_list(live_macs),
             "usb_macs": [],
+            "permaddr_nics": [],
+            "wire_macs": [],
             "err": str(err or ""),
         }
 
     usb_found: list[str] = []
+    permaddr_found: list[str] = []
+    wire_found: list[str] = []
     ok_ssh, remote_id, anchor_macs, live_macs, err = read_remote_bench_anchor(
-        env, batch, eff, timeout=timeout, usb_out=usb_found,
+        env, batch, eff, timeout=timeout, usb_out=usb_found, permaddr_out=permaddr_found, wire_out=wire_found,
     )
     return {
         "ok_ssh": bool(ok_ssh),
@@ -7665,6 +8439,8 @@ def read_remote_bench_identity(env: dict, batch: list[str], eff: dict, *,
         "anchor_macs": _canon_mac_list(anchor_macs),
         "live_macs": _canon_mac_list(live_macs),
         "usb_macs": _canon_mac_list(usb_found),
+        "permaddr_nics": list(permaddr_found),
+        "wire_macs": sorted(set(wire_found)),
         "err": str(err or ""),
     }
 
@@ -8011,6 +8787,7 @@ def enforce_bench_gate(cimp_mod, profile: str, eff: dict | None = None, *,
                 cimp_mod, prof, remote_id,
                 live_macs=sorted(phys_set), anchor_macs=sorted(anchor_macs), mac_set=sorted(local_macs),
                 usb_macs=sorted(present_set - phys_set),
+                wire_macs=list((id_res or {}).get("wire_macs") or ()),
             )
         except OSError:
             pass

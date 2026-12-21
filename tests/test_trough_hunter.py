@@ -9,6 +9,12 @@ Note on evidentiary scope:
 """
 from __future__ import annotations
 
+import os as _os_g, sys as _sys_g
+_tdir_g = _os_g.path.dirname(_os_g.path.abspath(__file__))
+if _tdir_g not in _sys_g.path:
+    _sys_g.path.insert(0, _tdir_g)
+import _hw_guard as _HW_GUARD  # noqa: E402
+_HW_GUARD.bootstrap_test_process(__file__)
 import csv
 import contextlib
 import io
@@ -1149,7 +1155,12 @@ class TestTroughRunnerCLIAndUI(unittest.TestCase):
                 # 4. Write failure preserves previous valid profile untouched with no leaked temp files
                 before_bytes = open(ws_p, "rb").read()
                 st6 = _make_stage6_state()
-                with mock.patch.object(ui.os, "replace", side_effect=OSError("disk full")):
+                _real_rep = ui.os.replace
+                def _fail_ws_replace(src, dst):
+                    if os.path.abspath(str(dst)) == os.path.abspath(str(ws_p)):
+                        raise OSError("disk full")
+                    return _real_rep(src, dst)
+                with mock.patch.object(ui.os, "replace", side_effect=_fail_ws_replace):
                     rc6, _ = _run_stage6(st6, _supply_journal(j_plm))
                 self.assertEqual(rc6, ui.vb.RC_WINDOW)
                 self.assertEqual(open(ws_p, "rb").read(), before_bytes)

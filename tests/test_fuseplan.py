@@ -1,5 +1,11 @@
 """tools/fuseplan: the committed page is the build of its sources, it makes no network requests, and (with Node and an
 ffcalc checkout in FFCALC) the parity, refusal and mutation suite passes."""
+import os as _os_g, sys as _sys_g
+_tdir_g = _os_g.path.dirname(_os_g.path.abspath(__file__))
+if _tdir_g not in _sys_g.path:
+    _sys_g.path.insert(0, _tdir_g)
+import _hw_guard as _HW_GUARD  # noqa: E402
+_HW_GUARD.bootstrap_test_process(__file__)
 import os
 import re
 import shutil

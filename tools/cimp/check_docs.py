@@ -328,6 +328,8 @@ def check_cli_coverage(
     cimp_headings = "\n".join(re.findall(r"^##\s+(.+)$", strip_fenced_code_blocks(cimp_md), re.M)).lower()
     section_map = {
         "a100": "a100",
+        "diag": "diag",
+        "10g": "10g",
         "media": "media",
         "support-bundle": "support-bundle",
         "pico": "pico",
@@ -359,7 +361,7 @@ def check_cli_coverage(
     # 1c. Live key sub-subcommands vs docs/CIMP.md and README.md.
     sub_help_cache: dict[str, str] = {}
     discovered_subs: dict[str, list[str]] = {}
-    for parent in ("pico", "media", "a100", "burn", "burnstate"):
+    for parent in ("pico", "media", "a100", "diag", "10g", "burn", "burnstate"):
         _, out = run_cimp_cli(repo, [parent, "--help"])
         sub_help_cache[parent] = out
         discovered_subs[parent] = parse_choices_from_help(out)
@@ -390,7 +392,9 @@ def check_cli_coverage(
         "mem": ["run", "topo", "plan", "diag-snippet", "compare"],
         "pico": ["status", "list", "verify-uf2", "flash", "fetch", "build", "setup-host"],
         "media": ["test"],
-        "a100": ["fetch-kit", "remote-backup", "preflight", "backup", "flash-vbios", "patch-inforom", "oc-payload", "verify-live"],
+        "a100": ["fetch-kit", "remote-backup", "preflight", "bridge-check", "blackbox", "backup", "flash-vbios", "patch-inforom", "oc-payload", "verify-live"],
+        "diag": ["sm-check", "vram-stress", "pramin", "qualify", "blackbox", "bridge"],
+        "10g": ["intake", "probe48g", "rir", "plan", "tpc-matrix", "burn", "verify-cold", "a100"],
         "burn": ["check", "status", "arm-check", "run", "verify", "resolve"],
         "burnstate": ["show", "clear-verify", "ack-suspect", "ack-media", "bind-replan", "rebind"],
     }
@@ -498,6 +502,7 @@ def check_tui_keybindings(
             ("[V]", "Verify", None), ("[A]", "AbandonVerify", None), ("[S]", "AckSuspect", None),
             ("[T]", "TestMedia", r"\[T\].*(?:TestMedia|media|decode)|TestMedia"),
             ("[K]", "AckMedia", None), ("[U]", "UsePartial", None), ("[M]", "HBM", None),
+            ("[D]", "Diag", r"\[D\].*(?:Diag|SM/BF16|qualify)|Diag"),
         ],
     }
 

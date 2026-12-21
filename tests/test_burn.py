@@ -19,6 +19,11 @@ import shutil
 import signal
 import subprocess
 import sys
+_TESTS_DIR_G = os.path.dirname(os.path.abspath(__file__))
+if _TESTS_DIR_G not in sys.path:
+    sys.path.insert(0, _TESTS_DIR_G)
+import _hw_guard as _HW_GUARD  # noqa: E402
+_HW_GUARD.bootstrap_test_process(__file__)
 import tempfile
 import time
 import unittest
@@ -5290,6 +5295,30 @@ class ExtendedGroupsTest(Base):
                            log=co_log.append, sleep=lambda *_: None, clock=Clock())
         self.assertEqual(rc_co, vb.RC_REFUSED, co_log)
         self.assertTrue(any("column-write-only" in x for x in co_log), co_log)
+
+
+_ORIG_VB_OPEN = getattr(vb, "open", None)
+
+
+def _offline_vb_open(file, *args, **kwargs):
+    if isinstance(file, (str, bytes, os.PathLike)):
+        p_s = os.fsdecode(file)
+        if p_s.startswith("/sys/bus/pci/devices/") and p_s.endswith("/device"):
+            raise FileNotFoundError(p_s)
+    return open(file, *args, **kwargs)
+
+
+def setUpModule():
+    vb.open = _offline_vb_open
+
+
+def tearDownModule():
+    if _ORIG_VB_OPEN is None:
+        if hasattr(vb, "open"):
+            delattr(vb, "open")
+    else:
+        vb.open = _ORIG_VB_OPEN
+
 
 if __name__ == "__main__":
     unittest.main()

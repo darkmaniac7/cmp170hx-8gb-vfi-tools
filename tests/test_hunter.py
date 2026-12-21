@@ -3,6 +3,12 @@ release rule, the tally on runner output from the fake bench (tests/fake) and on
 suggestions, and the `run` driver against a fake bootrun.sh. No serial port, no BAR0, no ssh, no power control.
 
 Run:  python3 -I tests/test_hunter.py"""
+import os as _os_g, sys as _sys_g
+_tdir_g = _os_g.path.dirname(_os_g.path.abspath(__file__))
+if _tdir_g not in _sys_g.path:
+    _sys_g.path.insert(0, _tdir_g)
+import _hw_guard as _HW_GUARD  # noqa: E402
+_HW_GUARD.bootstrap_test_process(__file__)
 import contextlib
 import io
 import json

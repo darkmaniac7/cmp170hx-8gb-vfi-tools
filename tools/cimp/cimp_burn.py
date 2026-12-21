@@ -1352,6 +1352,9 @@ def cmd_run(cimp_mod, a) -> int:
                 if not cur_bid:
                     print("REFUSED: could not read bench /proc/sys/kernel/random/boot_id; refusing to arm/burn without boot_id tracking")
                     return vb.RC_REFUSED
+                if not _invalidate_diag_verified_snap_cli(a.profile, label, reason="cli_burn_started"):
+                    print("REFUSED: could not invalidate prior verified post-burn diagnostic record before staging/arming burn; bench untouched")
+                    return vb.RC_REFUSED
                 _stage_burn_tools(cimp_mod, env, batch, eff, need_planner=True)
                 bdf = _resolve_bench_bdf(cimp_mod, env, batch, cc, a.bdf)
                 if need_a100_preflight:
@@ -1443,8 +1446,11 @@ def cmd_run(cimp_mod, a) -> int:
                 cfg=eff_live, write_token=w_tok, wrapper_pid=os.getpid(),
                 live_macs=live_macs,
             )
-            print("cimp burn: opening interactive ssh -t session on cimp-bench for %s (%s)" % (
-                bdf, "step-by-step GO <row>" if not a.no_step else "BURN <n> confirmation"))
+            try:
+                print("cimp burn: opening interactive ssh -t session on cimp-bench for %s (%s)" % (
+                    bdf, "step-by-step GO <row>" if not a.no_step else "BURN <n> confirmation"))
+            except OSError:
+                pass
             def _mk_partial_pending(rc_val):
                 if not a.complete_partial:
                     return None
@@ -1472,7 +1478,10 @@ def cmd_run(cimp_mod, a) -> int:
                     partial_pending=pp_rec,
                 )
                 if pp_rec:
-                    print(cp.format_partial_pending_warning(pp_rec))
+                    try:
+                        print(cp.format_partial_pending_warning(pp_rec))
+                    except OSError:
+                        pass
                 raise
             except (subprocess.TimeoutExpired, OSError):
                 _flush_stdin()
@@ -1485,7 +1494,10 @@ def cmd_run(cimp_mod, a) -> int:
                     partial_pending=pp_rec,
                 )
                 if pp_rec:
-                    print(cp.format_partial_pending_warning(pp_rec))
+                    try:
+                        print(cp.format_partial_pending_warning(pp_rec))
+                    except OSError:
+                        pass
                 raise
             _flush_stdin()
             mapped = _map_flock_rc(p.returncode)
@@ -1514,13 +1526,19 @@ def cmd_run(cimp_mod, a) -> int:
                         burn_boot_id=cur_bid, rc=p.returncode,
                         cfg=eff_live, live_macs=live_macs,
                     )
-                    print(cp.format_partial_pending_warning(pp_rec))
+                    try:
+                        print(cp.format_partial_pending_warning(pp_rec))
+                    except OSError:
+                        pass
                 else:
-                    print(
-                        "NOTE: burnstate recorded this boot as armed/consumed (reason=burn-refused, rc=%d; no fuse verify owed). "
-                        "Cold-cycle via ./cimp cycle or Stage 7 [C] before reusing this boot."
-                        % p.returncode
-                    )
+                    try:
+                        print(
+                            "NOTE: burnstate recorded this boot as armed/consumed (reason=burn-refused, rc=%d; no fuse verify owed). "
+                            "Cold-cycle via ./cimp cycle or Stage 7 [C] before reusing this boot."
+                            % p.returncode
+                        )
+                    except OSError:
+                        pass
                 return p.returncode
             if cp.burn_rc_requires_verify(p.returncode):
                 pp_rec = _mk_partial_pending(p.returncode) if (a.complete_partial and p.returncode != vb.RC_OK) else None
@@ -1532,20 +1550,143 @@ def cmd_run(cimp_mod, a) -> int:
                     partial_pending=pp_rec,
                     clear_partial_for_plan=(psha if (a.complete_partial and p.returncode == vb.RC_OK) else ""),
                 )
-                if pp_rec:
-                    print(cp.format_partial_pending_warning(pp_rec))
-                elif p.returncode == vb.RC_ABORTED:
-                    print(
-                        "NOTE: burnstate conservatively recorded this boot as armed + cold verify owed (rc=2; "
-                        "vfi_burn returns exit 2 for both pre-arm cancel and mid-burn stop). "
-                        "Cold-cycle via ./cimp cycle (or Stage 7 [C]) and run ./cimp burn verify --capture (or Stage 7 [V]) to clear."
-                    )
+                _invalidate_diag_verified_snap_cli(a.profile, label, reason="cli_burn_executed")
+                try:
+                    if pp_rec:
+                        print(cp.format_partial_pending_warning(pp_rec))
+                    elif p.returncode == vb.RC_ABORTED:
+                        print(
+                            "NOTE: burnstate conservatively recorded this boot as armed + cold verify owed (rc=2; "
+                            "vfi_burn returns exit 2 for both pre-arm cancel and mid-burn stop). "
+                            "Cold-cycle via ./cimp cycle (or Stage 7 [C]) and run ./cimp burn verify --capture (or Stage 7 [V]) to clear."
+                        )
+                except OSError:
+                    pass
             return p.returncode
     finally:
         os.close(lock_fd)
 
 
 _BURN_JOURNAL_RE = re.compile(r"^[0-9]{8}T[0-9]{6}Z-burn-[0-9]+\.jsonl$")
+
+
+def _diag_verified_snap_meta_path_cli(profile: str, card_label: str) -> str:
+    import cimp as _cimp_cfg
+    cfg_root = _cimp_cfg._config_root()
+    safe_prof = re.sub(r"[^A-Za-z0-9._-]+", "_", str(profile or "default")).strip("_") or "default"
+    safe_card = re.sub(r"[^A-Za-z0-9._-]+", "_", str(card_label or "")).strip("_")
+    if not safe_card:
+        return ""
+    return os.path.join(cfg_root, "profiles", safe_prof, "verified_postburn_%s.json" % safe_card)
+
+
+def _atomic_write_diag_meta_cli(meta_p: str, payload: dict) -> bool:
+    meta_dir = os.path.dirname(meta_p)
+    tmp_p = ""
+    try:
+        os.makedirs(meta_dir, mode=0o700, exist_ok=True)
+        fd, tmp_p = tempfile.mkstemp(prefix=".verified_postburn_", suffix=".tmp", dir=meta_dir)
+        try:
+            os.fchmod(fd, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                json.dump(payload, fh, indent=2)
+                fh.flush()
+                os.fsync(fh.fileno())
+        except Exception:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+            raise
+        os.replace(tmp_p, meta_p)
+        return True
+    except OSError as exc:
+        if tmp_p:
+            try:
+                os.unlink(tmp_p)
+            except OSError:
+                pass
+        print(
+            "WARNING: failed to update verified post-burn diagnostic record %s: %s" % (meta_p, exc),
+            file=sys.stderr,
+        )
+        return False
+
+
+def _invalidate_diag_verified_snap_cli(
+    profile: str,
+    card_label: str,
+    *,
+    rejected_path: str = "",
+    reason: str = "cli_burn",
+) -> bool:
+    card_lbl = str(card_label or "").strip()
+    if not card_lbl:
+        return True
+    meta_p = _diag_verified_snap_meta_path_cli(profile, card_lbl)
+    if not meta_p:
+        return False
+    rejected_paths: list[str] = []
+    if os.path.isfile(meta_p) and not os.path.islink(meta_p):
+        try:
+            prev = json.loads(open(meta_p, encoding="utf-8").read())
+            if isinstance(prev, dict):
+                for rp in prev.get("rejected_paths") or []:
+                    if isinstance(rp, str) and rp and rp not in rejected_paths:
+                        rejected_paths.append(rp)
+        except Exception:
+            pass
+    if rejected_path:
+        ap = os.path.abspath(rejected_path)
+        if ap not in rejected_paths:
+            rejected_paths.append(ap)
+    payload = {
+        "status": "invalidated",
+        "card_label": card_lbl,
+        "reason": str(reason or "cli_burn"),
+        "rejected_paths": rejected_paths[-32:],
+    }
+    return _atomic_write_diag_meta_cli(meta_p, payload)
+
+
+def _persist_diag_verified_snap_cli(
+    profile: str,
+    card_label: str,
+    after_path: str,
+    *,
+    burn_boot_id: str = "",
+    plan_sha256: str = "",
+    after_boot_id: str = "",
+    last_verified_at: str = "",
+) -> bool:
+    card_lbl = str(card_label or "").strip()
+    if not card_lbl or not after_path or os.path.islink(after_path) or not os.path.isfile(after_path):
+        return False
+    meta_p = _diag_verified_snap_meta_path_cli(profile, card_lbl)
+    if not meta_p:
+        return False
+    try:
+        raw = open(after_path, "rb").read()
+    except OSError as exc:
+        print(
+            "WARNING: failed to read verified post-burn snapshot %s: %s" % (after_path, exc),
+            file=sys.stderr,
+        )
+        return False
+    sha = hashlib.sha256(raw).hexdigest()
+    die_sha = cp.snapshot_die_id_sha256(after_path) or ""
+    payload = {
+        "status": "verified",
+        "card_label": card_lbl,
+        "path": os.path.abspath(after_path),
+        "sha256": sha,
+        "die_id_sha256": die_sha,
+        "burn_boot_id": str(burn_boot_id or "").strip(),
+        "burn_plan_sha256": str(plan_sha256 or "").strip().lower(),
+        "after_boot_id": str(after_boot_id or "").strip(),
+        "last_verified_at": str(last_verified_at or "").strip(),
+    }
+    return _atomic_write_diag_meta_cli(meta_p, payload)
 
 
 def list_remote_burn_journals(cimp_mod, env: dict, batch: list[str], routdir: str) -> set[str] | None:
@@ -1755,6 +1896,10 @@ def cmd_verify(cimp_mod, a) -> int:
         if cp.get_verify_required(cimp_mod, a.profile, label, cfg=eff):
             _gen, env, batch = cimp_mod.bench_env(a.profile, eff, cards)
             capture_boot_id = read_bench_boot_id(env, batch)
+        else:
+            _bs_cap = cp.load_burnstate(cimp_mod, a.profile, label, cfg=eff)
+            if isinstance(_bs_cap, dict):
+                capture_boot_id = str(_bs_cap.get("cycled_boot_id") or "").strip()
 
     vr_psha_ctx = (vr.get("plan_sha256") or "").strip().lower() if isinstance(vr, dict) else ""
     vr_ssha_ctx = (vr.get("snapshot_sha256") or "").strip().lower() if isinstance(vr, dict) else ""
@@ -1772,6 +1917,9 @@ def cmd_verify(cimp_mod, a) -> int:
         print("ERROR: burned verification input unavailable (%s); cannot run full plan verification." % burned_unavail_err)
         print("NOTE: check your bench plan_remote staging copy at %s for a recovery copy." % hint_loc)
         if a.capture and after_path and capture_boot_id:
+            _invalidate_diag_verified_snap_cli(
+                a.profile, vr_card, rejected_path=after_path, reason="cli_verify_burned_pair_unavailable",
+            )
             after_dsov = _read_after_dsov(after_path)
             cp.record_verify_attempt(
                 cimp_mod, a.profile, verify_rc=vb.RC_REFUSED, after_boot_id=capture_boot_id,
@@ -1807,6 +1955,9 @@ def cmd_verify(cimp_mod, a) -> int:
     rc_media_unv = getattr(vb, "RC_MEDIA_UNVERIFIED", 7)
     rc_media_part_unv = getattr(vb, "RC_MEDIA_PARTIAL_UNVERIFIED", 8)
     if rc in (vb.RC_PARTIAL, rc_media_part_unv):
+        _invalidate_diag_verified_snap_cli(
+            a.profile, label, rejected_path=after_path, reason="cli_verify_rc_%d" % rc,
+        )
         if a.capture and capture_boot_id:
             try:
                 _plan_obj, psha, _ = fc.load_json_sha(plan_path)
@@ -1831,6 +1982,9 @@ def cmd_verify(cimp_mod, a) -> int:
                 )
         return rc
     if rc not in (vb.RC_OK, rc_media_unv):
+        _invalidate_diag_verified_snap_cli(
+            a.profile, label, rejected_path=after_path, reason="cli_verify_rc_%d" % rc,
+        )
         if a.capture and capture_boot_id:
             cp.record_verify_attempt(
                 cimp_mod, a.profile, verify_rc=rc, after_boot_id=capture_boot_id,
@@ -1846,6 +2000,9 @@ def cmd_verify(cimp_mod, a) -> int:
         after_obj, _asha, after_raw = fc.load_json_sha(after_path)
     except (OSError, ValueError) as e:
         print("MISMATCH: could not re-read files for fuseplan no-op check: %s" % e)
+        _invalidate_diag_verified_snap_cli(
+            a.profile, label, rejected_path=after_path, reason="cli_verify_reread_error",
+        )
         if a.capture and capture_boot_id:
             cp.record_verify_attempt(
                 cimp_mod, a.profile, verify_rc=vb.RC_FAULT, after_boot_id=capture_boot_id,
@@ -1865,6 +2022,9 @@ def cmd_verify(cimp_mod, a) -> int:
     )
     if state != "noop":
         print("MISMATCH: fuseplan on the after-snapshot did not return noop (state=%s: %s)" % (state, detail))
+        _invalidate_diag_verified_snap_cli(
+            a.profile, label, rejected_path=after_path, reason="cli_verify_fuseplan_mismatch",
+        )
         if a.capture and capture_boot_id:
             cp.record_verify_attempt(
                 cimp_mod, a.profile, verify_rc=vb.RC_FAULT, after_boot_id=capture_boot_id,
@@ -1879,13 +2039,39 @@ def cmd_verify(cimp_mod, a) -> int:
         except ValueError:
             after_snap = None
         if after_snap is not None and after_snap["regs"].get("DSOV") == 1:
-            cp.clear_verify_required(
+            cleared = cp.clear_verify_required(
                 cimp_mod, a.profile, label, rc,
                 plan_sha256=psha, snapshot_sha256=ssha, after_boot_id=capture_boot_id, cfg=eff,
                 die_id_sha256=cp.snapshot_die_id_sha256(after_path) or cp.snapshot_die_id_sha256(snap_path),
                 snapshot_path=snap_path, after_snapshot_path=after_path,
             )
+            if cleared:
+                bs_post = {}
+                try:
+                    _bs_p = cp.load_burnstate(cimp_mod, a.profile, label, cfg=eff)
+                    if isinstance(_bs_p, dict):
+                        bs_post = _bs_p
+                except Exception:
+                    bs_post = {}
+                _lv_map_p = bs_post.get("last_verified_by_card")
+                _card_lv_p = _lv_map_p.get(label) if isinstance(_lv_map_p, dict) and isinstance(_lv_map_p.get(label), dict) else None
+                _top_lvc_p = str(bs_post.get("last_verified_card") or "").strip()
+                _use_top_p = (_card_lv_p is None) and (_top_lvc_p in ("", label))
+                _persist_diag_verified_snap_cli(
+                    a.profile, label, after_path,
+                    burn_boot_id=str((_card_lv_p.get("burn_boot_id") if _card_lv_p else (bs_post.get("last_verified_burn_boot_id") if _use_top_p else "")) or vr_bbid_ctx or ""),
+                    plan_sha256=str((_card_lv_p.get("plan_sha256") if _card_lv_p else (bs_post.get("last_verified_plan_sha256") if _use_top_p else "")) or vr_psha_ctx or psha or ""),
+                    after_boot_id=str((_card_lv_p.get("after_boot_id") if _card_lv_p else (bs_post.get("last_verified_after_boot_id") if _use_top_p else "")) or capture_boot_id or ""),
+                    last_verified_at=str((_card_lv_p.get("at") if _card_lv_p else (bs_post.get("last_verified_at") if _use_top_p else "")) or ""),
+                )
+            else:
+                _invalidate_diag_verified_snap_cli(
+                    a.profile, label, rejected_path=after_path, reason="cli_verify_not_cleared",
+                )
         else:
+            _invalidate_diag_verified_snap_cli(
+                a.profile, label, rejected_path=after_path, reason="cli_verify_dsov_not_1",
+            )
             cp.record_verify_attempt(
                 cimp_mod, a.profile, verify_rc=rc, after_boot_id=capture_boot_id,
                 dsov=after_dsov, card_label=label, detail="non-cold snapshot (DSOV!=1)", cfg=eff,

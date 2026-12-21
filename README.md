@@ -150,7 +150,9 @@ First card with CiMP? Start with the step-by-step [quick start](docs/walkthrough
 | `./cimp cycle` | Cold power-cycle the bench (`cycle.sh`, `45s` post-burn `offwait` floor), verify physical-NIC identity (cached physical NICs used only when the bench is hung or powered off before IPMI recovery) and that `/proc/sys/kernel/random/boot_id` changed, and clear the armed marker in `bench-burnstate.json` while keeping `verify_required` active bench-wide across profiles targeting the same bench until `./cimp burn verify --card <label> --capture` (or owner-only `./cimp burnstate clear-verify --card <label>` / `./cimp burn resolve`). |
 | `./cimp burnstate ...` | Inspect bench-wide cross-profile `bench-burnstate.json` (`show`, verified against live physical NICs with no endpoint/IP/DNS inference, surfacing owed state even under conflicts or unidentified legacy records; permanent retirement sidecars live in `retired-id-*.json`, `retired-mac-*.json`, and `burnstate.retired.json`; unidentified legacy owed records and extended-branch state fail closed), or run owner-only interactive `clear-verify --card <label>` (alias: `./cimp burn resolve --card <label>`, `ABANDON <label>`), `ack-suspect --card <label>` (`SUSPECT`), `bind-replan --card <label>` (`REPLAN <label>`, binds a die-less legacy replan entry to its fresh post-abandon capture), and `rebind --profile <p>` (`REBIND <profile>`, exits non-zero when refused) actions logged to `burnstate-journal.jsonl`. |
 | `./cimp mem ...` | HBM memory toolkit (`tools/cimp/cimp_mem.py`, `docs/HBM_BAD_BLOCKS.md`, `docs/CIMP.md`): SHA-256-pinned `memtest_vulkan` v0.5.0 runner + IFTTT loop (`cimp mem run`, also Stage 2 `[M]` -> `[R] RunMemtest`), read-only 6-stack GA100 HBM2e topology decoder (`cimp mem topo`, Stage 2 `[M]` -> `[T] Topo`), receipt comparator (`cimp mem compare`), and 64 KiB bad-block triage/retirement planner alongside native A100 Hardware Row Remapper (`Xid 63`) guidance. |
-| `./cimp a100 ...` | Native A100 80GB PCIe conversion helper (`tools/cimp/cimp_a100.py`): `fetch-kit`, `remote-backup`, `preflight`, `backup`, `flash-vbios`, `patch-inforom`, `oc-payload`, and `verify-live`. |
+| `./cimp a100 ...` | Native A100 80GB/40GB PCIe conversion helper (`tools/cimp/cimp_a100.py`): `fetch-kit`, `remote-backup`, `preflight`, `bridge-check`, `blackbox`, `backup`, `flash-vbios`, `patch-inforom`, `oc-payload`, and `verify-live`. |
+| `./cimp diag ...` | Post-unlock GA100 diagnostics for both 8 GB and 10 GB cards (`tools/cimp/cimp_diag.py`, [`docs/TEN_GB.md`](docs/TEN_GB.md)): `sm-check` (IMC/SMEM/RegFile/FP64/FP16/BF16 WMMA + advisory `%smid -> GPC:TPC`), `vram-stress`, driverless `pramin` sweep (`52..512 MiB`), `qualify` (BDF-joined SM/BF16, per-model idle leakage, PCIe AER, ECC/Xid), `blackbox`, and `bridge`. |
+| `./cimp 10g ...` | Software-only 10 GB CMP 170HX (`0x2082`) AIO unlocker (`tools/cimp/cimp_10g.py`, [`docs/TEN_GB.md`](docs/TEN_GB.md)): `intake`, fail-closed volatile `probe48g`, software `rir` DSOV unlock, live-rebuilt strict-order `plan`/`burn`/`verify-cold`, interactive `tpc-matrix`, and two-pass A100-PCIE-40GB (`0x20F1`) `a100` conversion. |
 | `./cimp media ...` | In-app GA100 hardware media and memory verifier (`cimp media test`): exercises 5x NVDEC decode, NVJPG, OFA optical flow, and HBM2e ECC sweeps with private (`0600`) receipts (`--local`, `--host`, or `--temp-driver`). |
 | `./cimp observe` | Read-only Single-Pane Observer v2 web dashboard (`cimp observe`, zero-flag profile auto-discovery, loopback `127.0.0.1:8766` default) showing the 7-stage bench pipeline, live glitch hunt KPIs and dual-axis trough/thermal sparkline, fuse plan & burn progress, silicon geometry, Stage 7 Media/ECC PASS card, 80 GiB HBM IFTTT & Hardware Row Remapper telemetry, unified activity timeline, and collapsible multi-boot power-cycle inspector (`--json` works offline). |
 | `./cimp pico ...` | Fresh-Pico firmware verification, flashing (normal 150 MHz `pwmvid` `lab-psr1-push3` UF2s in `firmware/prebuilt/` with `board=` and `build=` verification via `picotool` or `RP2350` mass-storage, plus opt-in `--auto-bootsel`), reproducible source build, and `ga100vfi` host setup (`docs/PICO_FLASH.md`). |
@@ -594,6 +596,7 @@ python3 -I tests/test_launchers.py
 python3 -I tests/test_hunter.py
 python3 -I tests/test_cimp.py
 python3 -I tests/test_cimp_ui.py
+python3 -I tests/test_cimp_h12ssl_fixes.py
 python3 -I tests/test_burn.py
 python3 -I tests/test_snap_offline.py
 python3 -I tests/test_adaptive.py
@@ -609,6 +612,9 @@ python3 -I tests/test_media_test.py
 python3 -I tests/test_observer.py
 python3 -I tests/test_update.py
 python3 -I tests/test_telemetry.py
+python3 -I tests/test_diag.py
+python3 -I tests/test_ten_gb.py
+python3 -I tests/test_cimp_phase3_tui.py
 python3 -I tests/burn_mutants.py                          # mutation check for tools/burn + vfi_snap
 bash tools/fuseplan/tests/run_all.sh <path to cmp170hx-ffcalc>   # or FFCALC=<path>
 python3 -I tests/test_pcie.py                             # tools/pcie/, no hardware, about 50 s
@@ -632,6 +638,8 @@ PEX_RST path; [sayhellotojungle/esp32-ga100vfi](https://github.com/sayhellotojun
 that a locked controller silently drops dip writes; the members of the cmpunlocker Discord whose reports are
 credited on cmp.wiki.
 
+The 10 GB CMP 170HX software RIR/48 GiB/A100-40GB engine (`tools/ten_gb/`) and native PRAMIN/VRAM/P2P diagnostic helpers (`tools/diag/`) are adapted from [`mattbelli/cmpctl`](https://github.com/mattbelli/cmpctl) by Matthew Belliveau under the MIT License (`tools/ten_gb/LICENSE-cmpctl`). The optional read-only BAR0 kernel module `tools/diag/gpcprobe/gpcprobe.c` is licensed separately under GPL-2.0, adapted from `matstatman/gpcprobe` (see `tools/diag/gpcprobe/README.md`).
+
 ## License
 
-MIT, as upstream. See `LICENSE`.
+MIT, as upstream (see `LICENSE` and `tools/ten_gb/LICENSE-cmpctl`), except the standalone optional kernel module `tools/diag/gpcprobe/gpcprobe.c` which is GPL-2.0 (`SPDX-License-Identifier: GPL-2.0`).

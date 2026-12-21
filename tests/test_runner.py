@@ -4,6 +4,12 @@ no BAR0, no park: fake/drive.py stubs subprocess and time.sleep). Also checks th
 Run:  python3 -I tests/test_runner.py
 The check that the runner's observer matches passive_snapshot.observe needs the patched host package (firmware/,
 patches 0004 and 0010): GA100VFI_HOST=/path/to/pico-ga100vfi/host python3 -I tests/test_runner.py"""
+import os as _os_g, sys as _sys_g
+_tdir_g = _os_g.path.dirname(_os_g.path.abspath(__file__))
+if _tdir_g not in _sys_g.path:
+    _sys_g.path.insert(0, _tdir_g)
+import _hw_guard as _HW_GUARD  # noqa: E402
+_HW_GUARD.bootstrap_test_process(__file__)
 import ast
 import json
 import os

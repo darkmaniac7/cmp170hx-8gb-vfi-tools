@@ -15,6 +15,11 @@ import os
 import shutil
 import subprocess
 import sys
+_TESTS_DIR_G = os.path.dirname(os.path.abspath(__file__))
+if _TESTS_DIR_G not in sys.path:
+    sys.path.insert(0, _TESTS_DIR_G)
+import _hw_guard as _HW_GUARD  # noqa: E402
+_HW_GUARD.bootstrap_test_process(__file__)
 import tempfile
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))

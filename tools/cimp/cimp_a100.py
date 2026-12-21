@@ -15,14 +15,18 @@ from contextlib import contextmanager
 from datetime import datetime, timezone
 import fcntl
 import hashlib
+import importlib.util
 import json
+import errno
 import math
+import mmap
 import os
 from pathlib import Path
 import re
 import shlex
 import shutil
 import signal
+import stat
 import struct
 import subprocess
 import sys
@@ -31,8 +35,9 @@ import tempfile
 import urllib.error
 import urllib.request
 
+_PCI_SYSFS_DEVICES_ROOT = "/sys/bus/pci/devices"
 ALLOWED_PCI_DEVICES = (0x20C2, 0x20B5)
-INFOROM_SUPPORTED_DEVICES = (0x20C2, 0x20B5, 0x2082)
+INFOROM_SUPPORTED_DEVICES = (0x20C2, 0x20B5, 0x2082, 0x20F1)
 MIN_MMIO_64BIT_BYTES = 128 * (1024 ** 3)  # 128 GiB
 MIN_STOCK_ROM_BYTES = 256 * 1024
 A100_KIT_DEFAULT_URL = "https://cmp.wiki/downloads/a100-kit"
@@ -535,13 +540,14 @@ def patch_ifr(data: bytes, *, enable_ecc: bool = False, target_pci_did: int | No
         if len(img) != 64 or img[:8] != b"IMG\x01\x00\x40\x00\x00":
             raise ValueError("Unvalidated IMG object format; refusing to update IMG.pciDeviceId")
         cur_did, cur_vid = struct.unpack_from("<HH", img, 24)
-        if cur_did not in (0x20C2, 0x20B5, 0x2082) or cur_vid != 0x10DE:
+        if cur_did not in (0x20C2, 0x20B5, 0x2082, 0x20F1) or cur_vid != 0x10DE:
             raise ValueError(
                 "Unvalidated IMG PCI ID fields at +24/+26 (did=%#06x vid=%#06x); refusing to update IMG.pciDeviceId"
                 % (cur_did, cur_vid)
             )
         if cur_did != target_pci_did:
             struct.pack_into("<H", img, 24, target_pci_did)
+            # Preserve existing IMG subsystem ID (0x1557 on 10GB -> 0x20F1 matches lab-proven Pass-1 IFR byte-for-byte).
             img_off = next(
                 struct.unpack_from("<H", patched, slot + 3)[0]
                 for slot in IFR_DIRECTORY if patched[slot:slot + 3] == b"IMG"
@@ -631,35 +637,117 @@ def die_id_sha256_from_snapshot(snap_or_path) -> str:
     return die_id_sha256_from_rows(words)
 
 
-def read_live_die_id_sha256(bdf: str) -> str:
-    """Read live die-ID fuse rows 8..15 via BAR0 under cardlock if memory decode is enabled; returns '' if decode is off."""
+def read_live_die_id_sha256(bdf: str, *, _locked: bool = False) -> str:
+    """Read live die-ID fuse rows 8..15 via BAR0 under cardlock if memory decode is enabled; returns '' if decode is off.
+
+    Uses cardlock/vfi_common/vfi_snap when already available on PYTHONPATH, and falls
+    back to self-contained stdlib BAR0 reads on freshly staged benches where only cimp_a100.py is present.
+    """
     norm = normalize_bdf(bdf)
-    tools_dir = str(Path(__file__).resolve().parent.parent)
-    if tools_dir not in sys.path:
-        sys.path.insert(0, tools_dir)
-    import cardlock
-    import vfi_common as vc
-    import vfi_snap as vs
-    lock_fd = cardlock.take(cardlock.LOCK_PATH)
+    # Never insert parent/wildcard burn-* directories at sys.path[0] (would shadow stdlib or pick stale pins).
+    # Use already-configured PYTHONPATH when present, otherwise fall back to the strict stdlib BAR0 reader below.
     try:
-        cmd = vc.cfg_dword(norm, 4) & 0xFFFF
-        if not (cmd & 2):
-            return ""
-        with vc.Bar0(norm) as bar:
-            mv32 = memoryview(bar.mm).cast("I")
+        import cardlock
+        import vfi_common as vc
+        import vfi_snap as vs
+        has_vfi = True
+    except (ImportError, SystemExit):
+        has_vfi = False
+
+    if has_vfi:
+        lock_fd = None if _locked else cardlock.take(cardlock.LOCK_PATH)
+        try:
+            cmd = vc.cfg_dword(norm, 4) & 0xFFFF
+            if not (cmd & 2):
+                return ""
+            with vc.Bar0(norm) as bar:
+                mv32 = memoryview(bar.mm).cast("I")
+                try:
+                    gate = vs.Gate(mv32, allow_rows=True)
+                    if not vs.ctrl_idle(gate.rd(vs.CTRL)):
+                        raise RuntimeError("fuse controller is not idle before live die-ID read")
+                    got = vs.read_fuse_rows(
+                        gate.rd, gate.wr, lambda: vs.ctrl_idle(gate.rd(vs.CTRL)), vs.DIE_ID_ROWS, stop=gate.stop,
+                    )
+                finally:
+                    mv32.release()
+        finally:
+            if lock_fd is not None:
+                os.close(lock_fd)
+        words = [got[r] for r in range(8, 16)]
+        return die_id_sha256_from_rows(words)
+
+    # Self-contained stdlib fallback for freshly staged benches without cardlock/vfi_snap on PYTHONPATH.
+    lock_cm = contextmanager(lambda: (yield))() if _locked else _cardlock_flock()
+    with lock_cm:
+        dev_dir = Path(_PCI_SYSFS_DEVICES_ROOT) / norm
+        cfg_p = dev_dir / "config"
+        if cfg_p.is_file():
+            with cfg_p.open("rb") as fh:
+                hdr = fh.read(6)
+            if len(hdr) >= 6:
+                cfg_vid, _cfg_did, cfg_cmd = struct.unpack_from("<HHH", hdr, 0)
+                if cfg_vid == 0xFFFF or cfg_cmd == 0xFFFF:
+                    raise RuntimeError("PCIe link to %s is down (config reads 0xFFFF)" % norm)
+                if (cfg_cmd & 0x2) == 0:
+                    return ""
+        res0 = dev_dir / "resource0"
+        if not res0.exists():
+            raise RuntimeError("BAR0 resource0 missing for %s" % norm)
+        fd = os.open(str(res0), os.O_RDWR | os.O_SYNC)
+        mm = None
+        try:
+            mm = mmap.mmap(fd, _BAR0_SPAN_A100, mmap.MAP_SHARED, mmap.PROT_READ | mmap.PROT_WRITE, offset=0)
+
+            def _rd_raw(off: int) -> int:
+                return struct.unpack_from("<I", mm, off)[0]
+
+            def _rd_chk(off: int) -> int:
+                v = _rd_raw(off)
+                if _is_bar0_poison(v):
+                    raise RuntimeError("BAR0 poisoned read at 0x%06x: 0x%08x" % (off, v))
+                return v
+
+            def _wr(off: int, val: int) -> None:
+                struct.pack_into("<I", mm, off, val & 0xFFFFFFFF)
+
+            def _idle() -> bool:
+                c = _rd_chk(_REG_FUSECTRL)
+                return ((c >> 16) & 0x1F) == 4 and (c & 3) == 0
+
+            def _wait_idle() -> None:
+                dl = time.monotonic() + 0.25
+                while not _idle():
+                    if time.monotonic() >= dl:
+                        raise RuntimeError("fuse controller timed out waiting for idle during live die-ID read")
+                    time.sleep(0.001)
+
+            _wait_idle()
+            dc = _rd_chk(_REG_DEBUGCTRL)
+            if dc != 0:
+                raise RuntimeError("DEBUGCTRL=0x%08x != 0 before live die-ID read" % dc)
+            orig_addr = _rd_raw(_REG_FUSEADDR)
+            words = []
             try:
-                gate = vs.Gate(mv32, allow_rows=True)
-                if not vs.ctrl_idle(gate.rd(vs.CTRL)):
-                    raise RuntimeError("fuse controller is not idle before live die-ID read")
-                got = vs.read_fuse_rows(
-                    gate.rd, gate.wr, lambda: vs.ctrl_idle(gate.rd(vs.CTRL)), vs.DIE_ID_ROWS, stop=gate.stop,
-                )
+                for row in range(8, 16):
+                    _wait_idle()
+                    _wr(_REG_FUSEADDR, row)
+                    if _rd_chk(_REG_FUSEADDR) != row:
+                        raise RuntimeError("FUSEADDR failed to latch row %d" % row)
+                    _wr(_REG_FUSECTRL, 0x1)
+                    _wait_idle()
+                    words.append(_rd_raw(_REG_FUSERDATA))
             finally:
-                mv32.release()
-    finally:
-        os.close(lock_fd)
-    words = [got[r] for r in range(8, 16)]
-    return die_id_sha256_from_rows(words)
+                try:
+                    if 0 <= orig_addr < 512 and _idle():
+                        _wr(_REG_FUSEADDR, orig_addr)
+                except Exception:
+                    pass
+        finally:
+            if mm is not None:
+                mm.close()
+            os.close(fd)
+        return die_id_sha256_from_rows(words)
 
 
 def create_backup_manifest(backup_dir: str | Path, rom_name: str, ifr_name: str,
@@ -823,11 +911,11 @@ def run_preflight(
     if sys_module_nvidia is None:
         sys_module_nvidia = False if remote_probe else Path("/sys/module/nvidia").exists()
     if bound_driver is None and norm_bdf and not remote_probe:
-        drv_link = Path("/sys/bus/pci/devices") / norm_bdf / "driver"
+        drv_link = Path(_PCI_SYSFS_DEVICES_ROOT) / norm_bdf / "driver"
         bound_driver = drv_link.resolve().name if drv_link.is_symlink() else None
     ok_drv, drv_msg = check_driverless(modules_text, sys_module_nvidia=bool(sys_module_nvidia), bound_driver=bound_driver)
     if class_hex is None and norm_bdf and not remote_probe:
-        cls_p = Path("/sys/bus/pci/devices") / norm_bdf / "class"
+        cls_p = Path(_PCI_SYSFS_DEVICES_ROOT) / norm_bdf / "class"
         try:
             class_hex = cls_p.read_text(encoding="utf-8").strip()
         except OSError:
@@ -995,7 +1083,7 @@ def _run_nvflash(executable: str, bdf: str, log: Path, *arguments: str | Path) -
 
 def _check_live_device(bdf: str, allowed_devices=ALLOWED_PCI_DEVICES) -> dict:
     norm = normalize_bdf(bdf)
-    dev_dir = Path("/sys/bus/pci/devices") / norm
+    dev_dir = Path(_PCI_SYSFS_DEVICES_ROOT) / norm
     if not dev_dir.is_dir():
         raise ValueError("PCI device %s not found in sysfs" % norm)
     cfg_p = dev_dir / "config"
@@ -1130,29 +1218,11 @@ def _cmd_backup(a, profile: str = "default") -> int:
     if not ok_elf:
         print("REFUSED: %s" % elf_msg, file=sys.stderr)
         return 1
-    try:
-        ident = _check_live_device(a.bdf, ALLOWED_PCI_DEVICES)
-    except ValueError as e:
-        print("REFUSED: %s" % e, file=sys.stderr)
-        return 1
     bdir = Path(os.path.abspath(os.path.expanduser(a.backup_dir)))
-    bdir.mkdir(parents=True, exist_ok=True)
-    os.chmod(str(bdir), 0o700)
     prefix = re.sub(r"[^A-Za-z0-9._-]+", "-", a.card or "card").strip("-") or "card"
     rom_path = bdir / ("%s-stock.rom" % prefix)
     ifr_path = bdir / ("%s-stock.ifr" % prefix)
     log_path = bdir / ("%s-backup.log" % prefix)
-    if rom_path.exists() or ifr_path.exists():
-        print("REFUSED: backup file(s) already exist in %s; use a fresh backup directory" % bdir, file=sys.stderr)
-        return 1
-    if _run_nvflash(a.flasher, ident["bdf"], log_path, "--save", rom_path) != 0 or not rom_path.is_file():
-        print("REFUSED: nvflash --save .rom failed; see %s" % log_path, file=sys.stderr)
-        return 1
-    os.chmod(str(rom_path), 0o600)
-    if _run_nvflash(a.flasher, ident["bdf"], log_path, "--save", ifr_path) != 0 or not ifr_path.is_file():
-        print("REFUSED: nvflash --save .ifr failed; see %s" % log_path, file=sys.stderr)
-        return 1
-    os.chmod(str(ifr_path), 0o600)
     snap_did = ""
     if getattr(a, "snapshot", ""):
         try:
@@ -1161,9 +1231,38 @@ def _cmd_backup(a, profile: str = "default") -> int:
             print("REFUSED: invalid --snapshot for backup die-ID binding: %s" % e, file=sys.stderr)
             return 1
     try:
-        live_did = read_live_die_id_sha256(ident["bdf"])
-    except Exception as e:
-        print("REFUSED: live die-ID read failed (%s); refusing to skip live card identity check" % e, file=sys.stderr)
+        with _cardlock_flock():
+            if rom_path.exists() or ifr_path.exists():
+                print("REFUSED: backup file(s) already exist in %s; use a fresh backup directory" % bdir, file=sys.stderr)
+                return 1
+            ident = _check_live_device(a.bdf, ALLOWED_PCI_DEVICES)
+            bdir.mkdir(parents=True, exist_ok=True)
+            os.chmod(str(bdir), 0o700)
+            try:
+                rc_rom = _run_nvflash(a.flasher, ident["bdf"], log_path, "--save", rom_path)
+            except OSError as e:
+                print("REFUSED: nvflash --save .rom exec failed (%s)" % e, file=sys.stderr)
+                return 1
+            if rc_rom != 0 or not rom_path.is_file():
+                print("REFUSED: nvflash --save .rom failed; see %s" % log_path, file=sys.stderr)
+                return 1
+            os.chmod(str(rom_path), 0o600)
+            try:
+                rc_ifr = _run_nvflash(a.flasher, ident["bdf"], log_path, "--save", ifr_path)
+            except OSError as e:
+                print("REFUSED: nvflash --save .ifr exec failed (%s)" % e, file=sys.stderr)
+                return 1
+            if rc_ifr != 0 or not ifr_path.is_file():
+                print("REFUSED: nvflash --save .ifr failed; see %s" % log_path, file=sys.stderr)
+                return 1
+            os.chmod(str(ifr_path), 0o600)
+            try:
+                live_did = read_live_die_id_sha256(ident["bdf"], _locked=True)
+            except Exception as e:
+                print("REFUSED: live die-ID read failed (%s); refusing to skip live card identity check" % e, file=sys.stderr)
+                return 1
+    except ValueError as e:
+        print("REFUSED: %s" % e, file=sys.stderr)
         return 1
     if snap_did and live_did and snap_did != live_did:
         print("REFUSED: --snapshot die_id_sha256 (%s...) does not match live GPU (%s...)" % (snap_did[:12], live_did[:12]), file=sys.stderr)
@@ -1184,7 +1283,7 @@ def _cmd_backup(a, profile: str = "default") -> int:
     return 0
 
 
-def _cmd_flash_vbios(a, profile: str = "default") -> int:
+def _cmd_flash_vbios(a, profile: str = "default", *, _locked: bool = False) -> int:
     rp = resolve_a100_paths(profile, a.card or "", flasher=a.flasher or "", rom=a.rom or "", backup_dir=a.backup_dir or "")
     a.flasher = rp["flasher"]
     a.rom = rp["rom"]
@@ -1206,6 +1305,17 @@ def _cmd_flash_vbios(a, profile: str = "default") -> int:
     lspci_text = Path(a.lspci_file).read_text(encoding="utf-8", errors="replace") if a.lspci_file else None
     mods_text = Path(a.modules_file).read_text(encoding="utf-8", errors="replace") if a.modules_file else None
     offline_mode = bool(a.modules_file)
+    if offline_mode or _locked:
+        return _cmd_flash_vbios_inner(a, iomem_text, lspci_text, mods_text, offline_mode)
+    try:
+        with _cardlock_flock():
+            return _cmd_flash_vbios_inner(a, iomem_text, lspci_text, mods_text, offline_mode)
+    except ValueError as e:
+        print("REFUSED: %s" % e, file=sys.stderr)
+        return 1
+
+
+def _cmd_flash_vbios_inner(a, iomem_text, lspci_text, mods_text, offline_mode: bool) -> int:
     # Require live PCI device 10de:20b5 before -6 (never flash A100 ROM onto an un-flipped 0x20C2 card).
     if offline_mode:
         if getattr(a, "device_hex", ""):
@@ -1233,7 +1343,7 @@ def _cmd_flash_vbios(a, profile: str = "default") -> int:
     live_did = ""
     if not offline_mode:
         try:
-            live_did = read_live_die_id_sha256(a.bdf)
+            live_did = read_live_die_id_sha256(a.bdf, _locked=True)
         except Exception as e:
             print("REFUSED: live die-ID read failed (%s); refusing to skip live card identity check" % e, file=sys.stderr)
             return 1
@@ -1293,12 +1403,613 @@ def _cmd_flash_vbios(a, profile: str = "default") -> int:
         print("ERROR: VBIOS flash failed (rc=%d); DO NOT power off blindly; inspect %s" % (rc2, log_path), file=sys.stderr)
         return 1
     print("VBIOS flash complete (log: %s)." % log_path)
-    print("Next step: full cold power cycle (45s OFFWAIT), confirm lspci shows 10de:20b5 with 128 GiB BAR1, "
-          "then run `cimp a100 patch-inforom` if EEN/ECC provisioning is needed.")
+    print("Next step: full cold power cycle (45s OFFWAIT), confirm lspci shows the target A100 device ID "
+          "(10de:20b5 / 128 GiB BAR1 or 10de:20f1 / 64 GiB BAR1); run `cimp a100 patch-inforom` if needed.")
     return 0
 
 
-def _cmd_patch_inforom(a) -> int:
+
+_A100_SHARED_LOCK_PATH = Path("/run/lock/vfi-burn.lock")
+_A100_40G_SUBSYS_ALLOWLIST = frozenset({0x145F})
+_BAR0_SPAN_A100 = 0x01000000
+_REG_GFW_BOOT = 0x118234
+_REG_FUSECTRL = 0x820000
+_REG_FUSEADDR = 0x820004
+_REG_FUSERDATA = 0x820008
+_REG_EN_SW_OVERRIDE = 0x820040
+_REG_IFF_RECORD = 0x820050
+_REG_DEBUGCTRL = 0x820060
+_REG_IFF_SW_FUSING = 0x820088
+_REG_OPT_ECC_EN = 0x820228
+_IFF_RECORD_FACTORY = 0x01FB01E8
+_ECID_REG_OFFS = (
+    ("vendor", 0x82025C),
+    ("fab", 0x820260),
+    ("lot0", 0x820264),
+    ("lot1", 0x820268),
+    ("wafer", 0x82026C),
+    ("x", 0x820270),
+    ("y", 0x820274),
+)
+
+
+def _is_repo_ten_gb_module(mod, expected_rel: str) -> bool:
+    """Return True ONLY when mod.__spec__.origin and mod.__file__ are the exact non-symlinked repo tools/ten_gb/<expected_rel>."""
+    if mod is None:
+        return False
+    spec = getattr(mod, "__spec__", None)
+    origin = getattr(spec, "origin", None) if spec is not None else None
+    mod_file = getattr(mod, "__file__", None)
+    if not origin or not isinstance(origin, str) or origin in ("built-in", "frozen"):
+        return False
+    if not mod_file or not isinstance(mod_file, str):
+        return False
+    try:
+        here_p = Path(__file__).resolve()
+        if not (here_p.parent.name == "cimp" and len(here_p.parents) > 1 and here_p.parents[1].name == "tools"):
+            return False
+        tools_dir = here_p.parents[1]
+        tgb_dir = tools_dir / "ten_gb"
+        expected_raw = tgb_dir / expected_rel
+        if tgb_dir.is_symlink() or expected_raw.is_symlink() or not expected_raw.is_file():
+            return False
+        raw_p = Path(origin)
+        file_p = Path(mod_file)
+        if raw_p.is_symlink() or raw_p.parent.is_symlink() or file_p.is_symlink() or file_p.parent.is_symlink():
+            return False
+        exp_res = expected_raw.resolve()
+        return raw_p.resolve() == exp_res and file_p.resolve() == exp_res
+    except OSError:
+        return False
+
+
+def _is_valid_repo_ten_gb_entry(mod_name: str, mod) -> bool:
+    """Return True ONLY when a sys.modules entry for ten_gb or ten_gb.* belongs to this repo's tools/ten_gb."""
+    if mod_name == "ten_gb":
+        if not _is_repo_ten_gb_module(mod, "__init__.py"):
+            return False
+        try:
+            exp_dir = Path(mod.__spec__.origin).resolve().parent
+            return [Path(p).resolve() for p in list(getattr(mod, "__path__", []))] == [exp_dir]
+        except (OSError, TypeError, AttributeError):
+            return False
+    if not mod_name.startswith("ten_gb."):
+        return False
+    sub = mod_name[len("ten_gb."):]
+    parts = sub.split(".")
+    if not sub or any(not p or p in (".", "..") or "/" in p or "\\" in p for p in parts):
+        return False
+    rel_base = "/".join(parts)
+    return _is_repo_ten_gb_module(mod, rel_base + ".py") or _is_repo_ten_gb_module(mod, rel_base + "/__init__.py")
+
+
+def _is_valid_repo_ten_gb_spec(mod_name: str, spec) -> bool:
+    if spec is None:
+        return False
+    origin = getattr(spec, "origin", None)
+    if not origin:
+        return False
+    import importlib.machinery as _im
+    loader = getattr(spec, "loader", None)
+    if type(loader) is not _im.SourceFileLoader or getattr(loader, "path", None) != origin:
+        return False
+    if mod_name == "ten_gb":
+        rel_cands = ("__init__.py",)
+    elif mod_name.startswith("ten_gb."):
+        sub = mod_name[len("ten_gb."):]
+        parts = sub.split(".")
+        if not sub or any(not p or p in (".", "..") or "/" in p or "\\" in p for p in parts):
+            return False
+        rel_base = "/".join(parts)
+        rel_cands = (rel_base + ".py", rel_base + "/__init__.py")
+    else:
+        return False
+    try:
+        here_p = Path(__file__).resolve()
+        if not (here_p.parent.name == "cimp" and len(here_p.parents) > 1 and here_p.parents[1].name == "tools"):
+            return False
+        tools_dir = here_p.parents[1]
+        ten_gb_dir = tools_dir / "ten_gb"
+        if ten_gb_dir.is_symlink():
+            return False
+        raw_p = Path(origin)
+        if raw_p.is_symlink() or raw_p.parent.is_symlink():
+            return False
+        raw_res = raw_p.resolve()
+        matched_exp = None
+        for rel_file in rel_cands:
+            exp_raw = ten_gb_dir / rel_file
+            if exp_raw.is_symlink() or exp_raw.parent.is_symlink():
+                continue
+            if raw_res == exp_raw.resolve():
+                matched_exp = exp_raw.resolve()
+                break
+        if matched_exp is None:
+            return False
+        if mod_name == "ten_gb":
+            locs = list(getattr(spec, "submodule_search_locations", None) or ())
+            if [Path(p).resolve() for p in locs] != [matched_exp.parent]:
+                return False
+        return True
+    except (OSError, TypeError, ValueError):
+        return False
+
+
+def _load_validated_spec(mod_name: str, spec) -> None:
+    """Bind and execute an already-validated repo SourceFileLoader spec directly (prevents meta_path TOCTOU)."""
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[mod_name] = mod
+    try:
+        spec.loader.exec_module(mod)
+    except Exception:
+        if sys.modules.get(mod_name) is mod:
+            sys.modules.pop(mod_name, None)
+        raise
+    if "." in mod_name:
+        parent_name, attr = mod_name.rsplit(".", 1)
+        parent_mod = sys.modules.get(parent_name)
+        if parent_mod is not None:
+            setattr(parent_mod, attr, mod)
+
+
+def _assert_repo_ten_gb_specs(names: tuple[str, ...]) -> None:
+    """Verify and directly load repo tools/ten_gb specs via exact SourceFileLoader before callers import them.
+    Blocks SourceFileLoader subclasses and honest-then-foreign meta_path TOCTOU finders (does not isolate
+    malicious code inside a third-party finder's find_spec body already registered on sys.meta_path)."""
+    _assert_repo_ten_gb_modules()
+    if "ten_gb" not in sys.modules:
+        pkg_spec = importlib.util.find_spec("ten_gb")
+        if not _is_valid_repo_ten_gb_spec("ten_gb", pkg_spec):
+            orig = getattr(pkg_spec, "origin", None)
+            raise ValueError("refusing externally resolved or symlinked module ten_gb (%s)" % (orig,))
+        _load_validated_spec("ten_gb", pkg_spec)
+        _assert_repo_ten_gb_modules(("ten_gb",))
+    for req in names:
+        if req == "ten_gb":
+            continue
+        if req in sys.modules:
+            if not _is_valid_repo_ten_gb_entry(req, sys.modules[req]):
+                orig = getattr(getattr(sys.modules[req], "__spec__", None), "origin", None) or getattr(sys.modules[req], "__file__", None)
+                raise ValueError("refusing externally loaded or symlinked module %s (%s)" % (req, orig))
+            continue
+        spec = importlib.util.find_spec(req)
+        if not _is_valid_repo_ten_gb_spec(req, spec):
+            orig = getattr(spec, "origin", None)
+            raise ValueError("refusing externally resolved or symlinked module %s (%s)" % (req, orig))
+        _load_validated_spec(req, spec)
+        _assert_repo_ten_gb_modules((req,))
+
+
+def _assert_repo_ten_gb_modules(required_names: tuple[str, ...] = ()) -> None:
+    """Raise ValueError if ANY loaded ten_gb / ten_gb.* module in sys.modules is outside this repo's tools/ten_gb."""
+    for name, mod in list(sys.modules.items()):
+        if name == "ten_gb" or name.startswith("ten_gb."):
+            if not _is_valid_repo_ten_gb_entry(name, mod):
+                orig = getattr(getattr(mod, "__spec__", None), "origin", None) or getattr(mod, "__file__", None)
+                raise ValueError("refusing externally loaded or symlinked module %s (%s)" % (name, orig))
+    for req in required_names:
+        mod = sys.modules.get(req)
+        if not _is_valid_repo_ten_gb_entry(req, mod):
+            orig = getattr(getattr(mod, "__spec__", None), "origin", None) or getattr(mod, "__file__", None)
+            raise ValueError("refusing missing or externally loaded module %s (%s)" % (req, orig))
+
+
+def _resolve_cardlock_path() -> Path:
+    """Resolve /run/lock/vfi-burn.lock without importing ten_gb (honors already-loaded repo sim/test hook only)."""
+    b0 = sys.modules.get("ten_gb.bar0")
+    if _is_repo_ten_gb_module(b0, "bar0.py"):
+        ov = getattr(b0, "_TEST_LOCK_PATH_OVERRIDE", None)
+        if ov is not None:
+            return Path(ov)
+    sim_mod = sys.modules.get("ten_gb.sim")
+    if _is_repo_ten_gb_module(sim_mod, "sim.py"):
+        active = sim_mod.active_sim()
+        if active is not None:
+            return Path(active.root) / "sim_hardware.lock"
+    return _A100_SHARED_LOCK_PATH
+
+
+@contextmanager
+def _cardlock_flock():
+    """Self-contained non-reentrant stdlib exclusive flock on /run/lock/vfi-burn.lock (compatible with cardlock.py and ten_gb)."""
+
+    p = _resolve_cardlock_path()
+    parent = p.parent
+    if parent.is_symlink():
+        raise ValueError("Refusing symlinked hardware lock directory: %s" % parent)
+    if not parent.exists():
+        os.makedirs(str(parent), mode=0o700, exist_ok=True)
+    pst = os.lstat(str(parent))
+    if not stat.S_ISDIR(pst.st_mode):
+        raise ValueError("Hardware lock parent is not a directory: %s" % parent)
+    uid = os.geteuid()
+    if uid == 0 and pst.st_uid != 0:
+        raise ValueError("Hardware lock directory %s is owned by uid %d, expected root (0)" % (parent, pst.st_uid))
+    oflags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0) | os.O_CLOEXEC
+    try:
+        fd = os.open(str(p), oflags, 0o600)
+    except OSError as exc:
+        raise ValueError("Cannot open hardware lock %s safely: %s" % (p, exc)) from exc
+    locked = False
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_uid != uid:
+            raise ValueError("Hardware lock %s is not a regular file owned by uid %d" % (p, uid))
+        if (st.st_mode & 0o777) != 0o600:
+            os.fchmod(fd, 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            locked = True
+        except OSError as exc:
+            if exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK):
+                raise ValueError("Another hardware operation holds %s" % p) from None
+            raise ValueError("Hardware lock %s failed: %s" % (p, exc)) from exc
+        yield
+    finally:
+        try:
+            if locked:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
+
+
+def _is_bar0_poison(val: int) -> bool:
+    return val == 0xFFFFFFFF or (val & 0xFFFF0000) in (0xBADF0000, 0xBAD00000)
+
+
+def _decode_ecid_words_stdlib(words: dict[str, int]) -> str:
+    raw = [words[k] for k, _ in _ECID_REG_OFFS]
+    if not any(raw) or any(_is_bar0_poison(w) for w in raw):
+        raise ValueError("Invalid ECID register words: %s" % [hex(w) for w in raw])
+    lot = (words["lot1"] << 32) | words["lot0"]
+    return "L%X-W%d-X%d-Y%d" % (lot, words["wafer"], words["x"], words["y"])
+
+
+def _wake_pci_device_stdlib(norm_bdf: str) -> None:
+    """Wake runtime PM and enable PCI BAR0 memory decode (bootrun.sh:455 / cimp_plan.py:8526 recipe).
+
+    Always checks config space for link-down (0xFFFF) before issuing any wake writes so a crashed card
+    is never probed. If PCI COMMAND bit 1 is still clear, invokes setpci COMMAND=0x0002:0x0002.
+    """
+    dev_dir = Path(_PCI_SYSFS_DEVICES_ROOT) / norm_bdf
+    if not dev_dir.is_dir():
+        raise ValueError("PCI device %s not found in sysfs" % norm_bdf)
+    cfg_p = dev_dir / "config"
+    if cfg_p.is_file():
+        with cfg_p.open("rb") as fh:
+            hdr = fh.read(6)
+        if len(hdr) >= 6:
+            cfg_vid, _cfg_did, cfg_cmd = struct.unpack_from("<HHH", hdr, 0)
+            if cfg_vid == 0xFFFF or cfg_cmd == 0xFFFF:
+                raise ValueError("PCIe link to %s is down (config reads 0xFFFF)" % norm_bdf)
+    pwr_ctrl = dev_dir / "power" / "control"
+    if pwr_ctrl.exists():
+        try:
+            pwr_ctrl.write_text("on\n", encoding="utf-8")
+        except OSError:
+            pass
+    rt_stat = dev_dir / "power" / "runtime_status"
+    if rt_stat.is_file():
+        dl = time.monotonic() + 0.05
+        while time.monotonic() < dl:
+            try:
+                if rt_stat.read_text(encoding="utf-8", errors="ignore").strip() != "suspended":
+                    break
+            except OSError:
+                break
+            time.sleep(0.005)
+    en_p = dev_dir / "enable"
+    if en_p.is_file():
+        try:
+            if en_p.read_text(encoding="utf-8", errors="ignore").strip() == "0":
+                en_p.write_text("1\n", encoding="utf-8")
+        except OSError:
+            pass
+    if cfg_p.is_file():
+        with cfg_p.open("rb") as fh:
+            hdr = fh.read(6)
+        if len(hdr) >= 6:
+            cfg_vid, _cfg_did, cfg_cmd = struct.unpack_from("<HHH", hdr, 0)
+            if cfg_vid == 0xFFFF or cfg_cmd == 0xFFFF:
+                raise ValueError("PCIe link to %s is down (config reads 0xFFFF)" % norm_bdf)
+            if (cfg_cmd & 0x2) == 0:
+                try:
+                    subprocess.run(
+                        ["setpci", "-s", norm_bdf, "COMMAND=0x0002:0x0002"],
+                        stdin=subprocess.DEVNULL,
+                        capture_output=True,
+                        text=True,
+                        timeout=10,
+                        check=False,
+                    )
+                except OSError:
+                    pass
+
+
+def _read_bar0_inforom_guard(bdf: str, *, need_ecid: bool = False) -> dict:
+    """Read live SW-IFF, GFW, OPT_ECC_EN, and OTP rows 6/7 via BAR0 (stdlib-only on real hardware).
+
+    Zero ten_gb dependency on real 8 GB benches (works standalone when only cimp_a100.py is staged,
+    allows pci-stub or unbound devices, and wakes cold-boot PCI memory decode before BAR0 mmap).
+    When ten_gb.bar0 is already loaded in-process with an active simulator or mocked FuseBank,
+    delegates to that bank so unit tests continue to work without real sysfs.
+    """
+    b0 = sys.modules.get("ten_gb.bar0")
+    sim_mod = sys.modules.get("ten_gb.sim")
+    use_ten_gb_bank = False
+    if _is_repo_ten_gb_module(b0, "bar0.py"):
+        sim_active = (_is_repo_ten_gb_module(sim_mod, "sim.py") and sim_mod.active_sim() is not None)
+        bank_patched = (getattr(b0.FuseBank, "__module__", "") != "ten_gb.bar0")
+        use_ten_gb_bank = bool(sim_active or bank_patched)
+
+    if use_ten_gb_bank:
+        fb = None
+        try:
+            fb = b0.FuseBank(bdf, allow_writes=False)
+            en_sw = int(fb.rd(_REG_EN_SW_OVERRIDE))
+            iff_sw = int(fb.rd(_REG_IFF_SW_FUSING))
+            iff_rec = int(fb.rd(_REG_IFF_RECORD))
+            gfw_raw = int(fb.rd_checked(_REG_GFW_BOOT))
+            opt_ecc = int(fb.rd_checked(_REG_OPT_ECC_EN)) & 1
+            r6 = int(fb.read_row(6))
+            r7 = int(fb.read_row(7))
+            ecid_human = ""
+            if need_ecid:
+                ecid_human, _, _ = b0.read_ecid(fb)
+        finally:
+            if fb is not None:
+                fb.close()
+    else:
+        norm = normalize_bdf(bdf)
+        _wake_pci_device_stdlib(norm)
+        dev_dir = Path(_PCI_SYSFS_DEVICES_ROOT) / norm
+        cfg_p = dev_dir / "config"
+        if cfg_p.is_file():
+            with cfg_p.open("rb") as fh:
+                hdr = fh.read(6)
+            if len(hdr) >= 6:
+                cfg_vid, _cfg_did, cfg_cmd = struct.unpack_from("<HHH", hdr, 0)
+                if cfg_vid == 0xFFFF or cfg_cmd == 0xFFFF:
+                    raise ValueError("PCIe link to %s is down (config reads 0xFFFF)" % norm)
+                if (cfg_cmd & 0x2) == 0:
+                    raise ValueError(
+                        "BAR0 memory decode (PCI COMMAND bit 1) is off on %s "
+                        "(run: setpci -s %s COMMAND=0x0002:0x0002)" % (norm, norm)
+                    )
+        res0 = dev_dir / "resource0"
+        if not res0.exists():
+            raise ValueError("BAR0 resource0 missing for %s" % norm)
+        fd = os.open(str(res0), os.O_RDWR | os.O_SYNC)
+        mm = None
+        try:
+            mm = mmap.mmap(fd, _BAR0_SPAN_A100, mmap.MAP_SHARED, mmap.PROT_READ | mmap.PROT_WRITE, offset=0)
+
+            def _rd_raw(off: int) -> int:
+                return struct.unpack_from("<I", mm, off)[0]
+
+            def _rd_checked(off: int) -> int:
+                v = _rd_raw(off)
+                if _is_bar0_poison(v):
+                    raise ValueError("BAR0 poisoned read at 0x%06x: 0x%08x" % (off, v))
+                return v
+
+            def _wr(off: int, val: int) -> None:
+                struct.pack_into("<I", mm, off, val & 0xFFFFFFFF)
+
+            def _wait_idle(timeout_s: float = 0.25) -> None:
+                deadline = time.monotonic() + timeout_s
+                while True:
+                    ctrl = _rd_checked(_REG_FUSECTRL)
+                    if ((ctrl >> 16) & 0x1F) == 4:
+                        return
+                    if time.monotonic() >= deadline:
+                        raise ValueError("FUSECTRL timeout waiting for idle (0x%08x)" % ctrl)
+                    time.sleep(0.001)
+
+            def _read_row(row: int) -> int:
+                _wait_idle()
+                _wr(_REG_FUSEADDR, row)
+                if _rd_checked(_REG_FUSEADDR) != row:
+                    raise ValueError("FUSEADDR failed to latch row %d" % row)
+                _wr(_REG_FUSECTRL, 0x1)
+                _wait_idle()
+                return _rd_raw(_REG_FUSERDATA)
+
+            en_sw = _rd_checked(_REG_EN_SW_OVERRIDE)
+            iff_sw = _rd_checked(_REG_IFF_SW_FUSING)
+            iff_rec = _rd_checked(_REG_IFF_RECORD)
+            gfw_raw = _rd_checked(_REG_GFW_BOOT)
+            opt_ecc = _rd_checked(_REG_OPT_ECC_EN) & 1
+            _wait_idle()
+            dc = _rd_checked(_REG_DEBUGCTRL)
+            if dc != 0:
+                raise ValueError("DEBUGCTRL=0x%08x != 0 before fuse read on %s" % (dc, norm))
+            orig_addr = _rd_raw(_REG_FUSEADDR)
+            try:
+                r6 = _read_row(6)
+                r7 = _read_row(7)
+            finally:
+                try:
+                    c_end = _rd_checked(_REG_FUSECTRL)
+                    if 0 <= orig_addr < 512 and ((c_end >> 16) & 0x1F) == 4 and (c_end & 3) == 0:
+                        _wr(_REG_FUSEADDR, orig_addr)
+                except Exception:
+                    pass
+            ecid_human = ""
+            if need_ecid:
+                ea = {k: _rd_checked(off) for k, off in _ECID_REG_OFFS}
+                eb = {k: _rd_checked(off) for k, off in _ECID_REG_OFFS}
+                if ea != eb:
+                    raise ValueError("Consecutive ECID reads disagreed on %s" % norm)
+                ecid_human = _decode_ecid_words_stdlib(ea)
+        finally:
+            if mm is not None:
+                mm.close()
+            os.close(fd)
+
+    live_sw: list[str] = []
+    if (en_sw & 1) != 0:
+        live_sw.append("EN_SW_OVERRIDE=0x%08x" % en_sw)
+    if (iff_sw & 1) != 0:
+        live_sw.append("IFF_SW_FUSING=0x%08x" % iff_sw)
+    if iff_rec != _IFF_RECORD_FACTORY:
+        live_sw.append("IFF_RECORD=0x%08x (expected 0x%08x)" % (iff_rec, _IFF_RECORD_FACTORY))
+
+    return {
+        "live_sw": live_sw,
+        "gfw_raw": gfw_raw,
+        "opt_ecc": opt_ecc,
+        "r6": r6,
+        "r7": r7,
+        "ecid_human": ecid_human,
+    }
+
+
+def _guard_live_20f1_inforom(
+    bdf: str,
+    *,
+    enable_ecc: bool,
+    allow_preboot_img: bool = False,
+    device_id: int = 0x20F1,
+    subsys_device: int | None = None,
+) -> None:
+    """Fail-closed BAR0 fuse + GFW + subsys + state guard before live InfoROM writes on any supported GA100."""
+    if subsys_device is None:
+        sp = Path(_PCI_SYSFS_DEVICES_ROOT) / normalize_bdf(bdf) / "subsystem_device"
+        if sp.is_file():
+            try:
+                subsys_device = int(sp.read_text(encoding="utf-8").strip(), 16)
+            except (OSError, ValueError):
+                subsys_device = 0
+
+    if enable_ecc and device_id in (0x2082, 0x20C2):
+        raise ValueError(
+            "0x%04X %s is still a stock CMP device ID; complete A100 VBIOS conversion and cold-boot before --enable-ecc"
+            % (device_id, bdf)
+        )
+
+    is_10g_did = device_id in (0x2082, 0x20F1)
+    try:
+        st_bar0 = _read_bar0_inforom_guard(bdf, need_ecid=is_10g_did)
+    except ValueError:
+        raise
+    except Exception as exc:
+        raise ValueError(
+            "cannot read BAR0 GFW/ECC fuse state on 0x%04X (%s): %s (refusing blind InfoROM patch)"
+            % (device_id, bdf, exc)
+        ) from exc
+
+    live_sw = st_bar0["live_sw"]
+    if live_sw:
+        raise ValueError(
+            "0x%04X %s has active volatile SW-IFF overrides (%s); cold-boot before patching InfoROM"
+            % (device_id, bdf, "; ".join(live_sw))
+        )
+
+    # On 10 GB GA100 devices (0x2082 and 0x20F1), enforce the same host-global hold,
+    # burn-in-progress, unmatched-journal, and volatile-probe taint gates as `cimp 10g a100 inforom`.
+    if is_10g_did:
+        if not _ensure_repo_tools_on_sys_path():
+            raise ValueError(
+                "0x%04X %s InfoROM guard requires a full CiMP repo checkout (tools/ten_gb) "
+                "to verify host holds/taint; refusing standalone kit execution"
+                % (device_id, bdf)
+            )
+        try:
+            _assert_repo_ten_gb_specs(("ten_gb", "ten_gb.state", "ten_gb.sim"))
+            import ten_gb.state as _tgb_st  # noqa: E402
+            import ten_gb.sim  # noqa: E402,F401
+            _assert_repo_ten_gb_modules(("ten_gb", "ten_gb.state", "ten_gb.sim"))
+            active_volatile_probe_taint = _tgb_st.active_volatile_probe_taint
+            find_unmatched_journal_begin = _tgb_st.find_unmatched_journal_begin
+            get_burn_in_progress = _tgb_st.get_burn_in_progress
+            get_global_partial_hold = _tgb_st.get_global_partial_hold
+        except Exception as exc:
+            raise ValueError(
+                "0x%04X %s InfoROM guard requires ten_gb.state to verify host holds/taint (%s)"
+                % (device_id, bdf, exc)
+            ) from exc
+        ecid = st_bar0.get("ecid_human") or ""
+        if not ecid:
+            raise ValueError("0x%04X %s cannot read live ECID to verify host-global holds" % (device_id, bdf))
+        taint = active_volatile_probe_taint()
+        if taint is not None:
+            raise ValueError(
+                "0x%04X %s boot is tainted by a volatile SW-IFF probe (%s); cold-reboot before InfoROM patch"
+                % (device_id, bdf, taint.get("boot_id"))
+            )
+        hold = get_global_partial_hold(ecid)
+        if hold is not None:
+            raise ValueError(
+                "0x%04X %s (%s) has an active host-global partial-burn hold (%s); resolve before InfoROM patch"
+                % (device_id, bdf, ecid, hold)
+            )
+        bip = get_burn_in_progress(ecid)
+        if bip is not None:
+            raise ValueError(
+                "0x%04X %s (%s) has an active burn-in-progress marker (%s); inspect card and resolve before InfoROM patch"
+                % (device_id, bdf, ecid, bip)
+            )
+        unm = find_unmatched_journal_begin(ecid)
+        if unm is not None:
+            raise ValueError(
+                "0x%04X %s (%s) has an unmatched burn journal entry (%s); resolve before InfoROM patch"
+                % (device_id, bdf, ecid, unm)
+            )
+
+    gfw_raw = st_bar0["gfw_raw"]
+    opt_ecc = st_bar0["opt_ecc"]
+    r6 = st_bar0["r6"]
+    r7 = st_bar0["r7"]
+
+    # Hardware OR-combines PRI/RED row 6/7 bit 29; verify OTP rows 6/7 bit 28 AND OPT_ECC_EN=1.
+    ecc_locked_11 = (((r6 >> 29) & 1) == 1) or (((r7 >> 29) & 1) == 1)
+    fuse_ecc_bits_on = (((r6 >> 28) & 1) == 1) and (((r7 >> 28) & 1) == 1)
+    if enable_ecc:
+        # Strict exact GFW==0x000003FF + booted subsys guard is scoped to 0x20F1 (10 GB two-pass flow)
+        # and stock-subsys guard on 0x20F5, preserving the proven 8 GB 0x20B5 Stage 7 [F] single-session
+        # `flash-vbios && patch-inforom --enable-ecc` flow.
+        if device_id == 0x20F1:
+            if gfw_raw != 0x000003FF:
+                raise ValueError(
+                    "0x20F1 %s GFW=0x%08x (not 0x000003ff); cold-boot A100-40GB VBIOS cleanly before enabling EEN"
+                    % (bdf, gfw_raw)
+                )
+            if subsys_device is not None and subsys_device not in _A100_40G_SUBSYS_ALLOWLIST:
+                raise ValueError(
+                    "0x20F1 %s live PCI subsys is 0x%04x (not 0x145f - same boot as -6 / stock CMP VBIOS); "
+                    "cold-boot onto the A100-40GB VBIOS before enabling EEN" % (bdf, subsys_device)
+                )
+        elif device_id == 0x20F5 and subsys_device in (0x1557, 0x1585):
+            raise ValueError(
+                "0x20F5 %s live PCI subsys is still stock CMP 0x%04x; cold-boot onto A100 VBIOS before enabling EEN"
+                % (bdf, subsys_device)
+            )
+        if ecc_locked_11:
+            raise ValueError(
+                "0x%04X %s die is ECC-locked (rows 6/7 bit 29 = (%d,%d)); enabling EEN causes GSP Booter 0x57"
+                % (device_id, bdf, (r6 >> 29) & 1, (r7 >> 29) & 1)
+            )
+        if not fuse_ecc_bits_on or opt_ecc != 1:
+            raise ValueError(
+                "0x%04X %s OTP ECC fuse not active (rows 6/7 b28=(%d,%d), OPT_ECC_EN=%d); "
+                "burn ECC column fuse and cold-boot before --enable-ecc"
+                % (device_id, bdf, (r6 >> 28) & 1, (r7 >> 28) & 1, opt_ecc)
+            )
+    elif device_id == 0x20F1 and not allow_preboot_img:
+        if gfw_raw != 0x000003FF:
+            raise ValueError(
+                "0x20F1 %s GFW=0x%08x (same-boot / pre-A100-boot state); pass --allow-preboot-img only for "
+                "Pass-1 IMG sync with EEN OFF immediately after flashing A100 VBIOS" % (bdf, gfw_raw)
+            )
+        if subsys_device is not None and subsys_device == 0x1557:
+            raise ValueError(
+                "0x20F1 %s live PCI subsys is still stock CMP 0x1557 (same boot as -6); pass --allow-preboot-img "
+                "only for Pass-1 IMG sync with EEN OFF immediately after flashing A100 VBIOS" % bdf
+            )
+
+
+def _cmd_patch_inforom(a, *, _locked: bool = False) -> int:
     if a.input:
         in_p = Path(os.path.abspath(os.path.expanduser(a.input)))
         try:
@@ -1342,7 +2053,7 @@ def _cmd_patch_inforom(a) -> int:
             print("EEN requests ECC enabled at next boot.")
         return 0
 
-    # Live --bdf mode
+    # Live --bdf mode (100% self-contained stdlib on 8 GB 0x20B5 benches; zero ten_gb import!)
     if not a.bdf or not a.backup_dir:
         print("REFUSED: pass --input/--output for offline patch, or --bdf and --backup-dir for live mode", file=sys.stderr)
         return 1
@@ -1350,66 +2061,80 @@ def _cmd_patch_inforom(a) -> int:
     if not ok_elf:
         print("REFUSED: %s" % elf_msg, file=sys.stderr)
         return 1
-    try:
-        identity = _check_live_device(a.bdf, INFOROM_SUPPORTED_DEVICES)
-    except ValueError as e:
-        print("REFUSED: %s" % e, file=sys.stderr)
-        return 1
     bparent = Path(os.path.abspath(os.path.expanduser(a.backup_dir)))
     if any(str(bparent) == p or str(bparent).startswith(p + "/") for p in ("/dev", "/proc", "/sys")):
         print("REFUSED: --backup-dir cannot be under system path %s" % bparent, file=sys.stderr)
         return 1
     bparent.mkdir(parents=True, exist_ok=True)
     os.chmod(str(bparent), 0o700)
-    with open("/run/lock/cimp-a100-inforom.lock", "a") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-        wdir = Path(tempfile.mkdtemp(prefix="inforom-%s-%s-" % (identity["bdf"], stamp), dir=str(bparent))).resolve()
-        os.chmod(str(wdir), 0o700)
-        original = wdir / "original.ifr"
-        candidate = wdir / "patched.ifr"
-        readback = wdir / "readback.ifr"
-        log = wdir / "nvflash.log"
-        if _run_nvflash(a.nvflash, identity["bdf"], log, "--save", original) != 0:
-            print("ERROR: NVFlash backup failed; see %s. Nothing flashed." % log, file=sys.stderr)
-            return 1
-        before = original.read_bytes()
-        parse_ifr(before)
-        os.chmod(str(original), 0o400)
-        live_did_int = int(identity["device"], 16)
-        patched, added = patch_ifr(before, enable_ecc=bool(a.enable_ecc), target_pci_did=live_did_int)
-        write_private_file(candidate, patched, mode=0o600)
-        manifest = {
-            "target": identity,
-            "added": added,
-            "enable_ecc": bool(a.enable_ecc),
-            "nvflash": a.nvflash,
-            "sha256": {"original.ifr": sha256_bytes(before), "patched.ifr": sha256_bytes(patched)},
-        }
-        write_private_file(wdir / "backup.json", (json.dumps(manifest, indent=2) + "\n").encode("utf-8"), mode=0o600)
-        if patched == before:
-            print("No InfoROM changes needed; nothing flashed (%s)." % wdir)
+    lock_cm = contextmanager(lambda: (yield))() if _locked else _cardlock_flock()
+    try:
+        with lock_cm:
+            identity = _check_live_device(a.bdf, INFOROM_SUPPORTED_DEVICES)
+            live_did = int(identity["device"], 16)
+            live_sub = int(identity["subsystem_device"], 16) if identity.get("subsystem_device") else None
+            if live_did in INFOROM_SUPPORTED_DEVICES or bool(a.enable_ecc):
+                _guard_live_20f1_inforom(
+                    identity["bdf"],
+                    enable_ecc=bool(a.enable_ecc),
+                    allow_preboot_img=bool(getattr(a, "allow_preboot_img", False)),
+                    device_id=live_did,
+                    subsys_device=live_sub,
+                )
+            if getattr(a, "preflight_only", False):
+                print("InfoROM preflight OK (%s, device=%s, enable_ecc=%s)." % (
+                    identity["bdf"], identity["device"], bool(a.enable_ecc)
+                ))
+                return 0
+            stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+            wdir = Path(tempfile.mkdtemp(prefix="inforom-%s-%s-" % (identity["bdf"], stamp), dir=str(bparent))).resolve()
+            os.chmod(str(wdir), 0o700)
+            original = wdir / "original.ifr"
+            candidate = wdir / "patched.ifr"
+            readback = wdir / "readback.ifr"
+            log = wdir / "nvflash.log"
+            if _run_nvflash(a.nvflash, identity["bdf"], log, "--save", original) != 0:
+                print("ERROR: NVFlash backup failed; see %s. Nothing flashed." % log, file=sys.stderr)
+                return 1
+            before = original.read_bytes()
+            parse_ifr(before)
+            os.chmod(str(original), 0o400)
+            live_did_int = int(identity["device"], 16)
+            patched, added = patch_ifr(before, enable_ecc=bool(a.enable_ecc), target_pci_did=live_did_int)
+            write_private_file(candidate, patched, mode=0o600)
+            manifest = {
+                "target": identity,
+                "added": added,
+                "enable_ecc": bool(a.enable_ecc),
+                "nvflash": a.nvflash,
+                "sha256": {"original.ifr": sha256_bytes(before), "patched.ifr": sha256_bytes(patched)},
+            }
+            write_private_file(wdir / "backup.json", (json.dumps(manifest, indent=2) + "\n").encode("utf-8"), mode=0o600)
+            if patched == before:
+                print("No InfoROM changes needed; nothing flashed (%s)." % wdir)
+                return 0
+            if a.dry_run:
+                print("Dry run complete (%s); added=%s, nothing flashed." % (wdir, ",".join(added) or "none"))
+                return 0
+            with _uninterrupted_write():
+                st = _run_nvflash(a.nvflash, identity["bdf"], log, "--flashinforom", candidate)
+                rd_st = _run_nvflash(a.nvflash, identity["bdf"], log, "--save", readback)
+            if rd_st != 0:
+                print("ERROR: IFR readback failed after write (rc=%d); see %s" % (st, log), file=sys.stderr)
+                return 1
+            actual = parse_ifr(readback.read_bytes())
+            expected = parse_ifr(patched)
+            diffs = sorted(tag.decode("ascii") for tag in actual.keys() | expected.keys()
+                           if actual.get(tag) != expected.get(tag))
+            if st != 0 or diffs:
+                print("ERROR: IFR flash not verified (rc=%d, differing objects=%s); see %s" % (st, diffs, log), file=sys.stderr)
+                return 1
+            write_private_file(wdir / "verified.txt", b"Fresh IFR export matches every expected object.\n", mode=0o600)
+            print("InfoROM patched and readback-verified (%s); added: %s" % (wdir, ", ".join(added) or "none"))
             return 0
-        if a.dry_run:
-            print("Dry run complete (%s); added=%s, nothing flashed." % (wdir, ",".join(added) or "none"))
-            return 0
-        with _uninterrupted_write():
-            st = _run_nvflash(a.nvflash, identity["bdf"], log, "--flashinforom", candidate)
-            rd_st = _run_nvflash(a.nvflash, identity["bdf"], log, "--save", readback)
-        if rd_st != 0:
-            print("ERROR: IFR readback failed after write (rc=%d); see %s" % (st, log), file=sys.stderr)
-            return 1
-        actual = parse_ifr(readback.read_bytes())
-        expected = parse_ifr(patched)
-        diffs = sorted(tag.decode("ascii") for tag in actual.keys() | expected.keys()
-                       if actual.get(tag) != expected.get(tag))
-        if st != 0 or diffs:
-            print("ERROR: IFR flash not verified (rc=%d, differing objects=%s); see %s" % (st, diffs, log), file=sys.stderr)
-            return 1
-        write_private_file(wdir / "verified.txt", b"Fresh IFR export matches every expected object.\n", mode=0o600)
-        print("InfoROM patched and readback-verified (%s); added: %s" % (wdir, ", ".join(added) or "none"))
-        return 0
-
+    except ValueError as e:
+        print("REFUSED: %s" % e, file=sys.stderr)
+        return 1
 
 def _cmd_oc_payload(a) -> int:
     res = inspect_oc_payload(a.payload, spi_rom_path=a.spi_rom or None)
@@ -1601,10 +2326,9 @@ def run_remote_a100_backup(
             env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=20,
         )
     bpy = eff.get("bench_py") or "/opt/vfi/venv/bin/python"
-    bdir = eff.get("bench_dir") or "/opt/vfi"
     cmd = (
-        "PYTHONPATH=%s %s %s/cimp_a100.py backup --bdf %s --card %s --flasher %s --backup-dir %s --snapshot %s"
-        % (q(bdir), q(bpy), q(rdir), q(live_bdf), q(card_label), q(nv_remote), q(rbdir), q(snap_remote))
+        "%s -I %s/cimp_a100.py backup --bdf %s --card %s --flasher %s --backup-dir %s --snapshot %s"
+        % (q(bpy), q(rdir), q(live_bdf), q(card_label), q(nv_remote), q(rbdir), q(snap_remote))
     )
     log("Saving stock CMP VBIOS + InfoROM on %s (%s)..." % (eff.get("bench_host"), live_bdf))
     bk = subprocess.run(
@@ -1654,6 +2378,70 @@ def _cmd_remote_backup(a, cimp_mod=None, profile: str = "default") -> int:
     if a.json:
         print(json.dumps(res, indent=2, sort_keys=True))
     return 0
+
+def _cmd_stage7_flash(a, profile: str = "default") -> int:
+    """Atomic single-lock Stage 7 [F] sequence: wake + InfoROM preflight -> flash-vbios -> wake + patch-inforom."""
+    try:
+        with _cardlock_flock():
+            norm_bdf = normalize_bdf(a.bdf)
+            # Step 1: InfoROM preflight (wakes PCI decode, checks driverless, SW-IFF, OTP rows 6/7 b28/b29, OPT_ECC_EN)
+            pf_args = argparse.Namespace(
+                input="",
+                output="",
+                inspect=False,
+                overwrite=False,
+                bdf=norm_bdf,
+                backup_dir=a.ifr_backup_dir or a.backup_dir,
+                nvflash=a.nvflash,
+                enable_ecc=bool(a.enable_ecc),
+                allow_preboot_img=bool(getattr(a, "allow_preboot_img", False)),
+                target_did="",
+                preflight_only=True,
+                dry_run=False,
+            )
+            rc_pf = _cmd_patch_inforom(pf_args, _locked=True)
+            if rc_pf != 0:
+                return rc_pf
+
+            # Step 2: VBIOS flash under the SAME unbroken hardware lock hold
+            fv_args = argparse.Namespace(
+                bdf=norm_bdf,
+                card=a.card or "",
+                flasher=a.flasher,
+                rom=a.rom,
+                backup_dir=a.backup_dir,
+                snapshot=a.snapshot or "",
+                dry_run=bool(getattr(a, "dry_run", False)),
+                iomem_file="",
+                lspci_file="",
+                modules_file="",
+                class_hex="",
+                device_hex="",
+            )
+            rc_fv = _cmd_flash_vbios(fv_args, profile=profile, _locked=True)
+            if rc_fv != 0:
+                return rc_fv
+
+            # Step 3: Live InfoROM patch + readback verify (re-wakes PCI decode if nvflash cleared COMMAND bit 1)
+            pi_args = argparse.Namespace(
+                input="",
+                output="",
+                inspect=False,
+                overwrite=False,
+                bdf=norm_bdf,
+                backup_dir=a.ifr_backup_dir or a.backup_dir,
+                nvflash=a.nvflash,
+                enable_ecc=bool(a.enable_ecc),
+                allow_preboot_img=bool(getattr(a, "allow_preboot_img", False)),
+                target_did="",
+                preflight_only=False,
+                dry_run=bool(getattr(a, "dry_run", False)),
+            )
+            return _cmd_patch_inforom(pi_args, _locked=True)
+    except ValueError as e:
+        print("REFUSED: %s" % e, file=sys.stderr)
+        return 1
+
 
 def run_remote_a100_flash(
     cimp_mod,
@@ -1721,19 +2509,18 @@ def run_remote_a100_flash(
         subprocess.run(["ssh"] + batch + ["cimp-bench", "chmod %s %s" % (mode, q(rpath))],
                        env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=20)
     bpy = eff.get("bench_py") or "/opt/vfi/venv/bin/python"
-    bdir = eff.get("bench_dir") or "/opt/vfi"
     ecc_flag = " --enable-ecc" if enable_ecc else ""
     remote_cmd = (
-        "PYTHONPATH=%s %s %s/cimp_a100.py flash-vbios --bdf %s --card %s --flasher %s --rom %s --backup-dir %s/backups --snapshot %s "
-        "&& PYTHONPATH=%s %s %s/cimp_a100.py patch-inforom --bdf %s --nvflash %s --backup-dir %s/ifr-work%s"
+        "%s -I %s/cimp_a100.py stage7-flash --bdf %s --card %s "
+        "--flasher %s --nvflash %s --rom %s --backup-dir %s/backups "
+        "--ifr-backup-dir %s/ifr-work --snapshot %s%s"
         % (
-            q(bdir), q(bpy), q(rdir), q(live_bdf), q(card_label),
+            q(bpy), q(rdir), q(live_bdf), q(card_label),
             q("%s/%s" % (rdir, os.path.basename(flasher_path))),
-            q("%s/%s" % (rdir, os.path.basename(rom_path))),
-            q(rdir), q("%s/%s" % (rdir, os.path.basename(snap_path))),
-            q(bdir), q(bpy), q(rdir), q(live_bdf),
             q("%s/%s" % (rdir, os.path.basename(nv_local))),
-            q(rdir), ecc_flag,
+            q("%s/%s" % (rdir, os.path.basename(rom_path))),
+            q(rdir), q(rdir), q("%s/%s" % (rdir, os.path.basename(snap_path))),
+            ecc_flag,
         )
     )
     log("Opening interactive signal-shielded flash session on %s (%s)..." % (eff.get("bench_host"), live_bdf))
@@ -1744,12 +2531,14 @@ def run_remote_a100_flash(
 # ------------------------------------------------------------------ live post-A100 verification (verify-live)
 
 VERIFY_LIVE_PY = r'''
-import ctypes, json, re, subprocess, sys, time
+import ctypes, fcntl, json, os, re, struct, subprocess, sys, time
+from pathlib import Path
 
 gib = int(sys.argv[1])
 patterns = int(sys.argv[2])
 do_sweep = (sys.argv[3] == "1")
 bdf_filter = sys.argv[4] if len(sys.argv) > 4 else ""
+state_dir_arg = sys.argv[5] if len(sys.argv) > 5 else ""
 
 def run(cmd):
     p = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
@@ -1771,14 +2560,101 @@ if rc != 0 or not smi.strip():
     print(json.dumps(out))
     sys.exit(0)
 
-rows = [[c.strip() for c in ln.split(",")] for ln in smi.strip().splitlines() if ln.strip()]
-target = None
-for r in rows:
-    if not bdf_filter or bdf_filter.lower() in r[1].lower():
-        target = r
-        break
-if target is None:
-    out["errors"].append("target BDF not found in nvidia-smi")
+_BDF_RE = re.compile(r"^(?:([0-9a-f]{1,8}):)?([0-9a-f]{2}):([0-9a-f]{2})\.([0-7])$")
+_EMBEDDED_BDF_RE = re.compile(
+    r"(?:(?<![0-9a-f])([0-9a-f]{1,8}):([0-9a-f]{2}):([0-9a-f]{2})\.([0-7])"
+    r"|(?<![0-9a-f])(?<![0-9a-f]:)([0-9a-f]{2}):([0-9a-f]{2})\.([0-7]))(?![0-9a-f])",
+    re.IGNORECASE,
+)
+
+def _norm_bdf(b):
+    s = str(b or "").strip().lower()
+    if not s:
+        return ""
+    m = _BDF_RE.fullmatch(s)
+    if not m:
+        return ""
+    dom_s_raw, bus_s, dev_s, fn_s = m.groups()
+    dom_v = int(dom_s_raw, 16) if dom_s_raw else 0
+    dom_s = ("%04x" % dom_v) if dom_v <= 0xFFFF else ("%x" % dom_v)
+    return "%s:%s:%s.%s" % (dom_s, bus_s, dev_s, fn_s)
+
+def _pci_dev16(raw_id):
+    s = str(raw_id or "").strip().lower()
+    if s.startswith("0x"):
+        s = s[2:]
+    try:
+        v = int(s, 16)
+    except ValueError:
+        return 0
+    return (v >> 16) & 0xFFFF if v > 0xFFFF else (v & 0xFFFF)
+
+GA100_DEVS = {0x20B5, 0x20F1, 0x20F5, 0x20C2, 0x2082}
+raw_bdf_filter = str(bdf_filter or "").strip()
+want_bdf = _norm_bdf(raw_bdf_filter)
+if raw_bdf_filter and not want_bdf:
+    out["errors"].append("invalid --bdf format (expected [DDDD:]BB:DD.F): " + raw_bdf_filter)
+    print(json.dumps(out))
+    sys.exit(0)
+raw_lines = [ln for ln in smi.strip().splitlines() if ln.strip()]
+rows = []
+bad_rows = []
+for _raw_ln in raw_lines:
+    _r = [c.strip() for c in _raw_ln.split(",")]
+    if len(_r) == 18 and _r[0].isascii() and _r[0].isdigit() and _norm_bdf(_r[1]) and _pci_dev16(_r[3]) != 0:
+        rows.append(_r)
+    else:
+        _mentioned = set()
+        if len(_r) >= 2:
+            _rb = _norm_bdf(_r[1])
+            if _rb:
+                _mentioned.add(_rb)
+        for _m in _EMBEDDED_BDF_RE.finditer(_raw_ln):
+            _nb = _norm_bdf(_m.group(0))
+            if _nb:
+                _mentioned.add(_nb)
+        bad_rows.append((_mentioned, ", ".join(_r[:4])))
+if not want_bdf:
+    for _, _desc in bad_rows:
+        out["errors"].append("unreadable nvidia-smi row: " + _desc)
+    if out["errors"] or not rows:
+        if not out["errors"]:
+            out["errors"].append("no valid GPU rows in nvidia-smi output")
+        print(json.dumps(out))
+        sys.exit(0)
+    ga_rows = [r for r in rows if _pci_dev16(r[3]) in GA100_DEVS]
+    if len(ga_rows) == 1:
+        target = ga_rows[0]
+    elif len(ga_rows) > 1:
+        out["errors"].append("multiple GA100 GPUs present; pass explicit --bdf")
+        print(json.dumps(out))
+        sys.exit(0)
+    else:
+        out["errors"].append("no GA100 GPU found in nvidia-smi (refusing non-GA100 device)")
+        print(json.dumps(out))
+        sys.exit(0)
+else:
+    bad_target = [_desc for _bdfs, _desc in bad_rows if want_bdf in _bdfs]
+    if bad_target:
+        for _desc in bad_target:
+            out["errors"].append("unreadable nvidia-smi row: " + _desc)
+        print(json.dumps(out))
+        sys.exit(0)
+    matches = [r for r in rows if _norm_bdf(r[1]) == want_bdf]
+    if len(matches) == 1:
+        target = matches[0]
+    elif len(matches) > 1:
+        out["errors"].append("ambiguous BDF match for " + want_bdf)
+        print(json.dumps(out))
+        sys.exit(0)
+    else:
+        out["errors"].append("target BDF not found in nvidia-smi")
+        for _, _desc in bad_rows:
+            out["errors"].append("unreadable nvidia-smi row: " + _desc)
+        print(json.dumps(out))
+        sys.exit(0)
+if _pci_dev16(target[3]) not in GA100_DEVS:
+    out["errors"].append("refusing non-GA100 device %s (%s, %s)" % (target[1], target[2], target[3]))
     print(json.dumps(out))
     sys.exit(0)
 
@@ -1804,22 +2680,178 @@ info = {
     "remapped_fail": target[17],
 }
 
-# Check BAR1 total via nvidia-smi -q
+# Check BAR1 total and GPU UUID via nvidia-smi -q
 rc_q, q_out, q_err = run(["nvidia-smi", "-i", str(gpu_idx), "-q"])
 m_bar1 = re.search(r"BAR1 Memory Usage\s+Total\s*:\s*(\d+)\s*MiB", q_out) if rc_q == 0 else None
 info["bar1_mib"] = int(m_bar1.group(1)) if m_bar1 else None
+m_uuid = re.search(r"GPU UUID\s*:\s*(\S+)", q_out) if rc_q == 0 else None
+_luuid = m_uuid.group(1).strip() if m_uuid else ""
 if rc_q != 0 or info["bar1_mib"] is None:
     out["errors"].append("BAR1 size unreadable from nvidia-smi -q (rc=%d)" % rc_q)
 
-def _norm_bdf(s):
-    parts = (s or "").strip().lower().split(":")
-    if len(parts) == 3:
+# Auto-size sweep GiB when gib <= 0 (75 GiB for 0x20B5 80GB; ~90% VRAM for 0x20F1 40/48GB)
+_dev_up = str(info.get("pci_device_id", "")).upper()
+if gib <= 0:
+    if "20F1" in _dev_up:
+        _mm = info.get("memory_mib")
+        gib = max(1, int((_mm * 0.90) // 1024)) if isinstance(_mm, int) and _mm > 0 else 36
+    else:
+        gib = 75
+
+# On 0x20F1, perform strictly read-only ECID (if /dev/gpcprobe is loaded) and target-host 10 GB workspace lookup
+if "20F1" in _dev_up:
+    _live_ecid = ""
+    _tb_norm = _norm_bdf(info.get("bdf", ""))
+    try:
+        if _tb_norm.startswith("0000:") and os.path.exists("/dev/gpcprobe"):
+            _p = _tb_norm.split(":")
+            _bus = int(_p[1], 16)
+            _dev_s, _fn_s = _p[2].split(".")
+            _tcode = ((_bus & 0xFF) << 8) | ((int(_dev_s, 16) & 0x1F) << 3) | (int(_fn_s, 16) & 0x7)
+            _gp_info_ioc = (0 << 30) | (0 << 16) | (ord("G") << 8) | 1
+            _gp_rd32_ioc = (3 << 30) | (12 << 16) | (ord("G") << 8) | 2
+            _fd = os.open("/dev/gpcprobe", os.O_RDWR)
+            try:
+                _ib = bytearray(4 + 32 * 4)
+                fcntl.ioctl(_fd, _gp_info_ioc, _ib, True)
+                _cnt, *_bdfs = struct.unpack("<33I", _ib)
+                _cards = [b for b in _bdfs[:_cnt] if b]
+                if _tcode in _cards:
+                    _gidx = _cards.index(_tcode)
+                    _regs = (
+                        ("vendor", 0x82025C), ("fab", 0x820260), ("lot0", 0x820264),
+                        ("lot1", 0x820268), ("wafer", 0x82026C), ("x", 0x820270), ("y", 0x820274),
+                    )
+                    def _rd32(_off):
+                        _rb = bytearray(struct.pack("<III", _gidx, _off, 0))
+                        fcntl.ioctl(_fd, _gp_rd32_ioc, _rb, True)
+                        return struct.unpack_from("<I", _rb, 8)[0]
+                    _r1 = {k: _rd32(a) for k, a in _regs}
+                    _r2 = {k: _rd32(a) for k, a in _regs}
+                    if _r1 == _r2 and any(_r1.values()) and not any(
+                        (v == 0xFFFFFFFF or (v & 0xFFFF0000) in (0xBADF0000, 0xBAD00000)) for v in _r1.values()
+                    ):
+                        _lot = (_r1["lot1"] << 32) | _r1["lot0"]
+                        _live_ecid = "L%X-W%d-X%d-Y%d" % (_lot, _r1["wafer"], _r1["x"], _r1["y"])
+            finally:
+                os.close(_fd)
+    except Exception:
+        _live_ecid = ""
+
+    # Read-only workspace lookup on THIS host (bench in remote mode, local host in --local mode)
+    if state_dir_arg:
+        _ws_root = Path(state_dir_arg)
+    elif os.environ.get("CIMP_10G_WORKSPACE", "").strip():
+        _ws_root = Path(os.environ["CIMP_10G_WORKSPACE"].strip())
+    elif os.environ.get("CMPCTL_WORKSPACE", "").strip():
+        _ws_root = Path(os.environ["CMPCTL_WORKSPACE"].strip())
+    elif os.environ.get("CIMP_CONFIG_DIR", "").strip():
+        _ws_root = Path(os.environ["CIMP_CONFIG_DIR"].strip()) / "ten-gb"
+    elif os.environ.get("XDG_CONFIG_HOME", "").strip():
+        _ws_root = Path(os.environ["XDG_CONFIG_HOME"].strip()) / "cimp" / "ten-gb"
+    else:
+        _ws_root = Path.home() / ".config" / "cimp" / "ten-gb"
+    def _rd_j(_fp):
         try:
-            dom = "%04x" % int(parts[0], 16)
-            return "%s:%s:%s" % (dom, parts[1], parts[2])
-        except ValueError:
-            pass
-    return (s or "").strip().lower()
+            if _fp.is_symlink() or not _fp.is_file():
+                return None
+            _o = json.loads(_fp.read_text(encoding="utf-8"))
+            return _o if isinstance(_o, dict) else None
+        except (OSError, ValueError):
+            return None
+    def _pos_i(_v):
+        return int(_v) if isinstance(_v, int) and not isinstance(_v, bool) and _v > 0 else 0
+    def _sm_from_rec(_rec):
+        _cvp = _rec.get("last_cold_verify_path")
+        if isinstance(_cvp, str) and _cvp:
+            _cv = _rd_j(Path(_cvp))
+            if _cv is not None and _cv.get("passed") is True:
+                for _k in ("sm_status_now", "expected_sm_count", "sms_active", "sm_after"):
+                    _n = _pos_i(_cv.get(_k))
+                    if _n:
+                        return _n
+        _n = _pos_i(_rec.get("expected_sm_count"))
+        if _n:
+            return _n
+        _pp = _rec.get("latest_plan")
+        if isinstance(_pp, str) and _pp:
+            _pl = _rd_j(Path(_pp))
+            if _pl is not None:
+                _ff = _pl.get("ff") if isinstance(_pl.get("ff"), dict) else {}
+                _fs = _ff.get("summary") if isinstance(_ff.get("summary"), dict) else {}
+                for _cand in (_fs.get("sm_after"), _fs.get("sms_after"), _pl.get("expected_sm_count"), _pl.get("expected_sm")):
+                    _n = _pos_i(_cand)
+                    if _n:
+                        return _n
+        return 0
+    _ws_sm = 0
+    _ws_src = ""
+    _ws_rsn = ""
+    _cdir = _ws_root / "cards"
+    _all_recs = []
+    try:
+        if not _cdir.is_symlink() and _cdir.is_dir():
+            for _ent in sorted(_cdir.iterdir()):
+                if _ent.is_symlink() or not _ent.is_dir():
+                    continue
+                _rc = _rd_j(_ent / "card.json")
+                if _rc is not None:
+                    _all_recs.append(_rc)
+    except OSError:
+        _all_recs = []
+    if _live_ecid:
+        _em = [r for r in _all_recs if str(r.get("ecid") or "").strip() == _live_ecid]
+        if len(_em) == 1:
+            _ws_sm = _sm_from_rec(_em[0])
+            _ws_src = "live_die_id" if _ws_sm else ""
+            if not _ws_sm:
+                _ws_rsn = "workspace record for live die ID has no verified SM count"
+        elif len(_em) > 1:
+            _ws_rsn = "ambiguous workspace records for live die ID"
+        else:
+            _ws_rsn = "no workspace record matched live die ID"
+    else:
+        _um = [
+            r for r in _all_recs
+            if _luuid and str(r.get("last_gpu_uuid") or r.get("gpu_uuid") or "").strip() == _luuid
+        ]
+        if len(_um) == 1:
+            _ws_sm = _sm_from_rec(_um[0])
+            _ws_src = "gpu_uuid" if _ws_sm else ""
+            if not _ws_sm:
+                _ws_rsn = "workspace record matched by GPU UUID has no verified SM count"
+        elif len(_um) > 1:
+            _ws_rsn = "ambiguous workspace records for GPU UUID"
+        else:
+            _bm = []
+            for _r in _all_recs:
+                if _norm_bdf(str(_r.get("last_bdf") or "")) != _tb_norm:
+                    continue
+                _ru = str(_r.get("last_gpu_uuid") or _r.get("gpu_uuid") or "").strip()
+                if _luuid and _ru and _ru != _luuid:
+                    continue
+                _sku = _r.get("sku_id")
+                if isinstance(_sku, str):
+                    try:
+                        _sku = int(_sku, 0)
+                    except ValueError:
+                        _sku = None
+                if isinstance(_sku, int) and (_sku & 0xFFFF) not in (0x2082, 0x20F1):
+                    continue
+                _bm.append(_r)
+            if len(_bm) == 1:
+                _ws_sm = _sm_from_rec(_bm[0])
+                _ws_src = "bdf:" + _tb_norm if _ws_sm else ""
+                if not _ws_sm:
+                    _ws_rsn = "workspace record at %s has no verified SM count" % _tb_norm
+            elif len(_bm) > 1:
+                _ws_rsn = "ambiguous: %d workspace records match BDF %s" % (len(_bm), _tb_norm)
+            else:
+                _ws_rsn = "no 10 GB workspace record matched on target host"
+    info["ws_lookup_done"] = True
+    info["ws_expected_sm"] = _ws_sm
+    info["ws_expected_sm_source"] = _ws_src
+    info["ws_lookup_reason"] = _ws_rsn
 
 # Query SM count + optionally run 4-pattern HBM2e ECC sweep via libcuda.so.1
 # Resolve CUDA device strictly by PCI Bus ID (never nvidia-smi ordinal) and check every return code explicitly.
@@ -1960,6 +2992,147 @@ print(json.dumps(out))
 '''
 
 
+def _canon_verify_bdf(raw: str) -> str:
+    """Normalize nvidia-smi 8-hex-domain or standard 4-hex-domain BDFs for read-only workspace matching."""
+    s = str(raw or "").strip().lower()
+    m = re.fullmatch(r"([0-9a-f]{1,8}):([0-9a-f]{2}):([01][0-9a-f])\.([0-7])", s)
+    if not m:
+        return s
+    dom = int(m.group(1), 16)
+    dom_s = "%04x" % dom if dom <= 0xFFFF else "%08x" % dom
+    return "%s:%s:%s.%s" % (dom_s, m.group(2), m.group(3), m.group(4))
+
+
+def _pos_int(val) -> int:
+    return int(val) if isinstance(val, int) and not isinstance(val, bool) and val > 0 else 0
+
+
+def _read_regular_json(path: Path) -> dict | None:
+    try:
+        if path.is_symlink() or not path.is_file():
+            return None
+        obj = json.loads(path.read_text(encoding="utf-8"))
+        return obj if isinstance(obj, dict) else None
+    except (OSError, ValueError):
+        return None
+
+
+def _extract_10g_rec_sm(rec: dict) -> int:
+    # 1. Cold-verify receipt (highest authority: verified post-burn silicon readback).
+    cvp = rec.get("last_cold_verify_path")
+    if isinstance(cvp, str) and cvp:
+        cv = _read_regular_json(Path(cvp))
+        if cv is not None and cv.get("passed") is True:
+            for k in ("sm_status_now", "expected_sm_count", "sms_active", "sm_after"):
+                n = _pos_int(cv.get(k))
+                if n:
+                    return n
+    # 2. Card-level expected_sm_count saved by verify-cold.
+    n = _pos_int(rec.get("expected_sm_count"))
+    if n:
+        return n
+    # 3. Latest FF plan summary (ff.summary.sm_after).
+    pp = rec.get("latest_plan")
+    if isinstance(pp, str) and pp:
+        pl = _read_regular_json(Path(pp))
+        if pl is not None:
+            ff = pl.get("ff") if isinstance(pl.get("ff"), dict) else {}
+            ff_sum = ff.get("summary") if isinstance(ff.get("summary"), dict) else {}
+            for cand in (ff_sum.get("sm_after"), ff_sum.get("sms_after"), pl.get("expected_sm_count"), pl.get("expected_sm")):
+                n = _pos_int(cand)
+                if n:
+                    return n
+    return 0
+
+
+def _resolve_10g_workspace_root(state_dir: str = "") -> Path:
+    """Resolve 10 GB workspace root using the exact FleetWorkspace.open priority (strictly read-only)."""
+    if state_dir:
+        return Path(state_dir)
+    if os.environ.get("CIMP_10G_WORKSPACE", "").strip():
+        return Path(os.environ["CIMP_10G_WORKSPACE"].strip())
+    if os.environ.get("CMPCTL_WORKSPACE", "").strip():
+        return Path(os.environ["CMPCTL_WORKSPACE"].strip())
+    if os.environ.get("CIMP_CONFIG_DIR", "").strip():
+        return Path(os.environ["CIMP_CONFIG_DIR"].strip()) / "ten-gb"
+    if os.environ.get("XDG_CONFIG_HOME", "").strip():
+        return Path(os.environ["XDG_CONFIG_HOME"].strip()) / "cimp" / "ten-gb"
+    return Path.home() / ".config" / "cimp" / "ten-gb"
+
+
+def _lookup_10g_expected_sm(
+    bdf: str,
+    state_dir: str = "",
+    *,
+    ecid: str = "",
+    gpu_uuid: str = "",
+) -> int:
+    """Read-only lookup of expected SM count from a 10 GB workspace (ECID -> GPU UUID -> unique 10 GB BDF)."""
+    ws_root = _resolve_10g_workspace_root(state_dir)
+    cards_dir = ws_root / "cards"
+    all_recs: list[dict] = []
+    try:
+        if cards_dir.is_symlink() or not cards_dir.is_dir():
+            return 0
+        for entry in sorted(cards_dir.iterdir()):
+            if entry.is_symlink() or not entry.is_dir():
+                continue
+            rec = _read_regular_json(entry / "card.json")
+            if rec is not None:
+                all_recs.append(rec)
+    except OSError:
+        return 0
+    ecid_s = str(ecid or "").strip()
+    if ecid_s:
+        em = [r for r in all_recs if str(r.get("ecid") or "").strip() == ecid_s]
+        return _extract_10g_rec_sm(em[0]) if len(em) == 1 else 0
+    uuid_s = str(gpu_uuid or "").strip()
+    if uuid_s:
+        um = [r for r in all_recs if str(r.get("last_gpu_uuid") or r.get("gpu_uuid") or "").strip() == uuid_s]
+        if len(um) == 1:
+            return _extract_10g_rec_sm(um[0])
+        if len(um) > 1:
+            return 0
+    target = _canon_verify_bdf(bdf)
+    if not target:
+        return 0
+    matches = []
+    for rec in all_recs:
+        if _canon_verify_bdf(str(rec.get("last_bdf") or "")) != target:
+            continue
+        ru = str(rec.get("last_gpu_uuid") or rec.get("gpu_uuid") or "").strip()
+        if uuid_s and ru and ru != uuid_s:
+            continue
+        sku = rec.get("sku_id")
+        if isinstance(sku, str):
+            try:
+                sku = int(sku, 0)
+            except ValueError:
+                sku = None
+        if isinstance(sku, int) and (sku & 0xFFFF) not in (0x2082, 0x20F1):
+            continue
+        matches.append(rec)
+    return _extract_10g_rec_sm(matches[0]) if len(matches) == 1 else 0
+
+
+_PRIV_UUID_RE = re.compile(r"GPU-[0-9A-Fa-f]{8}(?:-[0-9A-Fa-f]{4}){3}-[0-9A-Fa-f]{12}|GPU-[A-Za-z0-9-]{6,}")
+_PRIV_ECID_RE = re.compile(r"\bL[0-9A-Fa-f]+-W\d+-X\d+-Y\d+\b")
+
+
+def _redact_verify_text(text: str) -> str:
+    s = _PRIV_UUID_RE.sub("<redacted-gpu-uuid>", str(text or ""))
+    return _PRIV_ECID_RE.sub("<redacted-die-id>", s)
+
+
+def _auto_verify_gib(pci_device_id: str, memory_mib) -> int:
+    """Return family-aware default sweep GiB (~90% VRAM for 0x20F1, 75 GiB for 0x20B5)."""
+    if "20F1" in str(pci_device_id or "").upper():
+        if isinstance(memory_mib, int) and not isinstance(memory_mib, bool) and memory_mib > 0:
+            return max(1, int((memory_mib * 0.90) // 1024))
+        return 36
+    return 75
+
+
 def evaluate_live_a100_report(
     data: dict,
     expect_sm: int = 0,
@@ -1967,16 +3140,27 @@ def evaluate_live_a100_report(
     require_sweep: bool | None = None,
     expect_gib: int = 0,
     expect_patterns: int = 0,
+    allow_unverified_sm: bool = False,
 ) -> tuple[bool, list[str]]:
-    """Evaluate a verify-live JSON probe dictionary against native A100 80GB PCIe criteria (fail-closed)."""
+    """Evaluate a verify-live JSON probe dictionary against converted A100 80GB (0x20B5) or 40/48GB (0x20F1) criteria."""
     errs = list(data.get("errors") or [])
     c = data.get("checks") or {}
     if not isinstance(c, dict) or not c:
         return False, errs or ["empty probe report"]
-    if "20B5" not in str(c.get("pci_device_id", "")).upper():
-        errs.append("PCI device ID %r is not 0x20B5" % (c.get("pci_device_id"),))
-    if "1533" not in str(c.get("pci_sub_device_id", "")).upper():
-        errs.append("PCI subsys ID %r is not 0x1533" % (c.get("pci_sub_device_id"),))
+    dev_id_up = str(c.get("pci_device_id", "")).upper()
+    is_80g = "20B5" in dev_id_up
+    is_40g = "20F1" in dev_id_up
+    if is_80g:
+        if "1533" not in str(c.get("pci_sub_device_id", "")).upper():
+            errs.append("PCI subsys ID %r is not 0x1533" % (c.get("pci_sub_device_id"),))
+    elif is_40g:
+        if "145F" not in str(c.get("pci_sub_device_id", "")).upper():
+            errs.append("PCI subsys ID %r is not 0x145F (expected HPE A100-PCIE-40GB/48GB)" % (c.get("pci_sub_device_id"),))
+    else:
+        errs.append(
+            "PCI device ID %r is not a converted A100 (expected 0x20B5 for 8 GB -> A100-80GB or 0x20F1 for "
+            "10 GB -> A100-40GB/48GB; for 10 GB qualification see `cimp diag qualify`)" % (c.get("pci_device_id"),)
+        )
     vb = str(c.get("vbios") or "").strip()
     if (
         not vb
@@ -1985,13 +3169,21 @@ def evaluate_live_a100_report(
     ):
         errs.append("VBIOS %r is missing, truncated, or unreadable" % (c.get("vbios"),))
     mem = c.get("memory_mib")
-    if isinstance(mem, bool) or not isinstance(mem, int) or mem < 80000:
-        errs.append("memory_mib %r < 80000 (expected 81920 MiB)" % (mem,))
     bar1 = c.get("bar1_mib")
-    if isinstance(bar1, bool) or not isinstance(bar1, int):
-        errs.append("BAR1 size missing/unreadable (expected >= 128 GiB)")
-    elif bar1 < 120000:
-        errs.append("BAR1 %d MiB < 128 GiB" % bar1)
+    if is_40g:
+        if isinstance(mem, bool) or not isinstance(mem, int) or not ((40000 <= mem <= 42500) or (48000 <= mem <= 50500)):
+            errs.append("memory_mib %r invalid for A100-PCIE-40GB/48GB (expected 40960 MiB or 49152 MiB)" % (mem,))
+        if isinstance(bar1, bool) or not isinstance(bar1, int):
+            errs.append("BAR1 size missing/unreadable (expected >= 64 GiB)")
+        elif bar1 < 60000:
+            errs.append("BAR1 %d MiB < 64 GiB" % bar1)
+    elif is_80g:
+        if isinstance(mem, bool) or not isinstance(mem, int) or mem < 80000:
+            errs.append("memory_mib %r < 80000 (expected 81920 MiB)" % (mem,))
+        if isinstance(bar1, bool) or not isinstance(bar1, int):
+            errs.append("BAR1 size missing/unreadable (expected >= 128 GiB)")
+        elif bar1 < 120000:
+            errs.append("BAR1 %d MiB < 128 GiB" % bar1)
     if str(c.get("ecc_current", "")).lower() != "enabled":
         errs.append("HW ECC Current=%r (expected Enabled)" % (c.get("ecc_current"),))
     if require_gen4 and str(c.get("pcie_gen_max", "")).strip() != "4":
@@ -2001,6 +3193,13 @@ def evaluate_live_a100_report(
         errs.append("SM count=%r unavailable" % (sm,))
     elif expect_sm and sm != expect_sm:
         errs.append("SM count=%r (expected %d)" % (sm, expect_sm))
+    elif is_40g and not expect_sm and not allow_unverified_sm:
+        rsn = _redact_verify_text(str(c.get("ws_lookup_reason") or "").strip())
+        extra = ("; " + rsn) if rsn else ""
+        errs.append(
+            "SM count NOT verified for 0x20F1 (live=%r%s; pass --expect-sm <N>, --state-dir <dir>, "
+            "or --allow-unverified-sm)" % (sm, extra)
+        )
     if c.get("ecc_post_ok") is False:
         errs.append("post-sweep ECC telemetry probe failed")
     for k in ("ecc_uncorr_dram_post", "ecc_uncorr_sram_post", "ecc_corr_dram_post", "ecc_corr_sram_post",
@@ -2070,13 +3269,16 @@ def _cmd_verify_live(a, cimp_mod=None, profile: str = "default") -> int:
         with open(a.mock_json, encoding="utf-8") as fh:
             data = json.load(fh)
     elif a.local:
-        p = subprocess.run(
-            [sys.executable, "-c", VERIFY_LIVE_PY, str(a.gib), str(a.patterns),
-             "0" if a.no_sweep else "1", a.bdf or ""],
-            capture_output=True, text=True, timeout=180,
-        )
+        _st_arg = str(getattr(a, "state_dir", "") or "")
+        _lcmd = [
+            sys.executable, "-I", "-c", VERIFY_LIVE_PY, str(a.gib), str(a.patterns),
+            "0" if a.no_sweep else "1", a.bdf or "",
+        ]
+        if _st_arg:
+            _lcmd.append(_st_arg)
+        p = subprocess.run(_lcmd, capture_output=True, text=True, timeout=180)
         if p.returncode != 0 or not p.stdout.strip():
-            print("FAIL: local verify-live probe failed: %s" % (p.stderr or p.stdout).strip())
+            print("FAIL: local verify-live probe failed (rc=%d)" % p.returncode)
             return 1
         data = json.loads(p.stdout.strip().splitlines()[-1])
     else:
@@ -2084,30 +3286,75 @@ def _cmd_verify_live(a, cimp_mod=None, profile: str = "default") -> int:
             print("FAIL: SSH verify-live requires cimp profile context (or pass --local)")
             return 2
         eff, _src, _cards = cimp_mod.resolve(profile)
-        pw = cimp_mod.ensure_session_ssh_password(profile, eff)
-        env, batch = _ssh_env_and_batch(cimp_mod, profile, eff, pw)
-        py_cmd = "python3 -c %s %d %d %d %s" % (
+        cimp_mod.ensure_session_ssh_password(profile, eff)
+        _gen, env, batch = cimp_mod.bench_env(profile, eff, _cards)
+        _st_arg = str(getattr(a, "state_dir", "") or "")
+        py_cmd = "python3 -I -c %s %d %d %d %s%s" % (
             shlex.quote(VERIFY_LIVE_PY), int(a.gib), int(a.patterns),
             0 if a.no_sweep else 1, shlex.quote(a.bdf or ""),
+            (" " + shlex.quote(_st_arg)) if _st_arg else "",
         )
         p = subprocess.run(
             ["ssh"] + batch + ["cimp-bench", py_cmd],
             env=env, capture_output=True, text=True, timeout=180,
         )
         if p.returncode != 0 or not p.stdout.strip():
-            print("FAIL: remote verify-live probe failed (rc=%d): %s" % (p.returncode, (p.stderr or p.stdout).strip()))
+            print("FAIL: remote verify-live probe failed (rc=%d)" % p.returncode)
             return 1
         data = json.loads(p.stdout.strip().splitlines()[-1])
 
+    eff_expect_sm = int(a.expect_sm or 0)
+    c_chk = data.get("checks") or {}
+    is_40g_live = isinstance(c_chk, dict) and "20F1" in str(c_chk.get("pci_device_id", "")).upper()
+    if eff_expect_sm == 0 and is_40g_live:
+        # Trust the target-host probe lookup in both --local and remote modes (never re-run a
+        # BDF-only fallback on the controller after VERIFY_LIVE_PY already checked live die ID).
+        bench_sm = _pos_int(c_chk.get("ws_expected_sm"))
+        if bench_sm:
+            eff_expect_sm = bench_sm
+        elif a.mock_json and not bool(c_chk.get("ws_lookup_done")):
+            st_dir = str(getattr(a, "state_dir", "") or "")
+            has_ws_env = bool(
+                st_dir
+                or os.environ.get("CIMP_10G_WORKSPACE", "").strip()
+                or os.environ.get("CMPCTL_WORKSPACE", "").strip()
+            )
+            if has_ws_env and "live die id" not in str(c_chk.get("ws_lookup_reason") or "").lower():
+                eff_expect_sm = _lookup_10g_expected_sm(
+                    str(c_chk.get("bdf") or a.bdf or ""),
+                    state_dir=st_dir,
+                    ecid=str(c_chk.get("ecid") or ""),
+                    gpu_uuid=str(c_chk.get("gpu_uuid") or ""),
+                )
+    if a.no_sweep:
+        eff_expect_gib = 0
+    elif int(a.gib or 0) > 0:
+        eff_expect_gib = int(a.gib)
+    else:
+        eff_expect_gib = _auto_verify_gib(
+            str(c_chk.get("pci_device_id", "")) if isinstance(c_chk, dict) else "",
+            c_chk.get("memory_mib") if isinstance(c_chk, dict) else None,
+        )
+    allow_unv = bool(getattr(a, "allow_unverified_sm", False))
     ok, errs = evaluate_live_a100_report(
         data,
-        expect_sm=int(a.expect_sm or 0),
+        expect_sm=eff_expect_sm,
         require_gen4=bool(a.require_gen4),
         require_sweep=(not bool(a.no_sweep)),
-        expect_gib=0 if a.no_sweep else int(a.gib),
+        expect_gib=eff_expect_gib,
         expect_patterns=0 if a.no_sweep else int(a.patterns),
+        allow_unverified_sm=allow_unv,
     )
-    result = {"pass": ok, "errors": errs, "checks": data.get("checks"), "sweep": data.get("sweep")}
+    clean_checks = data.get("checks")
+    if isinstance(clean_checks, dict):
+        clean_checks = dict(clean_checks)
+        clean_checks.pop("gpu_uuid", None)
+        clean_checks.pop("ecid", None)
+        for _rk in ("ws_expected_sm_source", "ws_lookup_reason"):
+            if isinstance(clean_checks.get(_rk), str):
+                clean_checks[_rk] = _redact_verify_text(clean_checks[_rk])
+    clean_errs = [_redact_verify_text(e) for e in errs]
+    result = {"pass": ok, "errors": clean_errs, "checks": clean_checks, "sweep": data.get("sweep")}
     if a.json:
         print(json.dumps(result, indent=2, sort_keys=True))
     else:
@@ -2125,7 +3372,9 @@ def _cmd_verify_live(a, cimp_mod=None, profile: str = "default") -> int:
                 c.get("ecc_uncorr_dram_post", "?"), c.get("ecc_corr_dram_post", "?"),
                 c.get("ecc_uncorr_sram_post", "?"), c.get("ecc_corr_sram_post", "?"),
                 c.get("xid_count", "?")))
-        for e in errs:
+        if is_40g_live and eff_expect_sm <= 0 and allow_unv:
+            print("  NOTE:  SM count NOT verified (--allow-unverified-sm)")
+        for e in clean_errs:
             print("  ERROR: %s" % e)
     return 0 if ok else 1
 
@@ -2179,6 +3428,19 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--device-hex", default="", help="offline test override for PCI device ID (must be 0x20b5)")
     p.add_argument("--snapshot", default="", help="cold snapshot JSON to verify backup manifest die-ID match")
 
+    p = sub.add_parser("stage7-flash", help="atomic single-lock preflight + VBIOS flash + InfoROM patch on bench")
+    p.add_argument("--bdf", required=True, help="target GPU PCI BDF")
+    p.add_argument("--card", default="", help="card label")
+    p.add_argument("--flasher", default="", help="path to Linux x86-64 nvflashk binary")
+    p.add_argument("--nvflash", default="nvflash", help="path to Linux x86-64 nvflash binary")
+    p.add_argument("--rom", default="", help="path to signed full SPI A100 0x20B5 ROM")
+    p.add_argument("--backup-dir", default="", help="directory containing stock backups + manifest.json")
+    p.add_argument("--ifr-backup-dir", default="", help="working directory for InfoROM backup/patch/readback")
+    p.add_argument("--snapshot", default="", help="cold snapshot JSON to verify backup manifest die-ID match")
+    p.add_argument("--enable-ecc", action="store_true", help="set EEN to request ECC enabled at next boot")
+    p.add_argument("--allow-preboot-img", action="store_true", help="allow Pass-1 IMG-only sync on 0x20F1")
+    p.add_argument("--dry-run", action="store_true", help="dry-run without writing VBIOS or InfoROM")
+
     p = sub.add_parser("patch-inforom", help="pure-Python ROM v1.2 IFR parser/patcher (offline or live --bdf)")
     p.add_argument("--input", default="", help="offline input .ifr path")
     p.add_argument("--output", default="", help="offline output patched .ifr path")
@@ -2188,7 +3450,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--backup-dir", default="", help="live persistent backup directory")
     p.add_argument("--nvflash", default="nvflash", help="path to Linux x86-64 nvflash binary")
     p.add_argument("--enable-ecc", action="store_true", help="set EEN to request ECC enabled at next boot")
+    p.add_argument("--allow-preboot-img", action="store_true", help="allow Pass-1 IMG-only sync (EEN OFF) on 0x20F1 before A100 cold boot")
     p.add_argument("--target-did", default="", help="offline optional PCI device ID for IMG sync (e.g. 0x20b5)")
+    p.add_argument("--preflight-only", action="store_true", help="live mode: verify hardware lock, driverless state, and BAR0 ECC/SW-IFF guards without calling nvflash")
     p.add_argument("--dry-run", action="store_true", help="live mode: back up and patch without flashing")
 
     p = sub.add_parser("fetch-kit", help="download and SHA-256 verify the A100 ROM, OC payload, nvflashk-k4, and nvflash into ~/.config/cimp/a100-kit")
@@ -2203,17 +3467,117 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--spi-rom", default="", help="optional signed full_spi.rom to verify 0x5e00 slice diffs")
     p.add_argument("--json", action="store_true", help="print JSON result")
 
-    p = sub.add_parser("verify-live", help="verify native A100 80GB PCIe under nvidia-open + 300 GiB HBM2e ECC sweep")
-    p.add_argument("--bdf", default="", help="optional PCI BDF substring filter")
-    p.add_argument("--gib", type=int, default=75, help="GiB per pattern sweep (default 75 -> 300 GiB across 4 patterns)")
+    p = sub.add_parser("verify-live", help="verify converted A100 80GB (0x20B5) or 40/48GB (0x20F1) under nvidia-open + HBM2e ECC sweep")
+    p.add_argument("--bdf", default="", help="optional exact PCI BDF filter (e.g. 0000:41:00.0)")
+    p.add_argument("--gib", type=int, default=0, help="GiB per pattern sweep (default: auto ~90%% VRAM -> 75 GiB on 80GB, 36 GiB on 40GB, 43 GiB on 48GB)")
     p.add_argument("--patterns", type=int, default=4, help="number of 32-bit patterns 1..4 (default 4)")
-    p.add_argument("--expect-sm", type=int, default=0, help="optional exact SM count check (e.g. 128)")
+    p.add_argument("--expect-sm", type=int, default=0, help="exact SM count check (required on 0x20F1 when no unique 10 GB workspace record matches)")
+    p.add_argument("--allow-unverified-sm", action="store_true", help="explicitly permit 0x20F1 verify-live without a matched 10 GB SM record or --expect-sm")
     p.add_argument("--require-gen4", action="store_true", help="fail if PCIe max gen != 4")
     p.add_argument("--no-sweep", action="store_true", help="skip CUDA HBM2e sweep (nvidia-smi + BAR1 + Xid checks only)")
     p.add_argument("--local", action="store_true", help="run directly on this host instead of SSHing to bench")
+    p.add_argument("--state-dir", default="", help="optional 10 GB workspace dir for 0x20F1 expected SM lookup")
     p.add_argument("--mock-json", default="", help="offline test override JSON report")
     p.add_argument("--json", action="store_true", help="print JSON result")
+
+    p = sub.add_parser("bridge-check", help="inspect, clamp, or restore upstream PCIe bridge MEM32/PREF64 windows and LnkCtl2")
+    p.add_argument("--bdf", required=True, help="target GPU PCI BDF (e.g. 0000:01:00.0)")
+    p.add_argument("--repair", action="store_true", help="plan (or with --yes, apply) upstream PCIe bridge window/Gen1 clamp fix")
+    p.add_argument("--restore-lnkctl2", nargs="?", const="auto", default=None, metavar="HEX", help="restore upstream PCIe bridge LnkCtl2 (saved pre-clamp value or explicit Gen2..Gen5 hex)")
+    p.add_argument("--yes", action="store_true", help="actually write upstream bridge registers (required with --repair or --restore-lnkctl2)")
+    p.add_argument("--json", action="store_true", help="print JSON result")
+
+    p = sub.add_parser("blackbox", help="decode InfoROM Blackbox objects (BBX/DEM/OMS/EEN/ECC/RPR/IMG) from ROM or live GPU")
+    p.add_argument("--rom", default="", help="path to saved 1 MiB VBIOS/PROM image")
+    p.add_argument("--bdf", default="", help="live GPU PCI BDF")
+    p.add_argument("--json", action="store_true", help="print JSON result")
     return ap
+
+
+def _ensure_repo_tools_on_sys_path() -> bool:
+    """Add repo tools/ to front of sys.path ONLY when running from a real CiMP repo (tools/cimp + tools/ten_gb/state.py)."""
+    _here_p = Path(__file__).resolve()
+    if _here_p.parent.name == "cimp" and len(_here_p.parents) > 1 and _here_p.parents[1].name == "tools":
+        tools_path = _here_p.parents[1]
+        tgb_dir = tools_path / "ten_gb"
+        st_py = tgb_dir / "state.py"
+        if tgb_dir.is_symlink() or st_py.is_symlink() or not st_py.is_file():
+            return False
+        tools_dir = str(tools_path)
+        if tools_dir in sys.path:
+            sys.path.remove(tools_dir)
+        sys.path.insert(0, tools_dir)
+        return True
+    return False
+
+
+def _cmd_bridge_check(a) -> int:
+    if not _ensure_repo_tools_on_sys_path():
+        print("REFUSED: bridge-check must run from the CiMP repository layout (tools/cimp/cimp_a100.py)", file=sys.stderr)
+        return 1
+    try:
+        _assert_repo_ten_gb_specs(("ten_gb", "ten_gb.a100_vbios", "ten_gb.sim"))
+        from ten_gb.a100_vbios import (  # noqa: E402
+            inspect_pci_bridge_readiness,
+            repair_pci_bridge_for_flash,
+            restore_pci_bridge_after_flash,
+        )
+        import ten_gb.sim  # noqa: E402,F401
+        _assert_repo_ten_gb_modules(("ten_gb", "ten_gb.a100_vbios", "ten_gb.sim"))
+    except ValueError as exc:
+        print("REFUSED: %s" % exc, file=sys.stderr)
+        return 1
+    try:
+        if getattr(a, "restore_lnkctl2", None) is not None:
+            raw_val = a.restore_lnkctl2
+            orig_v = None if raw_val in ("auto", "", True) else int(str(raw_val), 0)
+            res = restore_pci_bridge_after_flash(a.bdf, orig_v, execute=bool(a.yes))
+        elif a.repair:
+            res = repair_pci_bridge_for_flash(a.bdf, execute=bool(a.yes))
+        else:
+            res = inspect_pci_bridge_readiness(a.bdf)
+    except (ValueError, RuntimeError, PermissionError, OSError) as exc:
+        print("REFUSED: %s" % exc, file=sys.stderr)
+        return 1
+    if a.json:
+        print(json.dumps(res, indent=2))
+    else:
+        print("PCIe Bridge %s: ready=%s upstream=%s" % (a.bdf, res.get("ready", res.get("ok")), res.get("upstream_bridge", "N/A")))
+        for w in res.get("warnings", []):
+            print("  WARN: %s" % w)
+        for iss in res.get("issues", []):
+            print("  ISSUE: %s" % iss)
+    return 0 if res.get("ready", res.get("ok", True)) else 1
+
+
+def _cmd_blackbox(a) -> int:
+    if not _ensure_repo_tools_on_sys_path():
+        print("REFUSED: blackbox must run from the CiMP repository layout (tools/cimp/cimp_a100.py)", file=sys.stderr)
+        return 1
+    try:
+        _assert_repo_ten_gb_specs(("ten_gb", "ten_gb.inforom", "ten_gb.sim", "ten_gb.a100_vbios"))
+        from ten_gb.inforom import decode_blackbox_bytes, read_blackbox_live  # noqa: E402
+        import ten_gb.sim, ten_gb.a100_vbios  # noqa: E402,F401
+        _assert_repo_ten_gb_modules(("ten_gb", "ten_gb.inforom", "ten_gb.sim", "ten_gb.a100_vbios"))
+    except ValueError as exc:
+        print("REFUSED: %s" % exc, file=sys.stderr)
+        return 1
+    if a.rom:
+        p = Path(a.rom)
+        if not p.is_file():
+            raise SystemExit("ROM file not found: %s" % p)
+        res = decode_blackbox_bytes(p.read_bytes())
+        res["source"] = str(p)
+    elif a.bdf:
+        res = read_blackbox_live(a.bdf)
+        res["source"] = a.bdf
+    else:
+        raise SystemExit("Pass --rom PATH or --bdf BDF")
+    if a.json:
+        print(json.dumps(res, indent=2))
+    else:
+        print("InfoROM Blackbox (%s): objects=%s" % (res["source"], sorted((res.get("objects") or {}).keys())))
+    return 0
 
 
 def main(cimp_mod=None, profile: str = "default", argv: list[str] | None = None) -> int:
@@ -2229,10 +3593,16 @@ def main(cimp_mod=None, profile: str = "default", argv: list[str] | None = None)
         return _cmd_remote_backup(a, cimp_mod=cimp_mod, profile=profile)
     if a.a100_cmd == "flash-vbios":
         return _cmd_flash_vbios(a, profile=profile)
+    if a.a100_cmd == "stage7-flash":
+        return _cmd_stage7_flash(a, profile=profile)
     if a.a100_cmd == "patch-inforom":
         return _cmd_patch_inforom(a)
     if a.a100_cmd == "verify-live":
         return _cmd_verify_live(a, cimp_mod=cimp_mod, profile=profile)
+    if a.a100_cmd == "bridge-check":
+        return _cmd_bridge_check(a)
+    if a.a100_cmd == "blackbox":
+        return _cmd_blackbox(a)
     return _cmd_oc_payload(a)
 
 

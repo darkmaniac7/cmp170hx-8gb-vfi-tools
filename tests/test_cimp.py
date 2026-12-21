@@ -3,6 +3,12 @@ generated bench.conf and ssh config), `watch --once` on both log layouts with sy
 and the overlap phase, and `classify`. No serial port, no BAR0, no bench, no network (watch pings a TEST-NET address).
 
 Run:  python3 -I tests/test_cimp.py"""
+import os as _os_g, sys as _sys_g
+_tdir_g = _os_g.path.dirname(_os_g.path.abspath(__file__))
+if _tdir_g not in _sys_g.path:
+    _sys_g.path.insert(0, _tdir_g)
+import _hw_guard as _HW_GUARD  # noqa: E402
+_HW_GUARD.bootstrap_test_process(__file__)
 import io
 import json
 import re
@@ -2269,6 +2275,11 @@ class Burn(_HermeticTestCase):
                     saved[k] = os.environ.pop(k)
             os.environ["HOME"] = self.home
             os.environ["CIMP_CONFIG"] = self.cfg
+            if "PATH" not in extra_keys:
+                # PATH was popped above: keep the session tool stubs first so no test reaches the real ssh,
+                # ipmitool or nvidia-smi (with no PATH, cimp.real_tool() falls back to /usr/bin/<tool>).
+                stub = _HW_GUARD.tool_stub_dir()
+                os.environ["PATH"] = (stub + os.pathsep + os.defpath) if stub else os.defpath
             if extra_env:
                 os.environ.update(extra_env)
             try:
@@ -13054,8 +13065,9 @@ class Burn(_HermeticTestCase):
         cdir = os.path.dirname(cpath)
         self.assertEqual(stat.S_IMODE(os.lstat(cdir).st_mode), 0o700)
         self.assertEqual(os.lstat(cdir).st_uid, os.getuid())
-        if shutil.which("ssh"):
-            g = subprocess.run(["ssh", "-G", "-F", cfg, "cimp-bench"], capture_output=True, text=True, timeout=20)
+        real_ssh = _HW_GUARD.real_tool_path("ssh")  # offline config parse only; network ssh is stubbed in tests
+        if real_ssh:
+            g = subprocess.run([real_ssh, "-G", "-F", cfg, "cimp-bench"], capture_output=True, text=True, timeout=20)
             self.assertEqual(g.returncode, 0, g.stderr)
             got = [ln.split(None, 1)[1] for ln in g.stdout.splitlines() if ln.startswith("controlpath ")]
             self.assertTrue(got and len(got[0]) + 17 <= 103, got)

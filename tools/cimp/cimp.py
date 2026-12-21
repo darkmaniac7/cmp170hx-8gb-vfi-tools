@@ -11,7 +11,9 @@
   cimp burnstate <args>  inspect or manage persisted bench burnstate (status, clear-verify, ack-suspect, ack-media)
   cimp cycle [--yes]     cold power-cycle the bench (cycle.sh), verify boot_id changed, record cold-cycle receipt
   cimp mem <args>        HBM bad-block triage, pinned memtest_vulkan runner (mem run), and stack topology (mem topo)
-  cimp a100 <args>       A100 80GB rebrand preflight, backup, VBIOS flash, InfoROM patch, and OC payload
+  cimp a100 <args>       A100 80GB/40GB rebrand preflight, bridge check, backup, VBIOS flash, InfoROM, OC payload
+  cimp diag <args>       post-unlock GA100 diagnostics (SM/BF16 health, idle leakage, AER, VRAM/PRAMIN, Blackbox)
+  cimp 10g <args>        10 GB CMP 170HX (0x2082) software RIR unlock, 48 GiB probe, burn, and A100-40GB AIO
   cimp media <args>      in-app GA100 NVDEC/NVJPG/OFA media decode and HBM2e ECC verification tests
   cimp observe <args>    read-only web console watching bench evidence and local model reports
   cimp pico <args>       fresh-Pico firmware verify, flash, build, and host setup
@@ -31,6 +33,7 @@ picks the profile. Passwords are never written to disk: use an ssh key or agent;
 CIMP_SSH_PASSWORD or an optional keyring entry at run time and hands it to sshpass.
 """
 import argparse
+import atexit
 import fcntl
 import getpass
 import glob
@@ -99,6 +102,9 @@ SETTINGS = [
     ("tmax_c", 41.8, "float", "watch: above this the fan cue says fan up now, C"),
     ("tcap_s", 900, "int", "seconds the gate waits for the band before giving up"),
     ("refresh_s", 1.0, "float", "watch refresh period, seconds"),
+    ("diag_min_pcie_gen", 3, "int", "Stage 7 [D] minimum required PCIe link gen 1..4 (1 for Gen1 risers, 2 for Gen2 benches)"),
+    ("diag_min_pcie_width", 4, "int", "Stage 7 [D] minimum required PCIe link width (1, 4, 8, or 16)"),
+    ("diag_idle_settle_s", 600, "int", "Stage 7 [D] max seconds to wait for warm GPUs to cool below 50 C before idle power check (0..3600)"),
 ]
 CARD_KEYS = (("tag", "label in the runner's log, e.g. card E"),
              ("gpc", "GPC_DISABLE as vfi_snap.py prints it on a cold boot, e.g. 0x00000023"),
@@ -112,7 +118,10 @@ CARD_KEYS = (("tag", "label in the runner's log, e.g. card E"),
               "match the card before any shot"),
              ("plan_sha256", "optional SHA-256 of the checked burn plan JSON (from cimp plan / vfi_burn check)"),
              ("snapshot_sha256", "optional SHA-256 of the cold snapshot JSON the plan was made from"),
-             ("media_sweep", "optional path to ga100-media-sweep-v1 JSON sweep artifact (for nvdec / nvjpg_ofa plans)"))
+             ("media_sweep", "optional path to ga100-media-sweep-v1 JSON sweep artifact (for nvdec / nvjpg_ofa plans)"),
+             ("diag_min_pcie_gen", "optional per-card Stage 7 [D] minimum PCIe link gen 1..4"),
+             ("diag_min_pcie_width", "optional per-card Stage 7 [D] minimum PCIe link width (1, 4, 8, or 16)"),
+             ("diag_idle_settle_s", "optional per-card Stage 7 [D] max idle cooldown settle seconds (0..3600)"))
 DEFAULTS = {k: d for k, d, _, _ in SETTINGS}
 KIND = {k: t for k, _, t, _ in SETTINGS}
 HELP = {k: h for k, _, _, h in SETTINGS}
@@ -173,13 +182,113 @@ def validate_profile_name(profile):
     return s
 
 
+def _is_null_or_special_config(path=None):
+    p = config_path() if path is None else str(path)
+    if not p:
+        return False
+    try:
+        if os.path.realpath(p) == os.path.realpath(os.devnull):
+            return True
+        if os.path.exists(p) and not os.path.isfile(p):
+            return True
+    except OSError:
+        return False
+    return False
+
+
+_SPECIAL_GEN_ROOTS = {}
+_SPECIAL_GEN_ATEXIT_REGISTERED = False
+
+
+def _persistent_config_root():
+    env_dir = os.environ.get("CIMP_CONFIG_DIR")
+    if env_dir:
+        return os.path.abspath(os.path.expanduser(env_dir))
+    base = os.environ.get("XDG_CONFIG_HOME") or os.path.join(os.path.expanduser("~"), ".config")
+    return os.path.join(base, "cimp")
+
+
+def _safe_gen_parent():
+    uid = os.getuid()
+    xr = os.environ.get("XDG_RUNTIME_DIR", "")
+    if xr and os.path.isabs(xr):
+        try:
+            st_x = os.lstat(xr)
+            if (
+                stat.S_ISDIR(st_x.st_mode)
+                and st_x.st_uid == uid
+                and (stat.S_IMODE(st_x.st_mode) & 0o077) == 0
+                and os.access(xr, os.W_OK | os.X_OK)
+            ):
+                return xr
+        except OSError:
+            pass
+    return tempfile.gettempdir()
+
+
+def _cleanup_special_gen_roots():
+    pid = os.getpid()
+    for key in list(_SPECIAL_GEN_ROOTS):
+        if key[0] != pid:
+            continue
+        d = _SPECIAL_GEN_ROOTS.pop(key, None)
+        if d:
+            shutil.rmtree(d, ignore_errors=True)
+
+
+def _special_generated_root():
+    global _SPECIAL_GEN_ATEXIT_REGISTERED
+    uid = os.getuid()
+    pid = os.getpid()
+    parent = _safe_gen_parent()
+    key = (pid, parent)
+    cached = _SPECIAL_GEN_ROOTS.get(key)
+    if cached:
+        try:
+            st_c = os.lstat(cached)
+            if stat.S_ISDIR(st_c.st_mode) and st_c.st_uid == uid and stat.S_IMODE(st_c.st_mode) == 0o700:
+                return cached
+        except OSError:
+            pass
+        _SPECIAL_GEN_ROOTS.pop(key, None)
+    old = os.umask(0o077)
+    try:
+        d = tempfile.mkdtemp(prefix="cimp-gen-%d-" % uid, dir=parent)
+        os.chmod(d, 0o700)
+        st_d = os.lstat(d)
+        if not stat.S_ISDIR(st_d.st_mode) or st_d.st_uid != uid or stat.S_IMODE(st_d.st_mode) != 0o700:
+            shutil.rmtree(d, ignore_errors=True)
+            raise PermissionError("cimp: unsafe temporary directory %s" % d)
+    finally:
+        os.umask(old)
+    _SPECIAL_GEN_ROOTS[key] = d
+    if not _SPECIAL_GEN_ATEXIT_REGISTERED:
+        atexit.register(_cleanup_special_gen_roots)
+        _SPECIAL_GEN_ATEXIT_REGISTERED = True
+    return d
+
+
+def _config_root():
+    p = config_path()
+    if _is_null_or_special_config(p):
+        return _persistent_config_root()
+    return os.path.dirname(p)
+
+
 def profile_dir(profile):
-    return os.path.join(os.path.dirname(config_path()), "profiles", validate_profile_name(profile))
+    return os.path.join(_config_root(), "profiles", validate_profile_name(profile))
+
+
+def _generated_profile_dir(profile):
+    prof = validate_profile_name(profile)
+    if _is_null_or_special_config():
+        return os.path.join(_special_generated_root(), "profiles", prof)
+    return os.path.join(_config_root(), "profiles", prof)
 
 
 def load_file():
     p = config_path()
-    if p == os.devnull or not os.path.exists(p) or os.path.getsize(p) == 0:
+    if _is_null_or_special_config(p) or not os.path.exists(p) or os.path.getsize(p) == 0:
         return None
     try:
         with open(p) as f:
@@ -201,14 +310,23 @@ def regular_target(p):
 
 def save_file(data):
     p = regular_target(config_path())
+    parent = os.path.dirname(os.path.abspath(p))
     old = os.umask(0o077)
+    tmp = ""
     try:
-        os.makedirs(os.path.dirname(p), mode=0o700, exist_ok=True)
-        tmp = p + ".tmp"
-        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        with os.fdopen(fd, "w") as f:
-            json.dump(data, f, indent=1, sort_keys=True)
-            f.write("\n")
+        os.makedirs(parent, mode=0o700, exist_ok=True)
+        fd, tmp = tempfile.mkstemp(prefix="." + os.path.basename(p) + ".", suffix=".tmp", dir=parent)
+        try:
+            os.fchmod(fd, 0o600)
+            with os.fdopen(fd, "w") as f:
+                json.dump(data, f, indent=1, sort_keys=True)
+                f.write("\n")
+        except Exception:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+            raise
         os.replace(tmp, p)
         os.chmod(p, 0o600)
     finally:
@@ -228,6 +346,12 @@ def convert(key, val):
             raise ValueError("port must be 1..65535")
         if key == "offwait" and not 0 <= v <= 600:
             raise ValueError("offwait must be between 0 and 600 seconds")
+        if key == "diag_min_pcie_gen" and not 1 <= v <= 4:
+            raise ValueError("diag_min_pcie_gen must be between 1 and 4")
+        if key == "diag_min_pcie_width" and v not in (1, 4, 8, 16):
+            raise ValueError("diag_min_pcie_width must be one of 1, 4, 8, 16")
+        if key == "diag_idle_settle_s" and not 0 <= v <= 3600:
+            raise ValueError("diag_idle_settle_s must be between 0 and 3600 seconds")
         if v < 0:
             raise ValueError("must be >= 0")
         return v
@@ -402,13 +526,27 @@ def ensure_session_ssh_password(profile, eff):
 
 # ------------------------------------------------------------------ generated files: ssh config, shims, bench.conf
 def write_private(path, text, mode=0o600):
+    parent = os.path.dirname(os.path.abspath(path))
+    if os.path.islink(path):
+        raise PermissionError("cimp: refusing to write private file through symlink: %s" % path)
     old = os.umask(0o077)
+    tmp = ""
     try:
-        os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
-        fd = os.open(path + ".tmp", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode)
-        with os.fdopen(fd, "w") as f:
-            f.write(text)
-        os.replace(path + ".tmp", path)
+        os.makedirs(parent, mode=0o700, exist_ok=True)
+        if os.path.islink(path):
+            raise PermissionError("cimp: refusing to write private file through symlink: %s" % path)
+        fd, tmp = tempfile.mkstemp(prefix="." + os.path.basename(path) + ".", suffix=".tmp", dir=parent)
+        try:
+            os.fchmod(fd, mode)
+            with os.fdopen(fd, "w") as f:
+                f.write(text)
+        except Exception:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+            raise
+        os.replace(tmp, path)
         os.chmod(path, mode)
     finally:
         os.umask(old)
@@ -596,7 +734,7 @@ def generate(profile, eff, cards):
         _check_ssh_token(_k, eff.get(_k, ""))
     if eff.get("ssh_auth") == "key" and eff.get("ssh_key"):
         _check_ssh_token("ssh_key", os.path.expanduser(eff["ssh_key"]))
-    pd = profile_dir(profile)
+    pd = _generated_profile_dir(profile)
     bindir = os.path.join(pd, "bin")
     cfg = os.path.join(pd, "ssh_config")
     lines = ["# written by cimp for profile %s; edit with `cimp config`, not by hand" % profile,
@@ -729,9 +867,11 @@ def discover_bench_ip_by_mac(mac):
     return _parse_ip_neigh_for_mac(p.stdout, want)
 
 
-def verify_bench_host_key_strict(candidate_ip, expected_host_alias, eff, profile):
+def verify_bench_host_key_strict(candidate_ip, expected_host_alias, eff, profile, *, verify_identity=False):
     """Verify SSH to candidate_ip with StrictHostKeyChecking=yes pinned to expected_host_alias.
-    Never uses StrictHostKeyChecking=no or accept-new."""
+    Never uses StrictHostKeyChecking=no or accept-new.
+    When verify_identity=True, also verifies the bench's permanent hardware NIC identity (and optional bench_id anchor)
+    over the same strict SSH session and caches observed wire MACs."""
     if not candidate_ip or not expected_host_alias:
         return False, "candidate IP and host key alias are required"
     _check_ssh_token("bench_user", eff["bench_user"], kind="user")
@@ -749,6 +889,21 @@ def verify_bench_host_key_strict(candidate_ip, expected_host_alias, eff, profile
         env["SSHPASS"] = pw
     else:
         env.pop("SSHPASS", None)
+
+    id_nonce = ""
+    remote_cmd = "echo cimp_mac_ok"
+    cp_mod = None
+    if verify_identity:
+        if HERE not in sys.path:
+            sys.path.insert(0, HERE)
+        import cimp_plan as _cp_v  # noqa: E402
+        cp_mod = _cp_v
+        import uuid as _uuid_v  # noqa: E402
+        id_nonce = _uuid_v.uuid4().hex
+        probe_cmd, probe_err = cp_mod._build_remote_identity_probe_cmd(eff, id_nonce)
+        if probe_err:
+            return False, probe_err
+        remote_cmd = "echo cimp_mac_ok; " + probe_cmd
 
     tmp_cfg = None
     try:
@@ -792,9 +947,9 @@ def verify_bench_host_key_strict(candidate_ip, expected_host_alias, eff, profile
             finally:
                 os.umask(old_umask)
             if eff["ssh_auth"] == "password":
-                cmd = [real_tool("sshpass", pd), "-e", real_ssh, "-F", tmp_cfg, "--", "cimp-bench-probe", "echo cimp_mac_ok"]
+                cmd = [real_tool("sshpass", pd), "-e", real_ssh, "-F", tmp_cfg, "--", "cimp-bench-probe", remote_cmd]
             else:
-                cmd = [real_ssh, "-F", tmp_cfg, "--", "cimp-bench-probe", "echo cimp_mac_ok"]
+                cmd = [real_ssh, "-F", tmp_cfg, "--", "cimp-bench-probe", remote_cmd]
         else:
             if eff["ssh_auth"] == "password":
                 cmd = [
@@ -824,7 +979,7 @@ def verify_bench_host_key_strict(candidate_ip, expected_host_alias, eff, profile
                     cmd += ["-i", key_p, "-o", "IdentitiesOnly=yes", "-o", "PasswordAuthentication=no"]
                 elif eff["ssh_auth"] == "agent":
                     cmd += ["-o", "IdentitiesOnly=no", "-o", "PasswordAuthentication=no"]
-            cmd += ["--", candidate_ip, "echo cimp_mac_ok"]
+            cmd += ["--", candidate_ip, remote_cmd]
         p = subprocess.run(cmd, env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=12)
     except (OSError, subprocess.TimeoutExpired) as e:
         return False, str(e)
@@ -835,6 +990,41 @@ def verify_bench_host_key_strict(candidate_ip, expected_host_alias, eff, profile
             except OSError:
                 pass
     if p.returncode == 0 and "cimp_mac_ok" in (p.stdout or ""):
+        if verify_identity and cp_mod is not None and id_nonce:
+            parsed = cp_mod._parse_remote_identity_stdout(p.stdout or "", id_nonce)
+            if parsed.get("err"):
+                return False, "permanent bench identity check failed (%s)" % parsed["err"]
+            live = set(parsed.get("live_macs") or ()) | set(parsed.get("usb_macs") or ())
+            if not live:
+                return False, "permanent bench identity check failed (no permanent physical NICs reported)"
+            want_bm = cp_mod._canon_id_mac(eff.get("bench_mac") or "")
+            want_wol = cp_mod._canon_id_mac(eff.get("wol_mac") or "")
+            want_id = cp_mod._canon_bench_id(eff.get("bench_id") or "")
+            if want_bm and want_bm not in live:
+                return False, "permanent bench_mac %s does not match live permanent NIC(s) %s" % (
+                    want_bm, ",".join(sorted(live))
+                )
+            if (not want_bm) and want_wol and want_wol not in live:
+                return False, "permanent wol_mac %s does not match live permanent NIC(s) %s" % (
+                    want_wol, ",".join(sorted(live))
+                )
+            if want_id or eff.get("bench_id_anchored"):
+                rem_id = parsed.get("bench_id") or ""
+                if not rem_id:
+                    return False, "bench_id anchor missing on candidate %s" % candidate_ip
+                if want_id and rem_id != want_id:
+                    return False, "anchor bench_id %r != profile bench_id %r" % (rem_id, want_id)
+                am_ok, am_why = cp_mod._anchor_macs_match_live(
+                    set(parsed.get("anchor_macs") or ()), set(parsed.get("live_macs") or ())
+                )
+                if not am_ok:
+                    return False, "anchor %r: %s" % (rem_id, am_why)
+            if parsed.get("wire_macs"):
+                try:
+                    cp_mod.cache_profile_wire_macs(sys.modules[__name__], profile, parsed["wire_macs"])
+                except Exception:
+                    pass
+            return True, "strict host key + permanent NIC identity matched %s" % expected_host_alias
         return True, "strict host key matched %s" % expected_host_alias
     err = ((p.stderr or p.stdout or "").strip().splitlines() or ["ssh rc=%d" % p.returncode])[-1][:100]
     return False, err
@@ -850,30 +1040,55 @@ def default_host_key_alias(host, port):
 
 
 def find_bench_by_mac(profile, eff, cards, update_config=False):
-    """Locate bench IP via bench_mac (or wol_mac), verify with StrictHostKeyChecking=yes, optionally save."""
+    """Locate bench IP via bench_mac, wol_mac, and cached wire MACs, verify strict SSH host key + permanent NIC identity, optionally save."""
     if eff.get("jump_host"):
         return {"ok": False, "detail": "MAC lookup cannot locate a bench behind jump_host=%s" % eff["jump_host"]}
-    mac = normalize_mac(eff.get("bench_mac") or eff.get("wol_mac") or "")
-    if not mac:
+    search_macs = []
+    for raw_m in (eff.get("bench_mac") or "", eff.get("wol_mac") or ""):
+        nm = normalize_mac(raw_m)
+        if nm and nm not in search_macs:
+            search_macs.append(nm)
+    try:
+        if HERE not in sys.path:
+            sys.path.insert(0, HERE)
+        import cimp_plan as _cp_fb  # noqa: E402
+        for wm in _cp_fb.cached_wire_macs_for_profile(sys.modules[__name__], profile):
+            nm = normalize_mac(wm)
+            if nm and nm not in search_macs:
+                search_macs.append(nm)
+    except Exception:
+        pass
+    if not search_macs:
         return {"ok": False, "detail": "bench_mac is not set (run `./cimp --profile %s config --set bench_mac=<mac>`)" % profile}
-    cands = discover_bench_ip_by_mac(mac)
+    primary_mac = search_macs[0]
+    cand_pairs = []
+    seen_ips = set()
+    for m_q in search_macs:
+        for ip in discover_bench_ip_by_mac(m_q):
+            if ip not in seen_ips:
+                seen_ips.add(ip)
+                cand_pairs.append((ip, m_q))
+    cands = [ip for ip, _m in cand_pairs]
     if not cands:
-        return {"ok": False, "mac": mac, "candidates": [], "detail": "no live ARP/neighbor entry for MAC %s" % mac}
+        return {
+            "ok": False, "mac": primary_mac, "searched_macs": search_macs, "candidates": [],
+            "detail": "no live ARP/neighbor entry for MAC %s" % (", ".join(search_macs)),
+        }
     cur_host = (eff.get("bench_host") or "").strip()
     alias = (eff.get("bench_host_key_alias") or default_host_key_alias(cur_host, eff.get("bench_port", 22))).strip()
     if not alias:
-        return {"ok": False, "mac": mac, "candidates": cands,
+        return {"ok": False, "mac": primary_mac, "searched_macs": search_macs, "candidates": cands,
                 "detail": "bench_host or bench_host_key_alias must be set for strict host-key verification"}
     _eff_check, src_map, _cards_check = resolve(profile)
     errs = []
-    for ip in cands:
-        ok, why = verify_bench_host_key_strict(ip, alias, eff, profile)
+    for ip, matched_mac in cand_pairs:
+        ok, why = verify_bench_host_key_strict(ip, alias, eff, profile, verify_identity=True)
         if ok:
             updated = False
             if update_config and ip != cur_host:
                 if src_map.get("bench_host", "").startswith("env") or src_map.get("bench_addr", "").startswith("env"):
                     return {
-                        "ok": False, "mac": mac, "ip": ip, "previous": cur_host, "alias": alias,
+                        "ok": False, "mac": matched_mac, "searched_macs": search_macs, "ip": ip, "previous": cur_host, "alias": alias,
                         "changed": True, "updated": False,
                         "detail": "cannot persist bench_host=%s because CIMP_BENCH_HOST/CIMP_BENCH_ADDR is set in env" % ip,
                     }
@@ -893,12 +1108,12 @@ def find_bench_by_mac(profile, eff, cards, update_config=False):
                 generate(profile, eff2, cards2)
                 updated = True
             return {
-                "ok": True, "mac": mac, "ip": ip, "previous": cur_host, "alias": alias,
+                "ok": True, "mac": matched_mac, "searched_macs": search_macs, "ip": ip, "previous": cur_host, "alias": alias,
                 "changed": (ip != cur_host), "updated": updated, "detail": why,
             }
         errs.append("%s (%s)" % (ip, why))
-    return {"ok": False, "mac": mac, "candidates": cands,
-            "detail": "strict host-key check failed for %s" % "; ".join(errs)}
+    return {"ok": False, "mac": primary_mac, "searched_macs": search_macs, "candidates": cands,
+            "detail": "strict host-key/identity check failed for %s" % "; ".join(errs)}
 
 
 def abs_log_dir(eff):
@@ -1051,10 +1266,14 @@ def run_checks(profile, eff, cards):
             "(run `./cimp --profile %s config --set bench_mac=<mac>` or `--init-bench-id` before running hunt, burn, or cycle)"
             % (profile, profile),
         )
-    gen = generate(profile, eff, cards)
-    res("generated ssh_config, shims, bench.conf", True, os.path.dirname(gen["bench_conf"]))
     cfg_p = config_path()
-    if cfg_p == os.devnull or not os.path.exists(cfg_p):
+    if _is_null_or_special_config(cfg_p):
+        gen = None
+        res("generated ssh_config, shims, bench.conf", None, "skipped (special CIMP_CONFIG=%s)" % cfg_p)
+    else:
+        gen = generate(profile, eff, cards)
+        res("generated ssh_config, shims, bench.conf", True, os.path.dirname(gen["bench_conf"]))
+    if _is_null_or_special_config(cfg_p) or not os.path.exists(cfg_p):
         res("config file private (0600)", None, "no file yet (run ./cimp config)")
     else:
         perms = oct(os.stat(cfg_p).st_mode & 0o777)
@@ -1088,6 +1307,9 @@ def run_checks(profile, eff, cards):
     if not eff["bench_host"]:
         res("ssh to the bench", None, "no bench_host")
         return fails
+    if gen is None:
+        res("ssh to the bench", None, "skipped (special CIMP_CONFIG=%s)" % cfg_p)
+        return fails
     env = dict(os.environ, PATH=gen["bin"] + os.pathsep + os.environ.get("PATH", ""))
     if eff.get("ssh_auth") == "password":
         pw = ssh_password(profile)
@@ -1116,10 +1338,20 @@ def run_checks(profile, eff, cards):
         "NV=$(command -v node >/dev/null 2>&1 && node -v 2>/dev/null | head -n1 | tr -d '[:space:]' || true); "
         "if [ -n \"$NV\" ]; then echo \"node:$NV\"; else echo nonode; fi"
     )
+    gpu_probe = (
+        "GU=0; for GP in /sys/bus/pci/devices/*; do "
+        "[ -e \"$GP\" ] || continue; "
+        "if [ ! -r \"$GP/vendor\" ] || [ ! -r \"$GP/device\" ]; then GU=$((GU+1)); continue; fi; "
+        "GV=$(cat \"$GP/vendor\" 2>/dev/null) || { GU=$((GU+1)); continue; }; "
+        "GD=$(cat \"$GP/device\" 2>/dev/null) || { GU=$((GU+1)); continue; }; "
+        "case \"$GV:$GD\" in "
+        "0x10de:0x2082|0x10de:0x20c2|0x10de:0x20f1|0x10de:0x20b5|0x10de:0x20f5) echo \"gpu:$(basename \"$GP\"):$GD\" ;; "
+        "esac; done; [ \"$GU\" -gt 0 ] && echo \"gpu_unreadable:$GU\" || true"
+    )
     probe = ("echo up; test -e %s && echo pico || echo nopico; test -x %s && echo py || echo nopy; "
-             "test -d %s && echo dir || echo nodir; %s; %s; %s"
+             "test -d %s && echo dir || echo nodir; %s; %s; %s; %s"
              % (shell_q(eff["pico_port"]), shell_q(eff["bench_py"]), shell_q(eff["bench_dir"]), driver_probe(),
-                node_probe, hp_probe))
+                node_probe, hp_probe, gpu_probe))
     try:
         p = subprocess.run(["ssh"] + batch + ["cimp-bench", probe], env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=40)
         out = p.stdout.split()
@@ -1131,8 +1363,29 @@ def run_checks(profile, eff, cards):
     res("ssh to the bench", "up" in out, "%s@%s:%d (%s)" % (eff["bench_user"], eff["bench_host"], eff["bench_port"],
                                                           eff["ssh_auth"]) + ("  " + err if err else ""))
     if "up" in out:
-        res("Pico port present on the bench", "pico" in out, eff["pico_port"] + " (existence only; the port is not opened)")
-        res("bench python present", "py" in out, eff["bench_py"])
+        from cimp_10g_ui import classify_detected_cards, parse_probe_gpu_tokens
+        det_gpus = parse_probe_gpu_tokens(out)
+        det_cls = classify_detected_cards(det_gpus) if det_gpus else None
+        if det_cls is not None:
+            res("GA100 GPU detected on bench", True, det_cls["summary"])
+        gpu_unreadable = any(t.startswith("gpu_unreadable:") and t != "gpu_unreadable:0" for t in out)
+        if gpu_unreadable:
+            res("PCI sysfs scan completeness", None, "some /sys/bus/pci/devices entries were unreadable; keeping Pico check active (fail-safe)")
+        if det_cls is not None and det_cls["mode"] == "10g" and not gpu_unreadable and "pico" not in out:
+            res("Pico port present on the bench", None, "not required for 10 GB CMP 170HX (0x2082/0x20F1 software RIR)")
+        else:
+            res("Pico port present on the bench", "pico" in out, eff["pico_port"] + " (existence only; the port is not opened)")
+        if "py" in out:
+            res("bench python present", True, eff["bench_py"])
+        elif det_cls is not None and det_cls["mode"] == "10g":
+            res(
+                "bench python present",
+                False,
+                "%s not found on 10 GB bench (fix: `cimp config --set bench_py=/usr/bin/python3` or run `cimp pico setup-host`)"
+                % eff["bench_py"],
+            )
+        else:
+            res("bench python present", False, eff["bench_py"])
         node_tok = next((x for x in out if x == "nonode" or x.startswith("node:")), None)
         if node_tok is None:
             res("bench node present", None, "not reported")
@@ -1167,7 +1420,19 @@ def run_checks(profile, eff, cards):
         usb_warn = _usb_only_identity_note(eff, env, batch, r=id_read)
         if usb_warn:
             res("bench identity NICs", None, usb_warn)   # informational: never fails the check
+        perm_nics = list((id_read or {}).get("permaddr_nics") or ())
+        if perm_nics:
+            res("bench NICs read via permaddr", True,
+                "%s (permanent hardware MAC used for OS-set/cloned NIC)" % ", ".join(perm_nics))
         id_ok, id_detail = _identity_preflight(eff, env, batch, r=id_read)
+        if id_ok is True and (id_read or {}).get("wire_macs"):
+            try:
+                if HERE not in sys.path:
+                    sys.path.insert(0, HERE)
+                import cimp_plan as _cp_w  # noqa: E402
+                _cp_w.cache_profile_wire_macs(sys.modules[__name__], profile, id_read["wire_macs"])
+            except Exception:
+                pass
         res("bench identity matches profile", id_ok, id_detail)
     return fails
 
@@ -1954,7 +2219,13 @@ def cmd_config(a):
             _, label, ck = (k.split(".", 2) + [""])[:3]
             if ck not in dict(CARD_KEYS) or not re.fullmatch(r"[A-Za-z0-9_]+", label or ""):
                 raise SystemExit("card settings are card.<label>.<%s>" % "|".join(k for k, _ in CARD_KEYS))
-            prof.setdefault("cards", {}).setdefault(label, {})[ck] = v.strip()
+            if ck in ("diag_min_pcie_gen", "diag_min_pcie_width", "diag_idle_settle_s"):
+                try:
+                    prof.setdefault("cards", {}).setdefault(label, {})[ck] = convert(ck, v)
+                except ValueError as e:
+                    raise SystemExit("card.%s.%s: %s" % (label, ck, e))
+            else:
+                prof.setdefault("cards", {}).setdefault(label, {})[ck] = v.strip()
         else:
             if k not in DEFAULTS:
                 raise SystemExit("unknown setting %r (cimp config --show lists them)" % k)
@@ -2975,7 +3246,7 @@ def _watch_live_temp_gate(a, eff, cards):
         return ("REFUSED: --live-temp opens the Pico and rechecks this machine's bench state before every poll, so it "
                 "cannot run through runner_host=%s. NEXT: drop --live-temp (log temps still show), or press [O] in "
                 "./cimp start on this machine" % eff["runner_host"]), [], None, None
-    if config_path() == os.devnull:
+    if _is_null_or_special_config():
         return ("REFUSED: --live-temp needs the cimp config that holds this bench's identity and burnstate "
                 "(CIMP_CONFIG=/dev/null has none). NEXT: run ./cimp watch --live-temp where ./cimp config set up "
                 "the bench, or drop --live-temp"), [], None, None
@@ -3917,6 +4188,55 @@ def cmd_mem(a, rest):
     return cimp_mem.main(sys.modules[__name__], a.profile, rest)
 
 
+def _build_cycle_hold_probe_cmd(
+    *,
+    holds_dir: str = "/var/lib/cimp/holds",
+    in_progress_dir: str = "/var/lib/cimp/in_progress",
+    burn_lock: str = "/run/lock/vfi-burn.lock",
+    pico_lock: str = "/run/lock/vfi-pico.lock",
+    burn_rc: int | None = None,
+    pico_rc: int | None = None,
+) -> str:
+    """Build single-expansion shell probe for bench locks and 10 GB holds/in-progress JSON markers.
+
+    Exit codes (identical for root and non-root via direct `sudo -n flock ...` execve):
+      0  = locks free and no hold/in-progress JSON markers
+      1  (or burn_rc / pico_rc when specified, e.g. 10 / 11) = burn or pico lock busy
+      42 = active partial-burn hold (*.json in holds_dir)
+      43 = active burn-in-progress marker (*.json in in_progress_dir)
+      44 = holds_dir or in_progress_dir exists but is unreadable
+      45 = non-root SSH user lacks passwordless sudo -n (sudo stderr preserved)
+    """
+    qh = shell_q(holds_dir)
+    qi = shell_q(in_progress_dir)
+    h_parent = os.path.dirname(holds_dir.rstrip("/")) or "/"
+    i_parent = os.path.dirname(in_progress_dir.rstrip("/")) or "/"
+    if h_parent == i_parent:
+        root_missing = f"[ ! -e {shell_q(h_parent)} ] && [ ! -L {shell_q(h_parent)} ]"
+    else:
+        root_missing = (
+            f"[ ! -e {shell_q(h_parent)} ] && [ ! -L {shell_q(h_parent)} ] "
+            f"&& [ ! -e {shell_q(i_parent)} ] && [ ! -L {shell_q(i_parent)} ]"
+        )
+    inner_sh = (
+        f"if {root_missing}; then exit 0; fi; "
+        f"if [ -d {qh} ]; then [ -r {qh} ] || exit 44; "
+        f'set -- {qh}/*.json; {{ [ -e "$1" ] || [ -L "$1" ]; }} && exit 42; fi; '
+        f"if [ -d {qi} ]; then [ -r {qi} ] || exit 44; "
+        f'set -- {qi}/*.json; {{ [ -e "$1" ] || [ -L "$1" ]; }} && exit 43; fi; '
+        "exit 0"
+    )
+    b_flag = f"-E {int(burn_rc)} " if burn_rc is not None else ""
+    p_flag = f"-E {int(pico_rc)} " if pico_rc is not None else ""
+    flock_prefix = f"flock -n {b_flag}{shell_q(burn_lock)} flock -n {p_flag}{shell_q(pico_lock)}"
+    body = f"{flock_prefix} sh -c {shell_q(inner_sh)}"
+    return (
+        f'if [ "$(id -u)" -eq 0 ]; then {body}; '
+        f"elif {root_missing}; then {flock_prefix} true; "
+        f"else sudo -n true || exit 45; sudo -n {body}; fi"
+    )
+
+
 def cmd_cycle(a):
     """Cold power-cycle the bench via tools/runner/cycle.sh, verify boot_id changed, and record cold-cycle receipt."""
     eff, _src, cards = resolve(a.profile)
@@ -4053,7 +4373,7 @@ def cmd_cycle(a):
             armed_pre_valid = bool(armed_pre and armed_pre not in cp._SENTINEL_ARMED)
             prior_reason = (bs_pre.get("reason") or "").strip()
             armed_unreachable = False
-            probe_cmd = "flock -n /run/lock/vfi-burn.lock flock -n /run/lock/vfi-pico.lock true"
+            probe_cmd = _build_cycle_hold_probe_cmd()
             try:
                 lp = subprocess.run(
                     ["ssh", "-o", "ConnectTimeout=6"] + batch + ["cimp-bench", probe_cmd],
@@ -4078,6 +4398,21 @@ def cmd_cycle(a):
                 armed_unreachable = True
             elif lp_rc == 255 and armed_pre == "__corrupt__":
                 print("REFUSED: burnstate file is unreadable/corrupt and bench ssh is unreachable (rc=255); power on the bench first, then cold-cycle via Stage 7 [C] or ./cimp cycle (preserves/sets verify_required until Stage 7 [V] or clear-verify); never delete bench-burnstate.json by hand")
+                return 1
+            elif lp_rc in (42, 43):
+                kind = "partial-burn hold (/var/lib/cimp/holds)" if lp_rc == 42 else "burn-in-progress marker (/var/lib/cimp/in_progress)"
+                print("REFUSED: DO NOT COLD-BOOT! Active 10 GB %s on the bench (rc=%d). "
+                      "Inspect the hardware journal and resolve with `cimp 10g clear-hold` before any power cycle."
+                      % (kind, lp_rc))
+                return 1
+            elif lp_rc == 44:
+                print("REFUSED: bench /var/lib/cimp hold/in_progress directory is unreadable (rc=44); "
+                      "fix permissions or run as root before cold-cycling.")
+                return 1
+            elif lp_rc == 45:
+                sudo_err = ((lp.stderr or "").strip().splitlines() or ["sudo -n failed"])[-1][:160]
+                print("REFUSED: non-root bench SSH user lacks passwordless sudo -n to check /var/lib/cimp holds (rc=45): %s"
+                      % sudo_err)
                 return 1
             elif lp_rc != 0:
                 print("REFUSED: bench lock busy (/run/lock/vfi-burn.lock or /run/lock/vfi-pico.lock) or ssh unreachable (rc=%d)"
@@ -4265,6 +4600,20 @@ def cmd_telemetry(a, rest):
     return cimp_telemetry.main(sys.modules[__name__], rest)
 
 
+def cmd_diag(a, rest):
+    if HERE not in sys.path:
+        sys.path.insert(0, HERE)
+    import cimp_diag  # noqa: E402
+    return cimp_diag.main(rest)
+
+
+def cmd_10g(a, rest):
+    if HERE not in sys.path:
+        sys.path.insert(0, HERE)
+    import cimp_10g  # noqa: E402
+    return cimp_10g.main(rest)
+
+
 # ------------------------------------------------------------------ ladder / classify
 def cmd_ladder(a):
     print("The outcome ladder, light to heavy (docs/OVERLAP_EDGE.md, docs/SWEET_SPOT.md):")
@@ -4335,7 +4684,9 @@ def build_parser():
     sp = sub.add_parser("cycle", help="cold power-cycle the bench (cycle.sh), verify boot_id changed, record cold-cycle receipt")
     sp.add_argument("--yes", action="store_true", help="skip interactive confirmation prompt")
     sub.add_parser("mem", help="HBM bad-block triage, memtest_vulkan runner (`mem run`), and stack topology (`mem topo`)", add_help=False)
-    sub.add_parser("a100", help="A100 80GB rebrand preflight, backup, VBIOS flash, InfoROM patch and OC payload (cimp a100 --help)", add_help=False)
+    sub.add_parser("a100", help="A100 80GB/40GB rebrand preflight, bridge check, backup, VBIOS flash, InfoROM and OC payload (cimp a100 --help)", add_help=False)
+    sub.add_parser("diag", help="post-unlock GA100 diagnostics: SM/BF16 health, idle leakage, AER, VRAM/PRAMIN, Blackbox (cimp diag --help)", add_help=False)
+    sub.add_parser("10g", help="10 GB CMP 170HX (0x2082) software RIR unlock, 48 GiB probe, burn, and A100-40GB AIO (cimp 10g --help)", add_help=False)
     sub.add_parser("observe", help="watch boot evidence and local model report edits", add_help=False)
     sub.add_parser("media", help="in-app GA100 NVDEC/NVJPG/OFA media decode and HBM2e ECC tests (cimp media --help)", add_help=False)
     sub.add_parser("pico", help="fresh-Pico firmware verify, flash, build, and host setup (cimp pico --help)", add_help=False)
@@ -4363,7 +4714,7 @@ def main(argv=None):
             sys.path.insert(0, HERE)
         import cimp_update  # noqa: E402
         return cimp_update.main_version(argv[i + 1:])
-    if i < len(argv) and argv[i] in ("hunt", "plan", "burn", "burnstate", "mem", "a100", "media", "pico", "support-bundle", "telemetry", "version", "update", "observe", "start", "ui"):
+    if i < len(argv) and argv[i] in ("hunt", "plan", "burn", "burnstate", "mem", "a100", "diag", "10g", "media", "pico", "support-bundle", "telemetry", "version", "update", "observe", "start", "ui"):
         subcmd = argv[i]
         if subcmd == "observe":
             if HERE not in sys.path:
@@ -4404,6 +4755,10 @@ def main(argv=None):
             return cmd_support_bundle(a, argv[i + 1:])
         if subcmd == "telemetry":
             return cmd_telemetry(a, argv[i + 1:])
+        if subcmd == "diag":
+            return cmd_diag(a, argv[i + 1:])
+        if subcmd == "10g":
+            return cmd_10g(a, argv[i + 1:])
         return cmd_mem(a, argv[i + 1:])
     a = p.parse_args(argv)
     a.profile = pick_profile(a.profile)

@@ -3,6 +3,12 @@ PATH. No PCI device, driver or GPU is touched.
 
 Run: python3 -I tests/test_pcie.py   (about 50 s: cmp-e1steps keeps its real pauses between writes)
 """
+import os as _os_g, sys as _sys_g
+_tdir_g = _os_g.path.dirname(_os_g.path.abspath(__file__))
+if _tdir_g not in _sys_g.path:
+    _sys_g.path.insert(0, _tdir_g)
+import _hw_guard as _HW_GUARD  # noqa: E402
+_HW_GUARD.bootstrap_test_process(__file__)
 import json
 import mmap
 import os

@@ -75,7 +75,9 @@ not be armed or owe anything bench-wide. It is refused after an arm-check or bur
 `./cimp cycle`) and, after a burn, the cold verify (Stage 7 `[V]` or `./cimp burn verify --card <card> --capture`) are
 recorded. Before every later poll it rechecks the local bench state; if the bench was armed or now owes state, polling
 stops for good (rerun the command once the state is clear). It needs the local cimp config, so it is refused with
-`CIMP_CONFIG=/dev/null` or when `runner_host` would move `cimp watch` to another machine: drop `--live-temp` there.
+`CIMP_CONFIG=/dev/null` (built-in defaults only; generated `ssh_config`, shims, and `bench.conf` use a private
+per-process temporary directory removed on exit instead of modifying `~/.config/cimp`, while persistent bench locks,
+burnstate, and verified records stay in the persistent config root, and `config --test` skips writing generated files) or when `runner_host` would move `cimp watch` to another machine: drop `--live-temp` there.
 
 Log layouts it reads: the hunter's (`<log_dir>/<run>/run.log` and `boot-NN.log`, written by `cimp hunt run` and
 `goldilocks_hunt.py run`) and a queue layout (`<log_dir>/<name>.log` with `######## <name> boot N [...]` headers and
@@ -113,7 +115,9 @@ variables (`CIMP_LOG_DIR`, `CIMP_BENCH_HOST`, `CIMP_TMIN_C`, ...), the profile, 
 profile, `CIMP_CONFIG` the config file (a regular file: cimp refuses to save onto anything else).
 
 The config is `~/.config/cimp/config.json` (`$XDG_CONFIG_HOME` is honoured), written with mode 0600 in a 0700
-directory. The generated files go to `~/.config/cimp/profiles/<name>/` with the same modes. None of it belongs in a
+directory. The generated files go to `~/.config/cimp/profiles/<name>/` with the same modes (under special configs such as
+`CIMP_CONFIG=/dev/null`, generated files use a private temporary directory removed on exit while persistent locks,
+burnstate, and verified records stay in the persistent config root). None of it belongs in a
 repository; `tools/cimp/config.example.json` shows the format with placeholders. Redirecting `CIMP_CONFIG`,
 `CIMP_BENCH_STATE_DIR`, or `XDG_CONFIG_HOME` does not reset hardware state or burnstate gates; the real bench state
 remains owed.
@@ -160,6 +164,9 @@ remains owed.
 | `tmax_c` | `41.8` | watch: above this the fan cue says fan up now, C |
 | `tcap_s` | `900` | seconds the gate waits for the band before giving up |
 | `refresh_s` | `1.0` | watch refresh period, seconds |
+| `diag_min_pcie_gen` | `3` | minimum PCIe generation required by Stage 7 `[D]` Diag (`1..4`; use `1` on Gen1 risers, `2` on Gen2 benches) |
+| `diag_min_pcie_width` | `4` | minimum PCIe link width required by Stage 7 `[D]` Diag (`1`, `4`, `8`, or `16`) |
+| `diag_idle_settle_s` | `600` | maximum cool-down wait in seconds before Stage 7 `[D]` Diag idle power check (`0..3600`; `0` disables wait) |
 
 Cards (one set per card label; `tag`, `gpc` and `smc` are required, the rest optional):
 
@@ -187,6 +194,9 @@ The interactive `./cimp config` does not ask for `bench_id` or the internal `ben
 | `card.<label>.plan_sha256` | optional SHA-256 of the checked burn plan JSON (populated by `cimp plan --register`) |
 | `card.<label>.snapshot_sha256` | optional SHA-256 of the cold snapshot JSON the plan was made from |
 | `card.<label>.media_sweep` | optional path to the `ga100-media-sweep-v1` JSON sweep artifact (for `nvdec` / `nvjpg_ofa` plans) |
+| `card.<label>.diag_min_pcie_gen` | optional per-card Stage 7 `[D]` Diag minimum PCIe generation override (`1..4`) |
+| `card.<label>.diag_min_pcie_width` | optional per-card Stage 7 `[D]` Diag minimum PCIe link width override (`1`, `4`, `8`, or `16`) |
+| `card.<label>.diag_idle_settle_s` | optional per-card Stage 7 `[D]` Diag cool-down wait override in seconds (`0..3600`) |
 
 ### ssh, keys and passwords
 
@@ -228,7 +238,7 @@ this profile, and on the bench: the Pico port exists (`test -e`, the port is not
 opened), the bench python exists, the bench directory exists, no NVIDIA driver is loaded (a glitched card must
 never meet the driver), and whether the GPU's PCIe root port advertises `HotPlug+` while `mask_pciehp=0` (if so,
 the check fails and instructs you to run `cimp config --set mask_pciehp=1` so `pciehp` does not tear down the card
-on link loss). The `bench identity matches profile` line reads the bench's live physical NIC MACs (read-only) and
+on link loss). When any bench NIC carries an OS-set or cloned MAC (`addr_assign_type != 0`), `config --test` prints a `bench NICs read via permaddr` line naming the interfaces whose permanent hardware MAC was read via `ip -o link` (`permaddr`) or `ethtool -P`. The `bench identity matches profile` line reads the bench's live physical NIC MACs (read-only) and
 compares them with `bench_mac`/`wol_mac`, and, when `bench_id` is set or the bench has an anchor, checks that
 `<bench_dir>/bench_id` is present, names the same `bench_id` and is bound to the live NICs. It prints both MAC lists and
 fails on a mismatch, so a mistyped MAC shows up here instead of at the first bench command. A card with no `gpc`/`smc`
@@ -463,8 +473,10 @@ profile:
 - **Live physical-NIC machine identity (no endpoint inference):** every profile **must** configure `bench_mac` / `wol_mac`
   (or an explicit `bench_id`) before running bench commands (`hunt --execute`, `plan --snap`, `status`, `arm-check`,
   `burn run`, `cycle`). At every live gate, CiMP reads the bench's permanent physical NIC MACs over SSH
-  (`/sys/class/net/<if>/device` present and `addr_assign_type == 0`, preferring non-USB physical NICs over transient USB
-  NICs and ignoring loopback and virtual bridges such as `docker0`) and **fails closed** if the physical NIC set is
+  (`/sys/class/net/<if>/device` present with `addr_assign_type == 0`, bond slave `bonding_slave/perm_hwaddr`, or the
+  permanent hardware address from `ip -o link show dev <if>` `permaddr` / `ethtool -P <if>` when the OS sets or clones a
+  MAC; preferring non-USB physical NICs over transient USB NICs, skipping all-zero/locally administered/multicast MACs,
+  and ignoring loopback and virtual bridges such as `docker0`) and **fails closed** if the physical NIC set is
   empty. Configured `bench_mac` / `wol_mac` and `bench_id` act as expectations verified against the live physical NIC set
   with **no endpoint, IP, or DNS inference**: DHCP IP swaps never conflict or cross-block different physical benches,
   while two profiles targeting different physical NICs of the same physical bench or cloned bench images sharing a
@@ -512,10 +524,21 @@ profile:
   plugged in and warn; move the anchor with `./cimp --profile <p> config --reanchor-bench-id` (typed `REPLACE NICS
   <profile>`, USB adapter still plugged in): it rewrites the anchor to the non-USB NICs and adds them to the NIC stamp
   of the owed records, after which the adapter can be removed. `--init-bench-id` refuses that case and names the same
-  command. A `bench_mac` that is a USB NIC is accepted on a board that also has an onboard NIC. Bond slaves (`addr_assign_type == 3`) are read by their permanent address
-  (`bonding_slave/perm_hwaddr`); other NICs with a changed MAC (for example a NetworkManager `cloned-mac-address`) are
-  ignored, so a bench whose NICs are all cloned reports no physical NICs and every gate refuses: remove the MAC
-  override on at least one NIC.
+  command. A `bench_mac` that is a USB NIC is accepted on a board that also has an onboard NIC. Bond slaves (`addr_assign_type == 3`) are read by their permanent address (`bonding_slave/perm_hwaddr`). Other NICs
+  with an OS-set or cloned MAC (`addr_assign_type != 0`, for example netplan `macaddress:` or NetworkManager
+  `cloned-mac-address`) are read by their permanent hardware MAC via `ip -o link show dev <if>` (`permaddr` /
+  `IFLA_PERM_ADDRESS`), falling back to `ethtool -P <if>`; NICs where neither reports a non-zero, globally administered
+  permanent MAC (such as random `addr_assign_type == 1` interfaces or locally administered `permaddr`) are skipped.
+  **Troubleshooting cloned MACs:** always set `bench_mac` to the NIC's permanent hardware MAC (`ip -o link show dev
+  <if>` `permaddr` or `ethtool -P <if>`), not the cloned/override MAC, and run `./cimp config --test` once while the
+  bench is reachable on its current IP (this prints `bench NICs read via permaddr` and caches the observed wire MAC for
+  this profile). For DHCP IP discovery (`./cimp config --find-bench` / Stage 1 `[F]`), CiMP searches `bench_mac`,
+  `wol_mac`, and any wire MACs cached by the last verified identity probe for this profile, then verifies both strict
+  SSH host-key pinning and the permanent hardware MAC identity before accepting a candidate IP. Set `wol_mac` to the
+  cloned wire MAC only if it is a globally administered address (locally administered MACs are refused by
+  `config --set`, and `wol_mac` is also the Wake-on-LAN target; locally administered clones rely on the cached wire MAC
+  from `./cimp config --test`). If a NIC driver exposes no non-zero global permanent MAC at all, remove the MAC override
+  on at least one physical NIC.
 - **Machine-bound `<bench_dir>/bench_id` anchor and `--reanchor-bench-id`:** `./cimp config --init-bench-id` requires an
   interactive TTY plus exact typed `INIT BENCH <id>` confirmation, refuses while the bench is armed or while any gate
   (`verify_required`, `suspect`, `replan_required`) is owed (before SSH), refuses empty live physical NIC sets or
@@ -730,8 +753,9 @@ post-burn gate cannot clear through normal cold verification:
   `config.json` profile conflict).
 
 Every profile must configure `bench_mac` / `wol_mac` (or explicit `bench_id`) as an expectation verified against the
-bench's live permanent physical NIC set (`/sys/class/net/<if>/device` and `addr_assign_type == 0`, preferring non-USB
-NICs; cached NICs are used only for hung/offline cold IPMI cycling) with no endpoint/IP/DNS inference.
+bench's live permanent physical NIC set (`/sys/class/net/<if>/device` with `addr_assign_type == 0`, bond slave
+`perm_hwaddr`, or `ip -o link` `permaddr` / `ethtool -P` for OS-set/cloned MACs, preferring non-USB NICs; cached NICs
+are used only for hung/offline cold IPMI cycling) with no endpoint/IP/DNS inference.
 `./cimp config --init-bench-id` (TTY-only, typed `INIT BENCH <id>`, refused while armed/owed or on empty NICs/ID-only
 anchor/conflict, journals `init_bench_id`) writes a physical-NIC-bound `<bench_dir>/bench_id`, and
 `./cimp config --reanchor-bench-id` (owner-only TTY recovery, typed `REANCHOR <profile>` or, after a NIC replacement,
@@ -877,15 +901,62 @@ from a stock CMP 170HX 8 GB (`0x20C2`) to a native A100 80GB PCIe (`0x20B5`):
 - `cimp a100 backup --bdf <BDF> [--snapshot cold.json]`: local-host SPI `.rom` + `.ifr` backup with SHA-256 manifest.
 - `cimp a100 preflight --bdf <BDF> [--snapshot cold.json]`: verify 128 GiB 64-bit MMIO, ReBAR, driverless `0x0302`
   device class, ELF64 flasher, signed ROM, and die-ID-matched stock backups before flashing.
-- `cimp a100 flash-vbios --bdf <BDF> [--dry-run]`: re-run preflight + ROM verification, execute `--protectoff`, and
-  flash the signed A100 VBIOS via `nvflashk -6` (TUI equivalent: Stage 7 `[F]` when `10de:20b5` recovery mode is detected).
-- `cimp a100 patch-inforom --bdf <BDF> --enable-ecc` (or offline `--input`/`--output`): pure-Python ROM v1.2 InfoROM
-  parser/patcher synchronizing `IMG` PCI device ID (`0x20C2 -> 0x20B5`) and `EEN`/`ECC` with full readback verification
-  (also run by Stage 7 `[F]`).
+- `cimp a100 stage7-flash --bdf <BDF> --enable-ecc`: atomic single-lock Stage 7 `[F]` flow holding `/run/lock/vfi-burn.lock`
+  continuously across runtime-PM / PCI memory-decode wake (`COMMAND=0x0002:0x0002`), InfoROM preflight, VBIOS flash
+  (`--protectoff` + `nvflashk -6`), and live InfoROM patch + readback verification (live 10 GB `0x2082`/`0x20F1` runs require a full CiMP repo checkout with non-symlinked `tools/ten_gb`).
+- `cimp a100 flash-vbios --bdf <BDF> [--dry-run]`: re-run preflight + ROM verification under `/run/lock/vfi-burn.lock`,
+  execute `--protectoff`, and flash the signed A100 VBIOS via `nvflashk -6`. When running standalone CLI steps instead of
+  `stage7-flash`, run `cimp a100 patch-inforom --bdf <BDF> --enable-ecc --preflight-only` before `flash-vbios`.
+- `cimp a100 patch-inforom --bdf <BDF> --enable-ecc [--preflight-only]` (or offline `--input`/`--output`): pure-Python ROM
+  v1.2 InfoROM parser/patcher waking PCI BAR0 decode, verifying SW-IFF and OTP rows 6/7 ECC fuses, and synchronizing `IMG`
+  PCI device ID (`0x20C2 -> 0x20B5`) and `EEN`/`ECC` with full readback verification (live 10 GB `0x2082`/`0x20F1` runs require a full CiMP repo checkout with non-symlinked `tools/ten_gb`).
 - `cimp a100 oc-payload --payload <bin> [--spi-rom <rom>]`: inspect a `0x55AA` runtime OC payload against the signed SPI
   ROM and emit the `modprobe` snippet.
 - `cimp a100 verify-live [--bdf <BDF>] [--gib 75] [--patterns 4]`: verify a converted native A100 80GB PCIe under
-  unmodified `nvidia-open` with `128 GiB` BAR1, PCIe Gen4, SM count, Xid checks, and a 300 GiB HBM2e ECC sweep.
+  unmodified `nvidia-open` with `128 GiB` BAR1, PCIe Gen4, SM count, Xid checks, and a 300 GiB HBM2e ECC sweep (`--bdf`
+  requires an exact PCI BDF `[DDDD:]BB:DD.F`; unrelated or non-BDF unreadable sibling lines are tolerated while any unreadable or
+  warning line naming the target BDF fails, and auto-detect mode without `--bdf` refuses any unreadable row).
+- `cimp a100 bridge-check --bdf <BDF> [--repair --yes]`: inspect upstream PCIe bridge MEM32/PREF64 windows and clamp
+  `LnkCtl2` to Gen1 before `nvflashk` on unbooted Gen1 links (requires a full CiMP repo checkout).
+- `cimp a100 blackbox (--rom <path> | --bdf <BDF>)`: decode InfoROM Blackbox objects (`BBX`/`DEM`/`OMS`/`EEN`/`ECC`/`RPR`/`IMG`;
+  requires a full CiMP repo checkout).
+
+## diag
+
+`cimp diag` delegates to [`tools/cimp/cimp_diag.py`](../tools/cimp/cimp_diag.py) for post-unlock GA100 diagnostics across
+both 8 GB (`0x20C2`/`0x20B5`) and 10 GB (`0x2082`/`0x20F1`) cards (see [`docs/TEN_GB.md`](TEN_GB.md)):
+
+- `cimp diag sm-check (--bdf <BDF> | --gpu N | --all) [--iters 3] [--self-test] [--snapshot <snap.json>]`: builds and runs
+  `tools/diag/sm_health_check.cu` across 100% of SMs and all 4 warp subpartitions (IMC, constant bank, SMEM, RegFile,
+  INT32/FP32/FP64, FP16/BF16 WMMA), pinning by GPU UUID when `--bdf` is given, and maps failing `%smid`s to candidate `(GPC, TPC)` pairs when `--snapshot` is given.
+- `cimp diag vram-stress (--bdf <BDF> | --gpu N) [--fraction 0.94] [--passes 2]`: full-VRAM multi-pattern and checked pinned H2D/D2H Copy Engine stress (`tools/diag/vram_stress.cu`), requiring explicit target selection.
+- `cimp diag pramin --bdf <BDF> [--sweep-mib 64]`: driverless pure-C L2-evicting (`52..512 MiB`) BAR0 PRAMIN sweep (`tools/diag/pramin_probe.c`), enforcing `require_driverless` and `hardware_lock`.
+- `cimp diag qualify [--gpu N | --bdf <BDF> | --all | --all-gpus] [--skip-vram] [--vram-fraction 0.94] [--idle-settle S] [--min-pcie-gen 3] [--min-pcie-width 4] [--allow-ecc-disabled] [--allow-partial-vram] [--allow-unverified-sm-count] [--snapshot <snap.json>] [--remediate --swiff-verified-receipt <json>]`: unified qualification gate
+  filtering to GA100 devices by default including explicit `--gpu`/`--bdf` unless `--all-gpus` is passed (requires the NVIDIA driver loaded and `nvcc` on the target host; cannot run on a driverless `pci-stub` bench), isolating `sm_health_check` and `vram_stress` by GPU UUID + ordinal 0 + BDF verification and intersecting caller `CUDA_VISIBLE_DEVICES` across `sm-check --all`, `qualify --all`, and bare `qualify` (accepting numeric indices only when `CUDA_DEVICE_ORDER=PCI_BUS_ID` is set, otherwise requiring GPU UUIDs), applying fixed per-model `P8`/`P0` idle power limits (40 GB: P8 48/60 W, P0 52/60 W; 80 GB: P8 60/75 W, P0 68/75 W; CMP: P8 48/60 W, P0 info 55/75 W; no thermal inflation on fail limits; `--idle-settle S` waits until warm GPUs cool below 50 C and records core temperature alongside power), checking expected SM count/VRAM/PCIe link (`min` of observed pre/post/lspci speed and width, `LnkCap` gen/width comparison, degradation checks, `--min-pcie-gen` for Gen1/Gen2 risers or `diag_min_pcie_gen` in Stage 7 `[D]`, and `--min-pcie-width 16` for cap-modded cards), enforcing a 50 percent minimum VRAM coverage floor, capturing `dmesg` before SM testing (failing any new target Xid across wraps), failing closed on post-stress telemetry errors or native A100 ECC disabled, checking PCIe AER, and supporting live-ECID-bound SW-IFF-verified TPC-only FF remediation.
+- `cimp diag blackbox (--rom <path> | --bdf <BDF>)`: read-only InfoROM Blackbox decoder.
+- `cimp diag bridge --bdf <BDF> [--repair --yes | --restore-lnkctl2 [HEX] --yes]`: inspect, clamp (saving original `LnkCtl2`), or restore upstream PCIe bridge windows and `LnkCtl2` (permitting only the saved pre-clamp value or `LnkCap` max speed).
+
+## 10g
+
+`cimp 10g` delegates to [`tools/cimp/cimp_10g.py`](../tools/cimp/cimp_10g.py) for software-only 10 GB CMP 170HX (`0x2082`)
+unlock, volatile diagnostic stack probing, strict-order burning, and two-pass A100-PCIE-40GB (`0x20F1`) conversion (full guide in
+[`docs/TEN_GB.md`](TEN_GB.md)):
+
+- `cimp 10g intake [--bdf <BDF>] [--live-peek]`: capture 512+8-row dump under `/run/lock/vfi-burn.lock`, decode RIR slots, `(1,1)` ECC lock, and 40/48 GiB HBM topology (blocked during a volatile-probe tainted boot, active burn-in-progress marker, or when live silicon SW-IFF registers are set).
+- `cimp 10g probe48g screen` / `cimp 10g probe48g run --bdf <BDF> [--fbp-mask 0x000] [--execute]`: screen saved intakes or run
+  zero-OTP diagnostic volatile SW-IFF + strict GPU-only FLR + fail-closed `STATUS_OPT_FBP`/`FBPA_NUM_ACTIVE` check + PRAMIN sweep (taints the host boot under `/var/lib/cimp/taint` until cold reboot).
+- `cimp 10g rir open-plm|plan|burn`: software RIR DSOV unlock via `gpu_unlock.ko` using the lab-proven `ga100_rir.c` direct write
+  (`FUSEADDR == 0`, blank RIR row 0 `0x00950015`, allow-listing `0x2082` only everywhere; locked end-to-end; sets host-global ECID hold on stray writes).
+- `cimp 10g plan [--ecid <ECID>] [--48g] [--a100-40g --pass 1|2]`: build and independently verify a strict-order FF and single-bit
+  column plan (two-pass A100-40GB flow with zero Pass-1 columns, Pass-2-only `ecc`/`row_remap`/`fp64`, `C2/39` bit 1 preserved,
+  unmasking factory-defective FBPs disabled, pure-direction enable/disable ordering with mixed-direction plans refused).
+- `cimp 10g tpc-matrix [--ecid <ECID>]`: interactive 8x8 `GPC x TPC` exclusion editor with defective cells locked.
+- `cimp 10g burn --bdf <BDF> --plan <plan.json> [--yes-burn]`: dry-run or execute a live-rebuilt, simulator-verified 10 GB burn
+  re-checking every policy gate from live silicon, sharing `/run/lock/vfi-burn.lock`, and persisting host-global ECID holds and crash journals under `/var/lib/cimp/`.
+- `cimp 10g verify-cold --bdf <BDF> --plan <plan.json>`: cold-boot 512-row, native `OPT_*`, and column fuse verification (recording a host-global Pass-1 cold-verify receipt for Pass 2).
+- `cimp 10g clear-hold --ecid <ECID> [--yes-clear-hold]`: inspect or explicitly clear an ECID partial-burn hold after journal review.
+- `cimp 10g a100 preflight|bridge|flash|inforom`: A100-PCIE-40GB (`0x20F1` / `92.00.90.00.08`) preflight, bridge clamp/restore, BDF-verified
+  `nvflashk` adapter indexing with zero-Falcon BAR0 `NV_PROM` backup, and fuse-derived InfoROM `IMG` + `EEN`/`ECC` updates (sharing `/run/lock/vfi-burn.lock`).
 
 ## media
 
@@ -982,7 +1053,7 @@ only a person at an interactive terminal can run burns, and `cimp hunt` never bu
 
 | Flag | What it does |
 |---|---|
-| `--card <label>` | Optional explicit card label in the CiMP profile. When omitted, zero-flag `./cimp start` auto-selects your sole configured profile (or `default_profile`) and auto-identifies the seated GPU by silicon Die ID (rows 8-15 SHA-256) on Stage 1 `[R]`/`[E]` cold read or Stage 2 `[M]` live HBM run, switching cleanly to a matching registered card (clearing stale card state) or minting `die_<8hex>` for new silicon. Explicit `--card` is respected with a note if seated silicon matches a different card label. |
+| `--card <label>` | Optional explicit card label in the CiMP profile. When omitted, zero-flag `./cimp start` auto-selects your sole configured profile (or `default_profile`), starts with a neutral `card` placeholder when no card is configured, and auto-identifies the seated GPU by silicon Die ID (rows 8-15 SHA-256) on Stage 1 `[R]`/`[E]`/`[L]` or Stage 2 `[M]` live HBM run, switching cleanly to a matching registered card (clearing stale card state) or minting `die_<8hex>` for new silicon. (Note: read-only BAR0 reads in Stage 1 `[R]` / Stage 5 `[R]` leave volatile PCI memory decode `COMMAND 0x0002` enabled on the bench; this is harmless and resets on power cycle.) Explicit `--card` is respected with a note if seated silicon matches a different card label. |
 | `--snapshot <cold.json>` | Pre-load an existing cold 512-row `vfi_snap.py --rows` (or `--rows --ext`) snapshot JSON. |
 | `--plan <plan.json>` | Pre-load an existing checked burn plan JSON (startup restores core groups only; extended groups always start OFF). |
 | `--hunt-plan <hunt.json>` | Custom hunt plan JSON for Stage 4 (overrides the built-in presets; see below). |
@@ -1051,7 +1122,7 @@ only a person at an interactive terminal can run burns, and `cimp hunt` never bu
      `replan_required` even if 0 rows changed), `[E]` capture an extended cold 512-row snapshot (`vfi_snap.py --rows --ext`
      with all 12 MIG/Media/NVLink registers, subject to the same Die-ID auto-identification and `RECONFIG_OVERRIDE` cold-cycle guard), `[L]` load an existing local snapshot JSON (`[R]`, `[E]`, and `[L]` are all refused
      while a cold verify is owed; loading a retired post-abandon snapshot is refused with a red `RETIRED SNAPSHOT`
-     banner), `[O]` toggle opt-in live temperature polling (off by default; automatically turns OFF when entering
+     banner), `[0]` switch seamlessly to the 6-stage 10 GB Software AIO TUI (`tools/cimp/cimp_10g_ui.py`; auto-detected on local 10 GB benches or after Stage 1 `[T]` bench check when `0x2082`/`0x20F1` is seated, with `[8]` switching back; refused while an 8 GB hunt is active), `[O]` toggle opt-in live temperature polling (off by default; automatically turns OFF when entering
      `HOLD` and is refused while a `HOLD` is up or while the controller is armed because it takes
      `/run/lock/vfi-pico.lock` and would contend with `[R]`/`[E]`/`[A]`/`[B]`; turning it ON in any stage first runs
      the same bench identity, live physical-NIC and armed/owed gate as `[R]`, so it is refused until Stage 7 `[C]`, and
@@ -1224,6 +1295,7 @@ only a person at an interactive terminal can run burns, and `cimp hunt` never bu
      Stage 2 and updates the remaining plan (no `UPDATE` prompt), requiring exact unstripped `SUSPECT` confirmation only
      if the burn faulted and has not already been acknowledged via `[S]` or `cimp burnstate ack-suspect`.
    - `[M]` open the interactive HBM Memory Repair & Triage overlay (`cimp mem`).
+   - `[D]` run **Diag** (`cimp diag qualify --skip-vram` on the configured bench host or local host: SM/BF16 silicon health, per-model idle leakage check, PCIe AER, and ECC/Xid). Requires the NVIDIA driver loaded and `nvcc` on the target host (a standard driverless `pci-stub` glitch bench cannot run CUDA diagnostics; boot with the NVIDIA driver loaded or run `cimp diag qualify` on the target host). Automatically reuses the persisted verified post-burn `DSOV=1` snapshot across TUI restarts (and omits `--snapshot` whenever no verified snapshot exists or a verify, suspect, replan, or newer unverified burn is pending).
 
 ### Picking a hunt preset and `--hunt-plan`
 
@@ -1257,7 +1329,7 @@ Ask the bench owner for the card's hunt history or existing hunt plan before cho
 | `<plan_dir>/verify-brief-<card>-prehunt.txt` / `.json` | Mode-0600 pre-hunt verification brief (zero die IDs; home paths and IPs scrubbed). |
 | `<plan_dir>/verify-brief-<card>-preburn.txt` / `.json` | Mode-0600 pre-burn verification brief written by Stage 5 `[R]` (zero die IDs; home paths and IPs scrubbed). |
 | `<profile_dir>/plans/<card>-cold-<stamp>.json` | Mode-0600 cold 512-row snapshot captured by Stage 1 `[R]` or `cimp plan --snap` (`<card>-cold-ext-<stamp>.json` for Stage 1 `[E]`; both CLI and TUI save captured snapshots under `<profile_dir>/plans/`). Keep private. |
-| `<profile_dir>/plans/<card>-postburn-<stamp>.json` | Mode-0600 cold 512-row post-burn snapshot captured by Stage 7 `[V]` or `cimp burn verify --capture` (both CLI and TUI save captured snapshots under `<profile_dir>/plans/`, not the repo root or current working directory). Keep private. |
+| `<profile_dir>/plans/<card>-postburn-<stamp>.json` (TUI) or `<stamp>-<card>-post-burn.json` (CLI `vfi_snap`) | Mode-0600 cold 512-row post-burn snapshot captured by Stage 7 `[V]` or `cimp burn verify --capture` after a fuse burn (embeds an ISO-8601 UTC `utc` field). |
 | `~/.config/cimp/profiles/<name>/bench-burnstate.json` | Mode-0600 durable gate file (`burnstate_format: 2`; `armed_boot_id`, `verify_required`, `suspect`, `replan_required`, `media_functional_owed`, `partial_pending`, cold-cycle receipt), verified against the bench's live permanent physical NICs (`/sys/class/net/<if>/device` and `addr_assign_type == 0`, preferring non-USB NICs; cached NICs used only for offline/hung cold IPMI `[C]`) with no endpoint/IP/DNS inference. Every profile must set `bench_mac` / `wol_mac` or `bench_id`; multi-NIC profile splits, cloned images, ID-only anchors, and unidentified legacy owed records fail closed. Do **not** drive current files with older checkouts (they read only the first entry and ignore `replan_required`); `load_burnstate` fails closed on unknown future `burnstate_format` versions. **Never delete this file manually** (and redirecting `CIMP_CONFIG`, `CIMP_BENCH_STATE_DIR`, or `XDG_CONFIG_HOME` does not reset hardware state or burnstate gates). Stage 7 `[C]` / `./cimp cycle` clears `armed_boot_id` while preserving `verify_required`, `suspect`, `replan_required`, and `media_functional_owed` (and refuses normal `CYCLE` while `partial_pending` is set, requiring `FORCE CYCLE PARTIAL <card>`); clear `verify_required` via Stage 7 `[V]` / `./cimp burn verify --capture` (or owner-only Stage 7 `[A]` / `./cimp burnstate clear-verify --card <label>` / `./cimp burn resolve`), acknowledge `suspect` via Stage 7 `[U]`/`[S]` or `./cimp burnstate ack-suspect --card <label>`, acknowledge `media_functional_owed` via Stage 7 `[K]` or `./cimp burnstate ack-media --card <label>` (`MEDIA OK <label>`), clear `replan_required` only via a proven post-abandon fresh cold `DSOV=1` capture on a new boot after `SUSPECT` is acknowledged (a die-less legacy entry first needs owner-only `./cimp burnstate bind-replan --card <label>`), rebind changed bench identity via owner-only `./cimp burnstate rebind --profile <p>`, and recover a missing or garbled anchor on an armed bench via owner-only `./cimp --profile <p> config --reanchor-bench-id`. |
 | `<bench_state_dir>/retired-id-<sha>.json`, `retired-mac-<sha>.json`, `<profile_dir>/burnstate.retired.json` | Mode-0600 permanent retirement sidecars carrying snapshot `die_id_sha256` and canonical SHA-256 (outside the legacy `*-burnstate.json` glob so older builds never unlink them; a pre-existing profile-local `retired-burnstate.json` is migrated on first load and renamed to `retired-burnstate.json.migrated`). Populated on unverified `ABANDON` so abandoned plans/snapshots cannot be reused even after renaming a card label; Stage 1 `[L]` shows a red `RETIRED SNAPSHOT` banner. |
 | `<bench_state_dir>/media-owed-id-<sha>.json`, `media-owed-mac-<sha>.json`, `<profile_dir>/burnstate.media-owed.json` | Mode-0600 extended-state sidecars persisting `die_id_sha256`-keyed `media_functional_owed` and `partial_pending` outside `*-burnstate.json` globs; unioned on every `load_burnstate`. Older builds can still overwrite the `<bench_state_dir>` copies with a plain burnstate record (no `media_functional_owed` / `partial_pending`), so the profile-local `burnstate.media-owed.json` is the durable copy; never drive format-2 state with an older checkout. An unreadable or unsupported-format media-owed or retired sidecar of this bench refuses every gate until a cold cycle (Stage 7 `[C]` / `./cimp cycle`): under the bench lock it renames the file to `<name>.corrupt-<utc>` (mode 0600, kept, journaled as `quarantine_sidecar`) and records conservative owed state in its place (a corrupt `verify_required`, plus a die-less `media_functional_owed` for a media-owed sidecar that clears only with `MEDIA OK <card>`, or an abandoned-verify `suspect` plus a die-less `replan_required` for a retired sidecar). A bad shared sidecar whose name is not keyed to this bench is never quarantined: the cycle refuses and names it. |

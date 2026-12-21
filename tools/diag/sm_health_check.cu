@@ -528,9 +528,16 @@ static int run_gpu(int dev, int iters, bool inject_fault, GpuResult& out) {
     CUDA_OK(cudaSetDevice(dev));
     cudaDeviceProp prop{};
     CUDA_OK(cudaGetDeviceProperties(&prop, dev));
-    char bdf_buf[32];
-    snprintf(bdf_buf, sizeof(bdf_buf), "%04x:%02x:%02x.0",
-             prop.pciDomainID, prop.pciBusID, prop.pciDeviceID);
+    char bdf_buf[64] = {0};
+    if (cudaDeviceGetPCIBusId(bdf_buf, sizeof(bdf_buf), dev) != cudaSuccess || !bdf_buf[0]) {
+        if ((unsigned int)prop.pciDomainID > 0xFFFFu) {
+            snprintf(bdf_buf, sizeof(bdf_buf), "%08x:%02x:%02x.0",
+                     (unsigned int)prop.pciDomainID, prop.pciBusID, prop.pciDeviceID);
+        } else {
+            snprintf(bdf_buf, sizeof(bdf_buf), "%04x:%02x:%02x.0",
+                     (unsigned int)prop.pciDomainID, prop.pciBusID, prop.pciDeviceID);
+        }
+    }
 
     out.dev = dev;
     out.name = prop.name;

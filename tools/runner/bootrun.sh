@@ -43,6 +43,32 @@ PORT=${PICO_PORT:-/dev/ttyACM0}; H=$BENCH_SSH
 
 bid0=""
 _reused_healthy=0
+
+_check_10g_holds_before_cycle() {
+  local _10g_hrc=0 _10g_hprobe=""
+  IFS= read -r -d '' _10g_hprobe <<'CIMP_10G_HOLD_EOF' || true
+if [ ! -e /var/lib/cimp ] && [ ! -L /var/lib/cimp ]; then exit 0; fi
+if [ "$(id -u)" -eq 0 ]; then
+  if [ -d /var/lib/cimp/holds ]; then [ -r /var/lib/cimp/holds ] || exit 44; set -- /var/lib/cimp/holds/*.json; { [ -e "$1" ] || [ -L "$1" ]; } && exit 42; fi
+  if [ -d /var/lib/cimp/in_progress ]; then [ -r /var/lib/cimp/in_progress ] || exit 44; set -- /var/lib/cimp/in_progress/*.json; { [ -e "$1" ] || [ -L "$1" ]; } && exit 43; fi
+  exit 0
+else
+  sudo -n true || exit 45
+  sudo -n sh -c 'if [ -d /var/lib/cimp/holds ]; then [ -r /var/lib/cimp/holds ] || exit 44; set -- /var/lib/cimp/holds/*.json; { [ -e "$1" ] || [ -L "$1" ]; } && exit 42; fi; if [ -d /var/lib/cimp/in_progress ]; then [ -r /var/lib/cimp/in_progress ] || exit 44; set -- /var/lib/cimp/in_progress/*.json; { [ -e "$1" ] || [ -L "$1" ]; } && exit 43; fi; exit 0'
+fi
+CIMP_10G_HOLD_EOF
+  # shellcheck disable=SC2046
+  timeout "${CIMP_HOLD_PROBE_TIMEOUT:-15}" ssh -o ConnectTimeout=5 $(ssh_batch) "$BENCH_SSH" "$_10g_hprobe" >/dev/null 2>&1 || _10g_hrc=$?
+  case "$_10g_hrc" in
+    42|43|44|45)
+      echo "REFUSED: DO NOT COLD-BOOT! Active or unreadable 10 GB hold/in_progress state on bench (rc=$_10g_hrc): stop" >&2
+      exit 3
+      ;;
+    124|255)
+      # Timed out (124) or bench unreachable (255): proceed to power_cycle so a hung bench can still be recovered.
+      ;;
+  esac
+}
 _reused_bid=""
 if [ "${NOCYCLE:-0}" = "auto" ]; then
   # Passive read-only health check matching cold-state BAR0 invariants and bootrun host guard:
@@ -337,7 +363,8 @@ HPY
   elif [ "$_hchk_lines" -eq 1 ] && [[ "$_hchk" =~ ^CYCLE:[A-Za-z0-9_.:=!-]+$ ]]; then
     echo "boot reuse: bench GPU not clean (${_hchk#CYCLE:}); running power cycle"
     # shellcheck disable=SC2046
-    bid0=$(ssh -o ConnectTimeout=3 $(ssh_batch) "$H" cat /proc/sys/kernel/random/boot_id 2>/dev/null)
+    bid0=$(timeout "${CIMP_HOLD_PROBE_TIMEOUT:-15}" ssh -o ConnectTimeout=3 $(ssh_batch) "$H" cat /proc/sys/kernel/random/boot_id 2>/dev/null)
+    _check_10g_holds_before_cycle
     power_cycle preflight || exit $?
   elif [ "$_hchk_lines" -eq 1 ] && [[ "$_hchk" =~ ^HOLD:[A-Za-z0-9_.:=!-]+$ ]]; then
     echo "boot reuse: held or armed card state (${_hchk}); refusing reuse and power cycle: stop"
@@ -350,16 +377,17 @@ elif [ "${NOCYCLE:-0}" != 1 ]; then
   # boot id before the cycle (empty when the bench is off): power.sh's wol/manual paths take the first missed ping as
   # "off", so a host that never went down (ping filtered, ssh through a jump host) is caught here instead
   # shellcheck disable=SC2046
-  bid0=$(ssh -o ConnectTimeout=3 $(ssh_batch) "$H" cat /proc/sys/kernel/random/boot_id 2>/dev/null)
+  bid0=$(timeout "${CIMP_HOLD_PROBE_TIMEOUT:-15}" ssh -o ConnectTimeout=3 $(ssh_batch) "$H" cat /proc/sys/kernel/random/boot_id 2>/dev/null)
   case ${CIMP_CYCLE_CAUSE:-} in
     force_option|caller_setting|plan_setting|followup_policy) cycle_cause=$CIMP_CYCLE_CAUSE ;;
     *) cycle_cause=launcher_default ;;
   esac
+  _check_10g_holds_before_cycle
   power_cycle "$cycle_cause" || exit $?
 fi
 # The boot id goes into the log, so two runs can be told apart as two boots.
 # shellcheck disable=SC2046
-u=$(bench_uptime); bid=$(ssh -o ConnectTimeout=3 $(ssh_batch) "$H" cat /proc/sys/kernel/random/boot_id 2>/dev/null); bid_rc=$?
+u=$(bench_uptime); bid=$(timeout "${CIMP_HOLD_PROBE_TIMEOUT:-15}" ssh -o ConnectTimeout=3 $(ssh_batch) "$H" cat /proc/sys/kernel/random/boot_id 2>/dev/null); bid_rc=$?
 echo "bench up ${u:-?}s boot_id ${bid:-?}"
 if [ "$_reused_healthy" = 1 ]; then
   if [ "$bid_rc" -ne 0 ] || [ -z "$bid" ] || [ "$bid" != "$_reused_bid" ]; then
