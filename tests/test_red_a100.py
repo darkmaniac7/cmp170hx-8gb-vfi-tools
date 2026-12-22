@@ -2060,6 +2060,645 @@ class TestRealArtifactsOptional(unittest.TestCase):
         self.assertEqual(oc_info["clock_offset_limits_mhz"]["max"], 1000)
 
 
+class TestA100NonEccFlashAndStage6Count(unittest.TestCase):
+    """Tests for Stage 7 [F] --auto-ecc (flashing A100 VBIOS on non-ECC / (1,1)-locked cards),
+    disable_een, verify-live --allow-ecc-disabled, and Stage 6 combined BURN count display."""
+
+    @staticmethod
+    def _make_stock_ifr_with_img(did: int = 0x20C2) -> bytes:
+        img_obj = bytearray(b"IMG\x01\x00\x40\x00\x00" + b"1001.0108.01.02\x00" + bytes(40))
+        struct.pack_into("<HHHH", img_obj, 24, did, 0x10DE, 0x1585, 0x10DE)
+        base_ifr = bytearray(_make_synthetic_ifr(include_een=False, include_ecc=False))
+        orig_objs = ca.parse_ifr(bytes(base_ifr))
+        img_off = len(base_ifr)
+        slot = 14 + 5 * (len(orig_objs) - 1)
+        base_ifr[slot:slot + 5] = struct.pack("<3sH", b"IMG", img_off)
+        base_ifr.extend(img_obj)
+        return bytes(base_ifr)
+
+    def test_disable_een_and_patch_ifr_disable_ecc(self):
+        stock_ifr = self._make_stock_ifr_with_img(0x20C2)
+        # On stock IFR (no EEN yet), disable_ecc appends disabled EEN + ECC and syncs IMG -> 0x20B5.
+        patched_off, changes_off = ca.patch_ifr(stock_ifr, disable_ecc=True, target_pci_did=0x20B5)
+        objs_off = ca.parse_ifr(patched_off)
+        self.assertIn(b"EEN", objs_off)
+        self.assertIn(b"ECC", objs_off)
+        self.assertFalse(ca.een_is_enabled(objs_off[b"EEN"]))
+        self.assertIn("IMG(did->0x20b5)", changes_off)
+
+        # On an IFR that already has EEN=ON, disable_ecc flips EEN parity back to disabled while preserving other objects.
+        patched_on, _ = ca.patch_ifr(stock_ifr, enable_ecc=True, target_pci_did=0x20B5)
+        self.assertTrue(ca.een_is_enabled(ca.parse_ifr(patched_on)[b"EEN"]))
+        re_disabled, changes_dis = ca.patch_ifr(patched_on, disable_ecc=True, target_pci_did=0x20B5)
+        objs_dis = ca.parse_ifr(re_disabled)
+        self.assertFalse(ca.een_is_enabled(objs_dis[b"EEN"]))
+        self.assertIn("EEN(disabled)", changes_dis)
+        self.assertEqual(objs_dis[b"IMG"], ca.parse_ifr(patched_on)[b"IMG"])
+        self.assertEqual(objs_dis[b"ECC"], ca.parse_ifr(patched_on)[b"ECC"])
+
+        # Mutually exclusive flags must fail closed.
+        with self.assertRaises(ValueError):
+            ca.patch_ifr(stock_ifr, enable_ecc=True, disable_ecc=True)
+
+    def test_stage7_flash_auto_ecc_non_ecc_and_locked_and_ecc_active(self):
+        from unittest import mock
+        bdf = "0000:05:00.0"
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            fake_fl = td_p / "nvflash"
+            fake_fl.write_bytes(b"\x7fELF\x02\x01\x01" + b"\x00" * 9 + b"\x02\x00\x3e\x00" + b"\x00" * 44)
+            fake_fl.chmod(0o755)
+            fake_rom = td_p / "a100.rom"
+            fake_rom.write_bytes(b"\x55\xaa" + b"\x00" * 1022)
+            bdir = td_p / "bk"
+            bdir.mkdir()
+            (bdir / "manifest.json").write_text("{}", encoding="utf-8")
+
+            def _run_case(st_bar0: dict, *, initial_een_on: bool = False, extra_flags: list[str] | None = None):
+                ifr_dir = td_p / ("ifr_" + str(abs(hash((st_bar0["r6"], st_bar0["r7"], st_bar0["opt_ecc"], initial_een_on, tuple(extra_flags or ()))))))
+                ifr_dir.mkdir(exist_ok=True)
+                stock = self._make_stock_ifr_with_img(0x20C2)
+                if initial_een_on:
+                    stock, _ = ca.patch_ifr(stock, enable_ecc=True, target_pci_did=0x20B5)
+                flashed_blob: list[bytes] = []
+                fv_calls: list[int] = []
+
+                def _fake_nv(nv_bin, bdf_arg, log_p, *nv_args):
+                    if nv_args[0] == "--save":
+                        out_f = Path(nv_args[1])
+                        out_f.write_bytes(flashed_blob[-1] if flashed_blob else stock)
+                        return 0
+                    if nv_args[0] == "--flashinforom":
+                        flashed_blob.append(Path(nv_args[1]).read_bytes())
+                        return 0
+                    return 0
+
+                def _fake_fv(fv_a, **kw):
+                    fv_calls.append(1)
+                    return 0
+
+                argv = [
+                    "stage7-flash", "--bdf", bdf, "--card", "c1",
+                    "--flasher", str(fake_fl), "--nvflash", str(fake_fl),
+                    "--rom", str(fake_rom), "--backup-dir", str(bdir),
+                    "--ifr-backup-dir", str(ifr_dir),
+                ] + (extra_flags or ["--auto-ecc"])
+                ns = ca.build_parser().parse_args(argv)
+                ident = {"bdf": bdf, "vendor": "0x10de", "device": "0x20b5", "subsystem_device": "0x1585"}
+                with mock.patch.object(ca, "_cardlock_flock", return_value=mock.MagicMock(__enter__=lambda s: None, __exit__=lambda *x: False)), \
+                     mock.patch.object(ca, "_check_live_device", return_value=ident), \
+                     mock.patch.object(ca, "_read_bar0_inforom_guard", return_value=st_bar0), \
+                     mock.patch.object(ca, "_cmd_flash_vbios", side_effect=_fake_fv), \
+                     mock.patch.object(ca, "_run_nvflash", side_effect=_fake_nv):
+                    rc = ca._cmd_stage7_flash(ns)
+                return rc, len(fv_calls), flashed_blob
+
+            # 1. Card WITHOUT hardware ECC burned (r6/r7 b28=(0,0), OPT_ECC_EN=0): --auto-ecc MUST flash VBIOS + EEN=OFF!
+            rc1, fv1, blob1 = _run_case({"live_sw": [], "gfw_raw": 0x0, "opt_ecc": 0, "r6": 0x0, "r7": 0x0, "ecid_human": ""})
+            self.assertEqual(rc1, 0)
+            self.assertEqual(fv1, 1)
+            self.assertEqual(len(blob1), 1)
+            objs1 = ca.parse_ifr(blob1[0])
+            self.assertFalse(ca.een_is_enabled(objs1[b"EEN"]))
+            self.assertEqual(struct.unpack_from("<H", objs1[b"IMG"], 24)[0], 0x20B5)
+
+            # 2. (1,1) ECC-locked die (r6 b29=1) with pre-enabled EEN=ON IFR: --auto-ecc MUST flash VBIOS + actively disable EEN!
+            rc2, fv2, blob2 = _run_case(
+                {"live_sw": [], "gfw_raw": 0x0, "opt_ecc": 0, "r6": (1 << 29), "r7": 0x0, "ecid_human": ""},
+                initial_een_on=True,
+            )
+            self.assertEqual(rc2, 0)
+            self.assertEqual(fv2, 1)
+            self.assertEqual(len(blob2), 1)
+            self.assertFalse(ca.een_is_enabled(ca.parse_ifr(blob2[0])[b"EEN"]))
+
+            # 3. Card WITH hardware ECC active (r6/r7 b28=(1,1), b29=(0,0), OPT_ECC_EN=1): --auto-ecc MUST flash VBIOS + EEN=ON!
+            rc3, fv3, blob3 = _run_case({"live_sw": [], "gfw_raw": 0x0, "opt_ecc": 1, "r6": (1 << 28), "r7": (1 << 28), "ecid_human": ""})
+            self.assertEqual(rc3, 0)
+            self.assertEqual(fv3, 1)
+            self.assertEqual(len(blob3), 1)
+            self.assertTrue(ca.een_is_enabled(ca.parse_ifr(blob3[0])[b"EEN"]))
+
+            # 4. Active SW-IFF on non-ECC card: --auto-ecc MUST still fail closed BEFORE -6 (0 flash calls)!
+            rc4, fv4, blob4 = _run_case({"live_sw": ["EN_SW_OVERRIDE=0x1"], "gfw_raw": 0x0, "opt_ecc": 0, "r6": 0x0, "r7": 0x0, "ecid_human": ""})
+            self.assertEqual(rc4, 1)
+            self.assertEqual(fv4, 0)
+            self.assertEqual(blob4, [])
+
+            # 5. Explicit --enable-ecc on non-ECC card MUST STILL fail closed BEFORE -6!
+            rc5, fv5, blob5 = _run_case(
+                {"live_sw": [], "gfw_raw": 0x0, "opt_ecc": 0, "r6": 0x0, "r7": 0x0, "ecid_human": ""},
+                extra_flags=["--enable-ecc"],
+            )
+            self.assertEqual(rc5, 1)
+            self.assertEqual(fv5, 0)
+            self.assertEqual(blob5, [])
+
+            # 6. Mutually exclusive --enable-ecc --auto-ecc MUST fail closed!
+            rc6, fv6, blob6 = _run_case(
+                {"live_sw": [], "gfw_raw": 0x0, "opt_ecc": 1, "r6": (1 << 28), "r7": (1 << 28), "ecid_human": ""},
+                extra_flags=["--enable-ecc", "--auto-ecc"],
+            )
+            self.assertEqual(rc6, 1)
+            self.assertEqual(fv6, 0)
+
+            # 7. Offline patch-inforom --auto-ecc --input MUST fail closed!
+            in_ifr = td_p / "in.ifr"
+            in_ifr.write_bytes(_make_synthetic_ifr(include_een=False, include_ecc=False))
+            pi_off = ca.build_parser().parse_args([
+                "patch-inforom", "--input", str(in_ifr), "--output", str(td_p / "out.ifr"), "--auto-ecc",
+            ])
+            self.assertEqual(ca._cmd_patch_inforom(pi_off), 1)
+
+            # 8. Unreadable BAR0 under --auto-ecc MUST fail closed BEFORE -6 (0 flash calls)!
+            fv_err: list[int] = []
+            ns_err = ca.build_parser().parse_args([
+                "stage7-flash", "--bdf", bdf, "--card", "c1",
+                "--flasher", str(fake_fl), "--nvflash", str(fake_fl),
+                "--rom", str(fake_rom), "--backup-dir", str(bdir),
+                "--ifr-backup-dir", str(td_p / "ifr_err"), "--auto-ecc",
+            ])
+            ident = {"bdf": bdf, "vendor": "0x10de", "device": "0x20b5", "subsystem_device": "0x1585"}
+            with mock.patch.object(ca, "_cardlock_flock", return_value=mock.MagicMock(__enter__=lambda s: None, __exit__=lambda *x: False)), \
+                 mock.patch.object(ca, "_check_live_device", return_value=ident), \
+                 mock.patch.object(ca, "_read_bar0_inforom_guard", side_effect=ValueError("BAR0 dead")), \
+                 mock.patch.object(ca, "_cmd_flash_vbios", side_effect=lambda *a, **k: (fv_err.append(1) or 0)):
+                self.assertEqual(ca._cmd_stage7_flash(ns_err), 1)
+            self.assertEqual(fv_err, [])
+
+    def test_run_remote_a100_flash_default_uses_auto_ecc(self):
+        import subprocess
+        from unittest import mock
+        bdf = "0000:05:00.0"
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            rom_p = td_p / "a100.rom"
+            rom_p.write_bytes(b"\x55\xaa" + b"\x00" * 1022)
+            fl_p = td_p / "nvflashk"
+            fl_p.write_bytes(b"\x7fELF\x02\x01\x01" + b"\x00" * 57)
+            fl_p.chmod(0o755)
+            bk_p = td_p / "bk"
+            bk_p.mkdir()
+            (bk_p / "manifest.json").write_text("{}", encoding="utf-8")
+            import shlex as _shlex
+            fake_cimp = mock.MagicMock()
+            fake_cimp.bench_env.return_value = (1, {}, [])
+            fake_cimp.shell_q = _shlex.quote
+            cmds: list[list[str]] = []
+
+            def _fake_sub(cmd, **kw):
+                cmds.append(list(cmd))
+                return subprocess.CompletedProcess(cmd, 0, "ok", "")
+
+            with mock.patch.object(ca, "probe_bench_a100_recovery", return_value={"ok": True, "is_20b5": True, "bdf": bdf}), \
+                 mock.patch.object(ca, "die_id_sha256_from_snapshot", return_value="a" * 64), \
+                 mock.patch.object(ca, "verify_backup_dir", return_value={"ok": True, "die_id_sha256": "a" * 64, "files": {"stock_rom": {"path": str(rom_p), "sha256": "c" * 64}, "stock_ifr": {"path": str(rom_p), "sha256": "d" * 64}}}), \
+                 mock.patch.object(ca.sys.stdin, "isatty", return_value=True), \
+                 mock.patch.object(ca.sys.stdout, "isatty", return_value=True), \
+                 mock.patch.object(ca.subprocess, "run", side_effect=_fake_sub):
+                rc = ca.run_remote_a100_flash(
+                    fake_cimp, "default", {"bench_host": "bench", "bench_user": "root", "bench_dir": "/opt/vfi"}, {},
+                    card_label="c1", snap_path=str(rom_p), flasher_path=str(fl_p), rom_path=str(rom_p),
+                    backup_dir=str(bk_p), nvflash_path=str(fl_p), bdf=bdf, log=lambda _m: None,
+                )
+            self.assertEqual(rc, 0)
+            last_cmd = " ".join(cmds[-1])
+            self.assertIn("stage7-flash", last_cmd)
+            self.assertIn("--auto-ecc", last_cmd)
+            self.assertNotIn("--enable-ecc", last_cmd)
+
+            # Stage 7 [F] in cimp_ui.py must pass enable_ecc=None (auto-detect live ECC fuses) rather than hardcoding True.
+            import inspect as _inspect
+            ui_src = _inspect.getsource(cui)
+            idx_f = ui_src.index("ca.run_remote_a100_flash(")
+            call_blk = ui_src[idx_f:ui_src.index(")", idx_f) + 1]
+            self.assertIn("enable_ecc=None", call_blk)
+            self.assertNotIn("enable_ecc=True", call_blk)
+
+    def test_verify_live_allow_ecc_disabled(self):
+        base_report = {
+            "errors": [],
+            "checks": {
+                "pci_device_id": "0x20B510DE",
+                "pci_sub_device_id": "0x153310DE",
+                "vbios": "92.00.A0.00.03",
+                "memory_mib": 81920,
+                "bar1_mib": 131072,
+                "ecc_current": "Disabled",
+                "pcie_gen_max": "4",
+                "sm_count": 126,
+                "ecc_post_ok": True,
+                "ecc_uncorr_dram_post": "[N/A]",
+                "ecc_uncorr_sram_post": "[N/A]",
+                "ecc_corr_dram_post": "[N/A]",
+                "ecc_corr_sram_post": "[N/A]",
+                "remapped_uncorr_post": "[N/A]",
+                "remapped_corr_post": "[N/A]",
+                "remapped_fail_post": "[N/A]",
+                "dmesg_ok": True,
+                "xid_count": 0,
+            },
+            "sweep_requested": False,
+            "sweep": None,
+        }
+        ok_strict, errs_strict = ca.evaluate_live_a100_report(base_report, require_sweep=False)
+        self.assertFalse(ok_strict)
+        self.assertTrue(any("--allow-ecc-disabled" in e for e in errs_strict))
+
+        ok_off, errs_off = ca.evaluate_live_a100_report(base_report, require_sweep=False, allow_ecc_disabled=True)
+        self.assertTrue(ok_off, errs_off)
+
+        # Must still fail on Xids even when --allow-ecc-disabled is set.
+        bad_xid = json.loads(json.dumps(base_report))
+        bad_xid["checks"]["xid_count"] = 1
+        ok_xid, _ = ca.evaluate_live_a100_report(bad_xid, require_sweep=False, allow_ecc_disabled=True)
+        self.assertFalse(ok_xid)
+
+        # Must still fail on unreadable ecc_current even with --allow-ecc-disabled.
+        bad_ecc = json.loads(json.dumps(base_report))
+        bad_ecc["checks"]["ecc_current"] = "[N/A]"
+        ok_bad, _ = ca.evaluate_live_a100_report(bad_ecc, require_sweep=False, allow_ecc_disabled=True)
+        self.assertFalse(ok_bad)
+
+    def test_stage6_what_you_will_type_includes_column_writes(self):
+        from unittest import mock
+        class _FakeScr:
+            def __init__(self):
+                self.lines = []
+            def getmaxyx(self):
+                return (40, 140)
+            def addnstr(self, y, x, s, n, attr=0):
+                self.lines.append(s[:n])
+
+        with tempfile.TemporaryDirectory() as td:
+            env_iso = {
+                "HOME": td,
+                "XDG_CONFIG_HOME": os.path.join(td, "xdg_cfg"),
+                "CIMP_CONFIG": os.path.join(td, "xdg_cfg", "cimp", "config.json"),
+            }
+            with mock.patch.dict(os.environ, env_iso):
+                st = cui.UIState(cimp_mod, profile="default", card_label="card1")
+                st.preburn_brief = {
+                    "records": [{"row": 255 + i, "word": 0x1, "fields": ["f"]} for i in range(22)],
+                    "column_writes": [
+                        {"row": 6, "bit": 27, "group": "col_fp64"},
+                        {"row": 7, "bit": 27, "group": "col_fp64"},
+                        {"row": 6, "bit": 28, "group": "col_ecc"},
+                        {"row": 7, "bit": 28, "group": "col_ecc"},
+                        {"row": 48, "bit": 5, "group": "col_row_remap"},
+                        {"row": 49, "bit": 5, "group": "col_row_remap"},
+                    ],
+                    "groups": ["compute", "memory", "pcie", "col_fp64", "col_ecc", "col_row_remap", "a100_devid"],
+                }
+                col = {k: 0 for k in ("title", "green", "yellow", "red", "cyan", "dim", "magenta", "header", "pill_cyan")}
+                scr = _FakeScr()
+                with mock.patch.object(st, "preburn_ready_for_stage6", return_value=(True, "")):
+                    cui._draw_stage6_launcher(scr, st, col, 3, 35)
+                joined = "\n".join(scr.lines)
+                self.assertIn("BURN 28", joined)
+                self.assertNotIn("BURN 22", joined)
+                self.assertIn("22 FF rows 255..276 + 6 col write(s)", joined)
+                self.assertIn("col r6,7,48,49", joined)
+
+                # Column-write-only plan must show BURN 6 and disable [X] Test Row 1.
+                st_col = cui.UIState(cimp_mod, profile="default", card_label="card1")
+                st_col.preburn_brief = {
+                    "records": [],
+                    "column_writes": st.preburn_brief["column_writes"],
+                    "groups": ["col_fp64", "col_ecc", "col_row_remap"],
+                }
+                scr2 = _FakeScr()
+                with mock.patch.object(st_col, "preburn_ready_for_stage6", return_value=(True, "")):
+                    cui._draw_stage6_launcher(scr2, st_col, col, 3, 35)
+                joined2 = "\n".join(scr2.lines)
+                self.assertIn("BURN 6", joined2)
+                self.assertIn("[X] Test Row 1 is disabled for column-write-only plans", joined2)
+
+    def test_een_post_toggle_verification_and_random_journal_fuzz(self):
+        import random
+        base_ifr = self._make_stock_ifr_with_img(0x20C2)
+        base_with_een, _ = ca.patch_ifr(base_ifr, enable_ecc=False)
+        een_off = next(
+            struct.unpack_from("<H", base_with_een, slot + 3)[0]
+            for slot in ca.IFR_DIRECTORY if base_with_een[slot:slot + 3] == b"EEN"
+        )
+
+        def _make_ifr_with_words(words: list[int]) -> bytes:
+            assert len(words) == 26
+            buf = bytearray(base_with_een)
+            for idx_w, w in enumerate(words):
+                struct.pack_into("<I", buf, een_off + 8 + idx_w * 4, w & 0xFFFFFFFF)
+            return bytes(buf)
+
+        # Popcount-1 first nonzero dword followed by an odd-parity next dword MUST fail closed on disable!
+        bad_next = _make_ifr_with_words([0x00000001, 0x7FFFFFFF] + [0xFFFFFFFF] * 24)
+        bad_een = ca.parse_ifr(bad_next)[b"EEN"]
+        self.assertTrue(ca.een_is_enabled(bad_een))
+        with self.assertRaises(ValueError):
+            ca.disable_een(bad_een)
+        with self.assertRaises(ValueError):
+            ca.patch_ifr(bad_next, disable_ecc=True)
+
+        # Popcount-1 followed by normal erased 0xFFFFFFFF dword disables cleanly.
+        good_next = _make_ifr_with_words([0x00000001] + [0xFFFFFFFF] * 25)
+        out_good, chg_good = ca.patch_ifr(good_next, disable_ecc=True)
+        self.assertFalse(ca.een_is_enabled(ca.parse_ifr(out_good)[b"EEN"]))
+        self.assertIn("EEN(disabled)", chg_good)
+
+        # Popcount-1 in last dword (exhausting journal on clear) MUST fail closed.
+        last_bit = _make_ifr_with_words([0] * 25 + [0x00000001])
+        with self.assertRaises(ValueError):
+            ca.disable_een(ca.parse_ifr(last_bit)[b"EEN"])
+        with self.assertRaises(ValueError):
+            ca.patch_ifr(last_bit, disable_ecc=True)
+
+        # Popcount-1 followed by all zeros MUST fail closed (exhausted).
+        zero_tail = _make_ifr_with_words([0x80000000] + [0] * 25)
+        with self.assertRaises(ValueError):
+            ca.patch_ifr(zero_tail, disable_ecc=True)
+
+        # Deterministic 2,000-journal fuzz: neither enable nor disable may ever return the wrong EEN state.
+        rng = random.Random(20261222)
+        for _ in range(2000):
+            words = [rng.choice((0, 1, 0x80000000, 0x7FFFFFFF, 0xFFFFFFFF, rng.getrandbits(32))) for _ in range(26)]
+            cand = _make_ifr_with_words(words)
+            for want_en in (False, True):
+                try:
+                    res_ifr, _ = ca.patch_ifr(cand, enable_ecc=want_en, disable_ecc=(not want_en))
+                except ValueError:
+                    continue
+                self.assertEqual(ca.een_is_enabled(ca.parse_ifr(res_ifr)[b"EEN"]), want_en)
+
+    def test_bar0_all_ones_fuse_rows_refused(self):
+        from unittest import mock
+        import io as _io, contextlib as _cl
+
+        for r6, r7 in ((0xFFFFFFFF, 0x0), (0x0, 0xFFFFFFFF), (0xFFFFFFFF, 0xFFFFFFFF)):
+            with self.assertRaises(ValueError):
+                ca._resolve_live_ecc_fuses({"r6": r6, "r7": r7, "opt_ecc": 0})
+
+        with tempfile.TemporaryDirectory() as td:
+            tdp = Path(td)
+            nvf = tdp / "nvflash"
+            nvf.write_bytes(b"\x7fELF\x02\x01\x01" + b"\x00" * 9 + struct.pack("<HH", 2, 62) + b"\x00" * 44)
+            nvf.chmod(0o700)
+            bdir = tdp / "bk"
+            bdir.mkdir()
+            args = argparse.Namespace(
+                input="", output="", inspect=False, overwrite=False,
+                bdf="0000:41:00.0", backup_dir=str(bdir), nvflash=str(nvf),
+                enable_ecc=False, auto_ecc=True, allow_preboot_img=False,
+                target_did="", preflight_only=True, dry_run=False,
+            )
+            fake_ident = {"bdf": "0000:41:00.0", "device": "20b5", "subsystem_device": "1533"}
+            err_buf = _io.StringIO()
+            with mock.patch.object(ca, "_check_live_device", return_value=fake_ident),                  mock.patch.object(ca, "_read_bar0_inforom_guard", side_effect=ValueError("BAR0 fuse row 6 read all-ones (0xffffffff; unreadable)")),                  _cl.redirect_stderr(err_buf):
+                rc = ca._cmd_patch_inforom(args, _locked=True)
+            self.assertEqual(rc, 1)
+            self.assertIn("REFUSED", err_buf.getvalue())
+            self.assertIn("all-ones", err_buf.getvalue())
+
+            # Direct stdlib BAR0 resource0 mmap test: FUSERDATA=0xFFFFFFFF on row 6 must raise ValueError.
+            pci_root = tdp / "sys_pci"
+            dev_dir = pci_root / "0000:41:00.0"
+            dev_dir.mkdir(parents=True)
+            cfg = bytearray(64)
+            struct.pack_into("<HHH", cfg, 0, 0x10DE, 0x20B5, 0x0002)
+            (dev_dir / "config").write_bytes(bytes(cfg))
+            res0 = bytearray(ca._BAR0_SPAN_A100)
+            struct.pack_into("<I", res0, ca._REG_FUSECTRL, 4 << 16)
+            struct.pack_into("<I", res0, ca._REG_EN_SW_OVERRIDE, 0)
+            struct.pack_into("<I", res0, ca._REG_IFF_SW_FUSING, 0)
+            struct.pack_into("<I", res0, ca._REG_IFF_RECORD, ca._IFF_RECORD_FACTORY)
+            struct.pack_into("<I", res0, ca._REG_GFW_BOOT, 0x000003FF)
+            struct.pack_into("<I", res0, ca._REG_OPT_ECC_EN, 0)
+            struct.pack_into("<I", res0, ca._REG_DEBUGCTRL, 0)
+            struct.pack_into("<I", res0, ca._REG_FUSERDATA, 0xFFFFFFFF)
+            (dev_dir / "resource0").write_bytes(bytes(res0))
+
+            class _FakeBar0Mmap:
+                def __init__(self, buf: bytearray):
+                    self._buf = buf
+                def __buffer__(self, flags):
+                    return memoryview(self._buf)
+                def close(self):
+                    pass
+
+            orig_pack_into = ca.struct.pack_into
+            def _hw_pack_into(fmt, buf, off, *vals):
+                if isinstance(buf, _FakeBar0Mmap):
+                    if off == ca._REG_FUSECTRL and vals == (0x1,):
+                        # Hardware completes CMD_READ and returns FUSECTRL to idle (4 << 16).
+                        return orig_pack_into(fmt, buf._buf, off, 4 << 16)
+                    return orig_pack_into(fmt, buf._buf, off, *vals)
+                return orig_pack_into(fmt, buf, off, *vals)
+
+            with mock.patch.object(ca, "_PCI_SYSFS_DEVICES_ROOT", str(pci_root)),                  mock.patch.object(ca.mmap, "mmap", return_value=_FakeBar0Mmap(res0)),                  mock.patch.object(ca.struct, "pack_into", side_effect=_hw_pack_into):
+                with self.assertRaises(ValueError) as ctx:
+                    ca._read_bar0_inforom_guard("0000:41:00.0")
+            self.assertIn("all-ones", str(ctx.exception))
+
+    def test_auto_ecc_diagnostic_messages_for_device_block_and_pre_cold_cycle(self):
+        from unittest import mock
+        import io as _io, contextlib as _cl
+
+        with tempfile.TemporaryDirectory() as td:
+            tdp = Path(td)
+            nvf = tdp / "nvflash"
+            nvf.write_bytes(b"\x7fELF\x02\x01\x01" + b"\x00" * 9 + struct.pack("<HH", 2, 62) + b"\x00" * 44)
+            nvf.chmod(0o700)
+            bdir = tdp / "bk"
+            bdir.mkdir()
+            args = argparse.Namespace(
+                input="", output="", inspect=False, overwrite=False,
+                bdf="0000:41:00.0", backup_dir=str(bdir), nvflash=str(nvf),
+                enable_ecc=False, auto_ecc=True, allow_preboot_img=False,
+                target_did="", preflight_only=True, dry_run=False,
+            )
+
+            # Case 1: Active fuses on 0x20C2 -> must say device state blocked EEN, NOT "fuses not active".
+            out1 = _io.StringIO()
+            st_active = {"live_sw": [], "gfw_raw": 0x000003FF, "opt_ecc": 1, "r6": 1 << 28, "r7": 1 << 28, "ecid_human": ""}
+            with mock.patch.object(ca, "_check_live_device", return_value={"bdf": "0000:41:00.0", "device": "20c2", "subsystem_device": "1557"}),                  mock.patch.object(ca, "_guard_live_20f1_inforom", return_value=st_active),                  _cl.redirect_stdout(out1):
+                rc1 = ca._cmd_patch_inforom(args, _locked=True)
+            self.assertEqual(rc1, 0)
+            s1 = out1.getvalue()
+            self.assertIn("device state blocks EEN", s1)
+            self.assertIn("0x20C2", s1)
+            self.assertNotIn("hardware ECC fuses not active", s1)
+            self.assertIn("patch-inforom --bdf 0000:41:00.0", s1)
+            self.assertIn("--enable-ecc", s1)
+
+            # Case 2: Active fuses on 0x20F5 with stock subsys 0x1557 -> must name 0x20F5 subsys block.
+            out2 = _io.StringIO()
+            with mock.patch.object(ca, "_check_live_device", return_value={"bdf": "0000:41:00.0", "device": "20f5", "subsystem_device": "1557"}),                  mock.patch.object(ca, "_guard_live_20f1_inforom", return_value=st_active),                  _cl.redirect_stdout(out2):
+                rc2 = ca._cmd_patch_inforom(args, _locked=True)
+            self.assertEqual(rc2, 0)
+            s2 = out2.getvalue()
+            self.assertIn("device state blocks EEN", s2)
+            self.assertIn("0x20F5", s2)
+            self.assertIn("0x1557", s2)
+            self.assertIn("--enable-ecc", s2)
+
+            # Case 3: col_ecc burned (b28=(1,1)) but OPT_ECC_EN=0 (pre-cold-cycle) -> explains cold cycle + follow-up command.
+            out3 = _io.StringIO()
+            st_pre = {"live_sw": [], "gfw_raw": 0x000003FF, "opt_ecc": 0, "r6": 1 << 28, "r7": 1 << 28, "ecid_human": ""}
+            with mock.patch.object(ca, "_check_live_device", return_value={"bdf": "0000:41:00.0", "device": "20b5", "subsystem_device": "1533"}),                  mock.patch.object(ca, "_guard_live_20f1_inforom", return_value=st_pre),                  _cl.redirect_stdout(out3):
+                rc3 = ca._cmd_patch_inforom(args, _locked=True)
+            self.assertEqual(rc3, 0)
+            s3 = out3.getvalue()
+            self.assertIn("OPT_ECC_EN=0", s3)
+            self.assertIn("cold cycle", s3.lower())
+            self.assertIn("patch-inforom --bdf 0000:41:00.0", s3)
+            self.assertIn("--enable-ecc", s3)
+
+    def test_stage7_tui_auto_allow_ecc_disabled_and_strict_default(self):
+        from unittest import mock
+        import io as _io, contextlib as _cl, types as _types, inspect as _inspect
+
+        def _write_snap(path: Path, *, r6: int, r7: int, did: str = "0x20b5", dsov: int | None = 1,
+                        en_sw: int | None = 0, opt_ecc: int | None = None, zero_die: bool = False) -> str:
+            rows = ["0x00000000"] * 512
+            rows[6] = "0x%08x" % r6
+            rows[7] = "0x%08x" % r7
+            if not zero_die:
+                for i in range(8, 16):
+                    rows[i] = "0x123456%02x" % i
+            regs = {"DEVIDA": did}
+            if dsov is not None:
+                regs["DSOV"] = "0x%08x" % dsov
+            if en_sw is not None:
+                regs["EN_SW_OVERRIDE"] = "0x%08x" % en_sw
+            if opt_ecc is not None:
+                regs["OPT_ECC_EN"] = "0x%08x" % opt_ecc
+            doc = {"identity": {"device": did, "vendor": "0x10de"}, "regs": regs, "rows": rows, "bdf": "0000:41:00.0"}
+            path.write_text(json.dumps(doc), encoding="utf-8")
+            return str(path)
+
+        with tempfile.TemporaryDirectory() as td:
+            tdp = Path(td)
+            sn_nonecc = _write_snap(tdp / "post_nonecc.json", r6=0x0, r7=0x0, did="0x20b5")
+            sn_locked_post = _write_snap(tdp / "post_locked.json", r6=1 << 29, r7=1 << 29, did="0x20b5")
+            sn_locked_pre = _write_snap(tdp / "pre_locked.json", r6=1 << 29, r7=1 << 29, did="0x20c2")
+            sn_ecc_on = _write_snap(tdp / "post_ecc.json", r6=1 << 28, r7=1 << 28, did="0x20b5", opt_ecc=1)
+            sn_pre_stock = _write_snap(tdp / "pre_stock.json", r6=0x0, r7=0x0, did="0x20c2")
+            sn_zero = _write_snap(tdp / "zero_stub.json", r6=0x0, r7=0x0, did="0x20b5", zero_die=True)
+            sn_poison = _write_snap(tdp / "poison.json", r6=0xFFFFFFFF, r7=0x0, did="0x20b5")
+            sn_no_dsov = _write_snap(tdp / "no_dsov.json", r6=1 << 28, r7=0x0, did="0x20b5", dsov=None)
+            sn_dsov0 = _write_snap(tdp / "dsov0.json", r6=0x0, r7=0x0, did="0x20b5", dsov=0)
+            sn_no_ensw = _write_snap(tdp / "no_ensw.json", r6=0x0, r7=0x0, did="0x20b5", en_sw=None)
+            sn_ensw1 = _write_snap(tdp / "ensw1.json", r6=1 << 28, r7=1 << 28, did="0x20b5", en_sw=1, opt_ecc=0)
+
+            # 1. Verified post-burn non-ECC card -> allow_ecc_disabled=True in Stage 7 [D] local & notice printed.
+            st_nonecc = _types.SimpleNamespace(
+                eff={"bdf": "0000:41:00.0"}, profile="default", card_label="c1",
+                cards={"c1": {"bdf": "0000:41:00.0"}}, cimp=None,
+                snap_path=sn_pre_stock, after_snap_path=sn_nonecc, info=None, session_sshpass="",
+            )
+            ok_off, rsn_off = cui._stage7_allow_ecc_disabled(st_nonecc, diag_snap=sn_nonecc)
+            self.assertTrue(ok_off)
+            self.assertIn("col_ecc not burned", rsn_off)
+
+            import cimp_diag as _cd_mod
+            seen_argv: list[list[str]] = []
+            buf = _io.StringIO()
+            with mock.patch.object(cui, "_select_post_burn_diag_snapshot", return_value=sn_nonecc),                  mock.patch.object(_cd_mod, "main", side_effect=lambda av: (seen_argv.append(list(av)) or 0)),                  _cl.redirect_stdout(buf):
+                rc_d, msg_d = cui.run_stage7_diag(st_nonecc, target_mode="local")
+            self.assertEqual(rc_d, 0)
+            self.assertIn("--allow-ecc-disabled", seen_argv[-1])
+            self.assertIn("--allow-ecc-disabled", buf.getvalue())
+            self.assertIn("allow_ecc_disabled=1", msg_d)
+
+            # 2. Verified post-burn (1,1) ECC-locked snapshot -> allows ECC disabled.
+            st_locked_post = _types.SimpleNamespace(
+                snap_path=sn_locked_pre, after_snap_path=sn_locked_post, cimp=None, card_label="c1", profile="default"
+            )
+            ok_lk, rsn_lk = cui._stage7_allow_ecc_disabled(st_locked_post, diag_snap=sn_locked_post)
+            self.assertTrue(ok_lk)
+            self.assertIn("ECC-locked", rsn_lk)
+
+            # 3. NO fallback to unverified st.snap_path when no verified post-burn snapshot exists (R15-1):
+            #    neither a stale 0x20B5 snap_path nor a b29-locked snap_path may relax ECC checks!
+            for unverified_st in (
+                _types.SimpleNamespace(snap_path=sn_nonecc, after_snap_path="", cimp=None, card_label="c1", profile="default"),
+                _types.SimpleNamespace(snap_path=sn_locked_pre, after_snap_path="", cimp=None, card_label="c1", profile="default"),
+                _types.SimpleNamespace(snap_path=sn_locked_pre, after_snap_path="", cimp=None, card_label="c1", profile="default", _verify_owed=lambda: True),
+            ):
+                ok_u, _ = cui._stage7_allow_ecc_disabled(unverified_st)
+                self.assertFalse(ok_u)
+
+            # 4. Active ECC fuses -> STRICT DEFAULT (allow_ecc_disabled=False, flag NOT passed).
+            st_ecc = _types.SimpleNamespace(
+                eff={"bdf": "0000:41:00.0"}, profile="default", card_label="c1",
+                cards={"c1": {"bdf": "0000:41:00.0"}}, cimp=None,
+                snap_path=sn_pre_stock, after_snap_path=sn_ecc_on, info=None, session_sshpass="",
+            )
+            seen_argv.clear()
+            with mock.patch.object(cui, "_select_post_burn_diag_snapshot", return_value=sn_ecc_on),                  mock.patch.object(_cd_mod, "main", side_effect=lambda av: (seen_argv.append(list(av)) or 0)):
+                rc_e, msg_e = cui.run_stage7_diag(st_ecc, target_mode="local")
+            self.assertEqual(rc_e, 0)
+            self.assertNotIn("--allow-ecc-disabled", seen_argv[-1])
+            self.assertNotIn("allow_ecc_disabled=1", msg_e)
+
+            # 5. Missing DSOV, DSOV=0, missing EN_SW_OVERRIDE, EN_SW_OVERRIDE=1, all-zero stub, poisoned r6,
+            #    or pending verify/hold -> STRICT DEFAULT (R15-2).
+            for bad_snap in (sn_zero, sn_poison, sn_no_dsov, sn_dsov0, sn_no_ensw, sn_ensw1):
+                ok_b, _ = cui._stage7_allow_ecc_disabled(st_nonecc, diag_snap=bad_snap)
+                self.assertFalse(ok_b, f"bad snapshot must fail closed: {bad_snap}")
+            st_owed = _types.SimpleNamespace(
+                snap_path=sn_pre_stock, after_snap_path=sn_nonecc, cimp=None, card_label="c1", profile="default",
+                _verify_owed=lambda: True,
+            )
+            self.assertFalse(cui._stage7_allow_ecc_disabled(st_owed, diag_snap=sn_nonecc)[0])
+
+            # 6. Remote bench Stage 7 [D] passes --allow-ecc-disabled and records it in the saved qualify receipt (R15-3).
+            ws_dir = tdp / "ws"
+            (ws_dir / "qualify").mkdir(parents=True)
+            fake_cimp_ssh = _types.SimpleNamespace(ssh_base=lambda _eff: ["ssh", "bench"])
+            st_bench = _types.SimpleNamespace(
+                eff={"bench_host": "192.0.2.50", "bdf": "0000:41:00.0"}, profile="default", card_label="c1",
+                cards={"c1": {"bdf": "0000:41:00.0"}}, cimp=fake_cimp_ssh,
+                snap_path=sn_pre_stock, after_snap_path=sn_nonecc, info=None, session_sshpass="",
+            )
+            bench_cmds = []
+            def _fake_bench_run(cmd, **kw):
+                bench_cmds.append(list(cmd))
+                out_j = json.dumps({"all_passed": True, "cards": [{"index": 0, "bdf": "0000:41:00.0", "passed": True, "sm_health": {"passed": True}, "idle_leakage": {"passed": True, "idle_w": 42.0, "status": "PASS"}, "vram_health": {"status": "PASS"}}]}).encode("utf-8")
+                return _types.SimpleNamespace(returncode=0, stdout=out_j, stderr=b"")
+            from ten_gb import state as _tgb_st
+            fake_ws = _types.SimpleNamespace(root=ws_dir)
+            with mock.patch.object(cui, "_select_post_burn_diag_snapshot", return_value=sn_nonecc),                  mock.patch.object(_tgb_st.FleetWorkspace, "open", return_value=fake_ws):
+                rc_b, msg_b = cui.run_stage7_diag(st_bench, target_mode="bench", runner=_fake_bench_run)
+            self.assertEqual(rc_b, 0, msg_b)
+            self.assertIn("--allow-ecc-disabled", bench_cmds[-1][-1])
+            rec_files = list((ws_dir / "qualify").glob("qualify_bench_*.json"))
+            self.assertEqual(len(rec_files), 1)
+            rec_doc = json.loads(rec_files[0].read_text(encoding="utf-8"))
+            self.assertIs(rec_doc.get("allow_ecc_disabled"), True)
+            self.assertIn("col_ecc not burned", rec_doc.get("allow_ecc_disabled_reason", ""))
+
+            # 7. Stage 7 [T] media flow wires auto_allow_ecc_off to BOTH run_media_functional_test calls.
+            ui_src = _inspect.getsource(cui)
+            t_start = ui_src.index("def _run_stage7_media_test_flow(")
+            t_end = ui_src.index("def _stage7_hotkeys(", t_start)
+            t_blk = ui_src[t_start:t_end]
+            self.assertGreaterEqual(t_blk.count("allow_ecc_disabled=auto_allow_ecc_off"), 2)
+
+            # 8. stage7-flash Step 3 failure prints RECOVERY command after VBIOS flash (R15-5).
+            err_s7 = _io.StringIO()
+            s7_args = argparse.Namespace(
+                bdf="0000:41:00.0", card="c1", flasher="/tmp/nvflashk", nvflash="/tmp/nvflash",
+                rom="/tmp/a100.rom", backup_dir="/tmp/bk", ifr_backup_dir="/tmp/ifr", snapshot="",
+                enable_ecc=False, auto_ecc=True, allow_preboot_img=False, dry_run=False,
+            )
+            with mock.patch.object(ca, "_cardlock_flock", return_value=_cl.nullcontext()),                  mock.patch.object(ca, "_cmd_patch_inforom", side_effect=[0, 1]),                  mock.patch.object(ca, "_cmd_flash_vbios", return_value=0),                  _cl.redirect_stderr(err_s7):
+                rc_s7 = ca._cmd_stage7_flash(s7_args)
+            self.assertEqual(rc_s7, 1)
+            self.assertIn("RECOVERY:", err_s7.getvalue())
+            self.assertIn("cimp a100 patch-inforom --bdf 0000:41:00.0 --backup-dir /tmp/ifr --nvflash /tmp/nvflash --auto-ecc", err_s7.getvalue())
+
+
+
 _ORIG_VB_OPEN = getattr(vb, "open", None)
 
 

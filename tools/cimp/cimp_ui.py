@@ -11092,7 +11092,21 @@ def _draw_stage6_launcher(scr, st: UIState, col: dict[str, int], top: int, bot: 
         y += 1
     ready, why = st.preburn_ready_for_stage6()
     pp_s6 = bool(st._get_partial_pending())
-    recs = (st.preburn_brief or st.prehunt_brief or ((st.preview or {}).get("plan") or {})).get("records") or []
+    plan_src = st.preburn_brief or st.prehunt_brief or ((st.preview or {}).get("plan") or {})
+    recs = plan_src.get("records") or []
+    col_writes = plan_src.get("column_writes") or []
+    if not recs and not col_writes and st.plan_path and os.path.isfile(st.plan_path):
+        try:
+            with open(st.plan_path, encoding="utf-8") as _pf6:
+                _pd6 = json.load(_pf6)
+            if isinstance(_pd6, dict):
+                recs = _pd6.get("records") or []
+                col_writes = _pd6.get("column_writes") or []
+        except (OSError, ValueError):
+            pass
+    n_ff = len(recs)
+    n_col = len(col_writes)
+    n_total = n_ff + n_col
     if not ready:
         for ln in _wrap_text("BLOCKED: " + why, mw, max_lines=3 if pp_s6 else 2):
             if y > bot:
@@ -11112,22 +11126,22 @@ def _draw_stage6_launcher(scr, st: UIState, col: dict[str, int], top: int, bot: 
             _safe_add(scr, y, 4, "Press [A] Burn All in Plan (Green/Yellow/Red; BURN ALL confirm -> one BURN <n>, no per-row GO).", col["cyan"], mw); y += 1
         if recs:
             r0 = recs[0]["row"]
-            if len(recs) == 1:
+            if len(recs) == 1 and n_col == 0:
                 _safe_add(scr, y, 4, "Press [X] Test Row 1 Only (burns row %d, the only row in this plan)." % r0,
                           col["yellow"], mw); y += 2
             else:
-                _safe_add(scr, y, 4, "Press [X] Test Row 1 Only (burns ONLY row %d; remaining rows need a cold cycle + NEW hold)." % r0,
+                _safe_add(scr, y, 4, "Press [X] Test Row 1 Only (burns ONLY row %d; remaining writes need a cold cycle + NEW hold)." % r0,
                           col["yellow"], mw); y += 2
+        elif n_col > 0:
+            _safe_add(scr, y, 4, "Note: [X] Test Row 1 is disabled for column-write-only plans (use [B] StepBurn or [A] BurnAll).",
+                      col["dim"], mw); y += 2
         else:
             _safe_add(scr, y, 4, "Press [X] Test Row 1 Only (burns ONLY row 1; remaining rows need a cold cycle + NEW hold).",
                       col["yellow"], mw); y += 2
 
     ext_ordered = cb._ordered_extended_groups(st.allowed_extended_groups(require_preburn_brief=False))
     mko_launch = st.selected_media_keep_off(require_preburn_brief=False)
-    if recs and y <= bot - 2:
-        n_recs = len(recs)
-        r0 = recs[0]["row"]
-        r_last = recs[-1]["row"]
+    if n_total > 0 and y <= bot - 2:
         step_no = 1
         _safe_add(scr, y, 4, "What you will type on the burn screen (human-entered at TTY):", col["cyan"], mw); y += 1
         en_fmt = cb._enable_prompt_format({"media_keep_off": mko_launch}, ext_ordered) if ext_ordered else ""
@@ -11135,17 +11149,43 @@ def _draw_stage6_launcher(scr, st: UIState, col: dict[str, int], top: int, bot: 
             _safe_add(scr, y, 6, "%d) %s (exact mask from your media_sweep file; local & bench)" % (step_no, en_fmt),
                       col["yellow"], mw - 2); y += 1
             step_no += 1
+        col_rows_uniq = sorted({int(cw["row"]) for cw in col_writes}) if n_col else []
+        col_rows_txt = ",".join(str(r) for r in col_rows_uniq)
         if y <= bot:
-            _safe_add(scr, y, 6, "%d) BURN %-3d              (arms the window for rows %d..%d)" % (step_no, n_recs, r0, r_last),
+            if n_ff > 0 and n_col > 0:
+                r0, r_last = recs[0]["row"], recs[-1]["row"]
+                arm_desc = "%d FF rows %d..%d + %d col write(s)" % (n_ff, r0, r_last, n_col)
+            elif n_ff > 0:
+                r0, r_last = recs[0]["row"], recs[-1]["row"]
+                arm_desc = ("row %d" % r0) if r0 == r_last else ("rows %d..%d" % (r0, r_last))
+            else:
+                arm_desc = "%d col write(s) (r%s)" % (n_col, col_rows_txt)
+            _safe_add(scr, y, 6, "%d) BURN %-3d              (arms the window for %s)" % (step_no, n_total, arm_desc),
                       col["title"], mw - 2); y += 1
             step_no += 1
         if y <= bot:
-            if r0 == r_last:
-                _safe_add(scr, y, 6, "%d) GO %-3d                (confirms row %d; typos re-prompt)" % (step_no, r0, r0),
-                          col["title"], mw - 2); y += 2
+            if n_ff > 0 and n_col > 0:
+                r0, r_last = recs[0]["row"], recs[-1]["row"]
+                _safe_add(
+                    scr, y, 6,
+                    "%d) GO <row>               (FF %d..%d + col r%s; row %d is test row; typos re-prompt)"
+                    % (step_no, r0, r_last, col_rows_txt, r0),
+                    col["title"], mw - 2,
+                ); y += 2
+            elif n_ff > 0:
+                r0, r_last = recs[0]["row"], recs[-1]["row"]
+                if r0 == r_last:
+                    _safe_add(scr, y, 6, "%d) GO %-3d                (confirms row %d; typos re-prompt)" % (step_no, r0, r0),
+                              col["title"], mw - 2); y += 2
+                else:
+                    _safe_add(scr, y, 6, "%d) GO %d .. GO %d       (one per row; row %d is the test row; typos re-prompt)" % (
+                        step_no, r0, r_last, r0), col["title"], mw - 2); y += 2
             else:
-                _safe_add(scr, y, 6, "%d) GO %d .. GO %d       (one per row; row %d is the test row; typos re-prompt)" % (
-                    step_no, r0, r_last, r0), col["title"], mw - 2); y += 2
+                _safe_add(
+                    scr, y, 6,
+                    "%d) GO <row>               (one per column write: r%s; typos re-prompt)" % (step_no, col_rows_txt),
+                    col["title"], mw - 2,
+                ); y += 2
 
     if st.burn_rc is not None and st.burn_note and y <= bot:
         for ln in _wrap_text("Last burn result (%s): %s" % (st.card_label, st.burn_note), mw, max_lines=2):
@@ -13167,6 +13207,9 @@ def _curses_loop(scr, st: UIState) -> int:
             mf_record=mf_dict, include_ecc=True,
         )
         grp_str = ",".join(def_groups)
+        auto_allow_ecc_off, ecc_off_reason = _stage7_allow_ecc_disabled(st)
+        if auto_allow_ecc_off:
+            st.log("Stage 7 [T]: non-ECC card detected (%s) -> passing --allow-ecc-disabled." % ecc_off_reason)
         if from_verify_prompt:
             _flush_modal_input()
             go_ans = _call_prompt(
@@ -13198,7 +13241,10 @@ def _curses_loop(scr, st: UIState) -> int:
             explain=[
                 "Groups: media (nvdec,nvjpg_ofa; recommended on CMP 0x20c2 firmware), ecc (HBM2e + HW ECC), or all.",
                 "If ffmpeg is missing for NVDEC, CiMP will prompt [y/N] before downloading it. Esc cancels safely.",
-            ],
+            ] + (
+                ["Non-ECC card (%s): --allow-ecc-disabled enabled automatically (HBM sweep & Xid checks still enforced)." % ecc_off_reason]
+                if auto_allow_ecc_off else []
+            ),
         )
         _flush_modal_input()
         if not grp_in:
@@ -13260,6 +13306,7 @@ def _curses_loop(scr, st: UIState) -> int:
         res = st.run_media_functional_test(
             groups=chosen_groups,
             target=tgt_in,
+            allow_ecc_disabled=auto_allow_ecc_off,
             confirm_fetch_ffmpeg=_tui_confirm_fetch_ffmpeg,
         )
 
@@ -13297,13 +13344,16 @@ def _curses_loop(scr, st: UIState) -> int:
                         target="bench",
                         temp_driver=True,
                         driver_dir=drv_src,
+                        allow_ecc_disabled=auto_allow_ecc_off,
                         confirm_fetch_ffmpeg=_tui_confirm_fetch_ffmpeg,
                     )
                 else:
                     st.log("Temporary driver load cancelled; bench left on pci-stub.")
                     return
 
-        summary_lines = cm.format_media_summary_lines(res)
+        summary_lines = list(cm.format_media_summary_lines(res))
+        if auto_allow_ecc_off:
+            summary_lines.append("Non-ECC mode: --allow-ecc-disabled active (%s)." % ecc_off_reason)
         standalone_pass = bool(res.get("pass") and not res.get("live_die_verified"))
         if standalone_pass and st._is_media_functional_owed():
             summary_lines = list(summary_lines) + [
@@ -14501,7 +14551,7 @@ def _curses_loop(scr, st: UIState) -> int:
                                 rom_path=paths["rom"],
                                 backup_dir=paths["backup_dir"],
                                 nvflash_path=paths["nvflash"],
-                                enable_ecc=True,
+                                enable_ecc=None,
                             )
                             if rc_f == 0:
                                 st.a100_recovery_state = None
@@ -15507,6 +15557,98 @@ def _select_post_burn_diag_snapshot(st: UIState) -> str:
     return ""
 
 
+def _parse_snap_row_u32(rows, idx: int) -> int | None:
+    if not isinstance(rows, list) or idx >= len(rows):
+        return None
+    raw = rows[idx]
+    try:
+        v = int(raw, 0) if isinstance(raw, str) else int(raw)
+    except (TypeError, ValueError):
+        return None
+    if v < 0 or v >= 0xFFFFFFFF:
+        return None
+    return v
+
+
+def _parse_snap_reg_int(regs: dict, *keys: str) -> int | None:
+    if not isinstance(regs, dict):
+        return None
+    for k in keys:
+        if k in regs:
+            raw = regs[k]
+            try:
+                return int(raw, 0) if isinstance(raw, str) else int(raw)
+            except (TypeError, ValueError):
+                return None
+    return None
+
+
+def _snapshot_ecc_fuses_inactive(snap_path: str) -> tuple[bool, str]:
+    """Inspect a verified cold post-burn snapshot to check if hardware ECC fuses are provably inactive.
+
+    Fails closed -> (False, "") on missing/unreadable snapshots, missing or non-cold DSOV/EN_SW_OVERRIDE
+    (requires DSOV==1 and EN_SW_OVERRIDE==0), all-ones rows, all-zero die-ID stubs, or active ECC fuses.
+    """
+    if not snap_path or not os.path.isfile(snap_path):
+        return False, ""
+    try:
+        with open(snap_path, encoding="utf-8") as _sfh:
+            doc = json.load(_sfh)
+    except (OSError, ValueError):
+        return False, ""
+    if not isinstance(doc, dict):
+        return False, ""
+    regs = doc.get("regs") if isinstance(doc.get("regs"), dict) else {}
+    dsov = _parse_snap_reg_int(regs, "DSOV", "dsov")
+    en_sw = _parse_snap_reg_int(regs, "EN_SW_OVERRIDE", "en_sw_override")
+    if dsov != 1 or en_sw is None or (en_sw & 1) != 0:
+        return False, ""
+    rows = doc.get("rows")
+    r6 = _parse_snap_row_u32(rows, 6)
+    r7 = _parse_snap_row_u32(rows, 7)
+    if r6 is None or r7 is None:
+        return False, ""
+    # Require non-zero die-ID rows (rows 8..15) so all-zero placeholder stubs never relax strict ECC checks.
+    has_die_id = any((_parse_snap_row_u32(rows, i) or 0) != 0 for i in range(8, 16))
+    if not has_die_id:
+        return False, ""
+    b29_r6, b29_r7 = (r6 >> 29) & 1, (r7 >> 29) & 1
+    if b29_r6 or b29_r7:
+        return True, "die is (1,1) ECC-locked (r6/r7 b29=%d/%d)" % (b29_r6, b29_r7)
+    b28_r6, b28_r7 = (r6 >> 28) & 1, (r7 >> 28) & 1
+    if not (b28_r6 and b28_r7):
+        return True, "cold post-burn snapshot shows col_ecc not burned (r6/r7 b28=%d/%d)" % (b28_r6, b28_r7)
+    opt_ecc = _parse_snap_reg_int(regs, "OPT_ECC_EN", "opt_ecc_en")
+    if opt_ecc is not None and (opt_ecc & 1) == 0:
+        return True, "cold post-burn snapshot shows OPT_ECC_EN=0"
+    return False, ""
+
+
+def _stage7_allow_ecc_disabled(st: UIState, *, diag_snap: str | None = None) -> tuple[bool, str]:
+    """Return (True, reason) for Stage 7 [T]/[D] ONLY from the verified post-burn cold snapshot.
+
+    Never falls back to unverified st.snap_path; keeps strict ECC-enabled default whenever no verified
+    post-burn snapshot is present, ECC fuses are active, or any burn/verify/hold is pending.
+    """
+    vrc = getattr(st, "verify_rc", None)
+    if vrc is not None and vrc not in (0, 7):
+        return False, ""
+    if getattr(st, "verify_persist_failed", False):
+        return False, ""
+    for fn_name in ("_verify_owed", "has_active_hold"):
+        fn = getattr(st, fn_name, None)
+        if callable(fn):
+            try:
+                if fn():
+                    return False, ""
+            except Exception:
+                return False, ""
+    post_snap = diag_snap.strip() if diag_snap is not None else _select_post_burn_diag_snapshot(st)
+    if not post_snap:
+        return False, ""
+    return _snapshot_ecc_fuses_inactive(post_snap)
+
+
 def run_stage7_diag(
     st: UIState,
     *,
@@ -15553,6 +15695,10 @@ def run_stage7_diag(
         if diag_snap
         else "snapshot=none (run Stage 7 [C] then [V] to verify a post-burn cold snapshot first)"
     )
+    allow_ecc_off, ecc_off_reason = _stage7_allow_ecc_disabled(st, diag_snap=diag_snap)
+    ecc_off_note = ("; allow_ecc_disabled=1 (%s)" % ecc_off_reason) if allow_ecc_off else ""
+    if allow_ecc_off:
+        print("  [diag] Non-ECC card detected (%s) -> passing --allow-ecc-disabled." % ecc_off_reason)
 
     def _first_present(*vals):
         for _v in vals:
@@ -15638,14 +15784,16 @@ def run_stage7_diag(
         ]
         if min_pcie_width is not None:
             d_argv.extend(["--min-pcie-width", str(min_pcie_width)])
+        if allow_ecc_off:
+            d_argv.append("--allow-ecc-disabled")
         if diag_snap:
             d_argv.extend(["--snapshot", diag_snap])
         rc_d = int(_cd.main(d_argv))
         if rc_d == 75:
             return 75, "Stage 7 Diag (local) REFUSED: hardware lock /run/lock/vfi-burn.lock is busy (rc=75)."
         if rc_d != 0:
-            return rc_d, "Stage 7 Diag (local) FAILED/REFUSED (rc=%d; %s; min_pcie_gen=%d; idle_settle=%ds)." % (rc_d, snap_note, min_pcie_gen, idle_settle_s)
-        return 0, "Stage 7 Diag (local) completed (rc=0; %s; min_pcie_gen=%d; idle_settle=%ds; receipt saved under ~/.config/cimp/ten-gb/qualify/)." % (snap_note, min_pcie_gen, idle_settle_s)
+            return rc_d, "Stage 7 Diag (local) FAILED/REFUSED (rc=%d; %s; min_pcie_gen=%d; idle_settle=%ds%s)." % (rc_d, snap_note, min_pcie_gen, idle_settle_s, ecc_off_note)
+        return 0, "Stage 7 Diag (local) completed (rc=0; %s; min_pcie_gen=%d; idle_settle=%ds%s; receipt saved under ~/.config/cimp/ten-gb/qualify/)." % (snap_note, min_pcie_gen, idle_settle_s, ecc_off_note)
 
     if not has_remote_bench:
         return 1, "REFUSED: Stage 7 Diag target 'bench' requested, but no remote bench_host is configured."
@@ -15695,6 +15843,8 @@ def run_stage7_diag(
     extra_flags = " --bdf " + _shlex.quote(target_bdf) + (" --min-pcie-gen %d --idle-settle %d" % (min_pcie_gen, idle_settle_s))
     if min_pcie_width is not None:
         extra_flags += (" --min-pcie-width %d" % min_pcie_width)
+    if allow_ecc_off:
+        extra_flags += " --allow-ecc-disabled"
     if diag_snap:
         extra_flags += ' --snapshot "$d/card_snapshot.json"'
     # Run as root (via sudo -n if bench_user is non-root) so cimp_diag.py takes /run/lock/vfi-burn.lock
@@ -15741,6 +15891,9 @@ def run_stage7_diag(
             stamp = utc_now().replace(":", "").replace("-", "").replace(".", "_")
             out_p = ws.root / "qualify" / ("qualify_bench_%s_%s.json" % (stamp, _secrets.token_hex(3)))
             rep["bench_host"] = bhost
+            rep["allow_ecc_disabled"] = bool(allow_ecc_off)
+            if allow_ecc_off and ecc_off_reason:
+                rep["allow_ecc_disabled_reason"] = ecc_off_reason
             atomic_write_json(out_p, rep)
             if rep.get("error") and not rep.get("cards"):
                 rc_err = int(proc.returncode) or 1
@@ -15781,7 +15934,7 @@ def run_stage7_diag(
             rc_eff = int(proc.returncode)
             if rc_eff == 0 and not bool(rep.get("all_passed")):
                 rc_eff = 1
-            snap_part = "; " + snap_note
+            snap_part = "; " + snap_note + ecc_off_note
             return rc_eff, "Stage 7 Diag (bench %s) completed (rc=%d; %d/%d passed; receipt=%s%s)." % (
                 bhost, rc_eff, int(rep.get("passed_cards", 0)), int(rep.get("total_cards", 0)), out_p, snap_part
             )

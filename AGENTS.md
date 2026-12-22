@@ -1,21 +1,26 @@
-# AGENTS.md: running the CMP 170HX 8 GB glitch bench
+# AGENTS.md: running the CMP 170HX (8 GB & 10 GB) bench
 
-You are an LLM agent operating this repository for a person who owns a CMP 170HX 8 GB card (`10de:20c2`) and wants
-to unlock it with the Pico voltage-glitch ("goldilocks") method. Your job: get their bench set up, run the search
-through `./cimp`, keep them informed, and stop with the card held when a goldilocks frame appears. **Their job:**
-everything physical (cards, wiring, probe, fan, power button) and every burn decision. Read this file first, then
-`README.md`; the other docs are listed under "Where things are" below.
+You are an LLM agent operating this repository for a person who owns a CMP 170HX **8 GB** (`10de:20c2`, Pico 2
+voltage-glitch VFI) or **10 GB** (`10de:2082`, software RIR unlock, no Pico required) card. On 8 GB benches, your job
+is to get the bench set up, run the search through `./cimp`, keep the operator informed, and stop with the card held
+when a goldilocks frame appears. On 10 GB benches, you may run read-only intake, planning, and inspection commands.
+**Their job:** everything physical (cards, wiring, probe, fan, power button) and every irreversible burn, RIR, VBIOS
+flash, InfoROM, and owner-recovery decision. Read this file first, then `README.md`; the other docs are listed under
+"Where things are" below.
 
 ## Rules you never break
 
-1. **Never sense, arm or burn fuses yourself**, and never attempt to run `cimp burn run` or `vfi_burn.py burn`
-   unattended. **Never send keys or typed confirmations to `cimp start`** (for example via `tmux`, `screen`, or a PTY
-   wrapper); the person drives Stages 4 to 7. The burner core is arm-checked and partial-burn verified on silicon; only
-   a person at an interactive terminal can run it (`cimp hunt` never burns, `NO_ON_HOLD=1`, and `cimp burn run` refuses
-   non-TTY stdin and has no `--yes` flag). You may inspect snapshots and compute/cross-check plans
-   (`./cimp plan ... --brief`), run read-only status checks (`./cimp burn status --card <label>`), and run offline
-   verification (`./cimp burn check --card <label>`, or `./cimp burn verify --card <label> --after <file>` on an
-   existing cold snapshot; note that `./cimp burn verify --card <label> --capture` is not offline because it reads 512
+1. **Never sense, arm or burn fuses yourself**, and never attempt to run `cimp burn run`, `vfi_burn.py burn`, or any
+   10 GB destructive command (`cimp 10g rir open-plm --execute`, `cimp 10g rir burn --yes-burn`, `cimp 10g burn
+   --yes-burn`, `cimp 10g a100 flash --execute`, `cimp 10g a100 inforom --execute`) unattended. **Never send keys or
+   typed confirmations to `cimp start`** (for example via `tmux`, `screen`, or a PTY wrapper); the person drives
+   interactive burn/flash stages. The burner core is verified end-to-end on silicon across Green, Yellow, and Red
+   native A100 tiers; only a person at an interactive terminal can run it (`cimp hunt` never burns, `NO_ON_HOLD=1`, and
+   `cimp burn run` refuses non-TTY stdin and has no `--yes` flag). You may inspect snapshots and compute/cross-check
+   plans (`./cimp plan ... --brief`, `./cimp 10g intake`, `./cimp 10g plan`), run read-only status checks
+   (`./cimp burn status --card <label>`, `./cimp observe --json`, `./cimp 10g clear-hold --ecid <ECID>` without
+   `--yes-clear-hold`), and run offline verification (`./cimp burn check --card <label>`, or
+   `./cimp burn verify --card <label> --after <file>` on an existing cold snapshot; note that `--capture` reads 512
    fuse rows on the bench under `/run/lock/vfi-pico.lock`). Always pass `--card <label>` explicitly. When a goldilocks
    is held, stop and hand over to the person at the terminal (see "On a hold").
 2. **Never load a GPU driver** (`nvidia`, `nouveau`) on the bench while a card may be glitched, and never bind the
@@ -45,10 +50,22 @@ everything physical (cards, wiring, probe, fan, power button) and every burn dec
 
 Never run, script, or suggest any of the following:
 
-- `--no-step`, `--complete-partial`, or `--test-row-only` (strictly owner-only flags; never run, script, or suggest
-  them as an agent, and never type human-only confirmations `BURN`, `GO`, `ACCEPT UNTESTED`, `I RAN THE SWEEP`, `MEDIA OK`,
-  `ABANDON`, `SUSPECT`, `REBIND`, `INIT BENCH`, `REANCHOR`, `FORCE CYCLE PARTIAL`, or Stage 2 opt-in words
-  `SYS_PIPE` / `NVDEC` / `NVJPG_OFA` for the person);
+- `--no-step` (BurnAll), `--complete-partial`, or `--test-row-only` (strictly human/owner-only flags; never run,
+  script, or suggest them as an agent, and never type human-only confirmations `BURN`, `BURN ALL`, `NO-STEP`, `GO`,
+  `ALL`, `A100`, `FLASH VBIOS`, `TEMP DRIVER`, `ACCEPT UNTESTED`, `I RAN THE SWEEP`, `MEDIA OK`, `ABANDON`, `SUSPECT`,
+  `REBIND`, `INIT BENCH`, `REANCHOR`, `REPLACE NICS`, `FORCE CYCLE PARTIAL`, `OPENPLM`, `BURN RIR`, `BURN 10G`,
+  `FLASH A100-40G`, `INFOROM`, `CLEAR HOLD`, `RECOVER`, `REPAIR`, `RESTORE`, or Stage 2 opt-in words `SYS_PIPE` /
+  `NVDEC` / `NVJPG_OFA` for the person);
+- any 10 GB destructive or recovery command (`cimp 10g rir open-plm --execute`, `cimp 10g rir burn --yes-burn`,
+  `cimp 10g burn --yes-burn`, `cimp 10g a100 flash --execute`, `cimp 10g a100 inforom --execute`,
+  `cimp 10g clear-hold --yes-clear-hold`, `--acknowledge-partial-recovery`, or simulator-only
+  `--non-interactive-confirm`);
+- running active GPU stress (`cimp diag qualify`, `sm-check`, `vram-stress`, `pramin`, `cimp mem run`, `cimp media
+  test`) without owner approval and explicit single-GPU targeting (`--bdf` or UUID-based `CUDA_VISIBLE_DEVICES`), or
+  enabling/submitting opt-in `./cimp telemetry` without owner approval (`DO_NOT_TRACK=1` / `CIMP_TELEMETRY=0` must be
+  respected);
+- capturing a cold snapshot or starting a hunt on a boot tainted by `--temp-driver` (`RECONFIG_OVERRIDE` dirty /
+  `/run/cimp-temp-driver-tainted.boot_id`); tell the person to cold-cycle first;
 - running `./cimp cycle` yourself after any burn or arm-check, or running, scripting, or suggesting
   `cimp cycle --yes` (strictly owner-only; never run by an agent);
 - running, scripting, or suggesting `cimp burnstate clear-verify`, `cimp burn resolve`, `cimp burnstate ack-suspect`,
@@ -73,9 +90,10 @@ Never run, script, or suggest any of the following:
 - setting or redirecting `CIMP_CONFIG`, `CIMP_BENCH_STATE_DIR`, or `XDG_CONFIG_HOME` to bypass burnstate, armed,
   `verify_required`, `suspect`, `media_functional_owed`, or `partial_pending` gates (if `partial_pending` is set, do
   NOT cold-boot on your own; keep the window and journal and stop for an owner decision);
-- deleting `bench-burnstate.json` or any `*-burnstate.json` file (the person clears the armed marker via Stage 7 `[C]`
-  or `./cimp cycle`, clears `verify_required` via cold capture verify Stage 7 `[V]` or
-  `./cimp burn verify --card <label> --capture`, and runs any owner-only `cimp burnstate` escape themselves).
+- deleting or editing `bench-burnstate.json`, any `*-burnstate.json` file, or any host-global 10 GB safety file under
+  `/var/lib/cimp/` (the person clears the armed marker via Stage 7 `[C]` or `./cimp cycle`, clears `verify_required`
+  via cold capture verify Stage 7 `[V]` or `./cimp burn verify --card <label> --capture`, and runs any owner-only
+  `cimp burnstate` or `cimp 10g clear-hold` escape themselves).
 
 ## Taking over a bench someone else set up
 
@@ -263,16 +281,17 @@ run log. Keep the journal on the person's machine; it can hold card identities.
 | `docs/GUIDE.md` | start-to-finish guide: candidate check, bench, plan, glitch, hand-off, cold verify, 80 GB and Gen4 |
 | `docs/FUSES.md` | every fuse field: register, chain, bit, how to compute its value, how sure each entry is |
 | `tools/fuseplan/` | offline fuse planner page; computes a plan for the person to review, burns nothing |
-| `tools/burn/` | safe fuse burner (`vfi_burn.py`, arm-checked and partial-burn verified on silicon; only a person at an interactive terminal can run it; wrapped by `./cimp burn` and `./cimp start`) |
-| `tools/mem/`, `docs/HBM_BAD_BLOCKS.md` | read-only HBM bad-block triage and 64 KiB / 256 KiB / 2 MiB page-retirement planner (`./cimp mem`) |
+| `tools/burn/` | safe 8 GB OTP fuse burner (`vfi_burn.py`, silicon-verified end to end across Green, Yellow, and Red native A100 tiers; interactive human terminal only; wrapped by `./cimp burn` and `./cimp start`) |
+| `tools/ten_gb/`, `docs/TEN_GB.md` | 10 GB CMP 170HX (`10de:2082`) Software AIO engine (no Pico), 6-stage TUI, `/var/lib/cimp/` host-global safety gates, and `./cimp diag` qualification reference for both 8 GB and 10 GB cards |
+| `tools/mem/`, `docs/HBM_BAD_BLOCKS.md` | SHA-256-pinned `memtest_vulkan` v0.5.0 runner + IFTTT loop (`./cimp mem run`), 6-stack HBM2e topology (`./cimp mem topo`), and 64 KiB page-retirement planner alongside native A100 Hardware Row Remapper |
 | `docs/ALLSPARK.md` | Community-compiled CMP 170HX to A100 conversion and fuse-burn reference |
-| `docs/CIMP.md` | every `cimp` command (`start`, `config`, `watch`, `hunt`, `plan`, `burn`, `cycle`, `burnstate`, `mem`), settings, profiles, and the stage-by-stage `cimp start` walkthrough |
+| `docs/CIMP.md` | every `cimp` command (`start`, `config`, `watch`, `hunt`, `plan`, `burn`, `cycle`, `burnstate`, `10g`, `diag`, `mem`, `a100`, `media`, `observe`, `pico`, `telemetry`, `support-bundle`), settings, profiles, and TUI reference |
 | `docs/SWEET_SPOT.md` | the search strategy with worked examples (cards G and H) |
 | `docs/OVERLAP_EDGE.md`, `docs/PUSH3.md` | the push3 overlap shot (card E) and how to flash push3 |
 | `docs/RUNNER.md` | the runner and the launchers by hand |
-| `docs/AUTONOMOUS_AGENT.md` | what an agent controls, its guard rails, what stays with people |
+| `docs/AUTONOMOUS_AGENT.md` | what an agent controls, `trough_hunter`, 10 GB boundaries, guard rails, and what stays with people |
 | `docs/METHOD.md`, `docs/MEASUREMENTS.md` | why the method is what it is, and what the bench measured |
-| `firmware/README.md` | the twelve firmware and host patches |
+| `firmware/README.md` | the thirteen firmware and host patches |
 | `tools/pcie/README.md` | after the burn: PCIe Gen3 and Gen4 boot service and scripts |
 | `driver/README.md` | after the burn: `fb-geometry-80g.patch` for 80 GiB under cmpunlocker |
 

@@ -8,12 +8,40 @@ Unified end-to-end toolkit for unlocking NVIDIA CMP 170HX **8 GB** (`10de:20c2`,
 
 ## Start Here: Guides & Illustrated Walkthrough
 
-- **[1-Page Quick Start (`docs/walkthrough/QUICKSTART.md`)](docs/walkthrough/QUICKSTART.md)** - fastest safe path from fresh bench setup to a cold-verified unlock.
-- **[Illustrated 9-Chapter Walkthrough (`docs/walkthrough/WALKTHROUGH.md`)](docs/walkthrough/WALKTHROUGH.md)** - visual step-by-step console guide covering setup, Green/Yellow burning, resuming interrupted burns, fault handling, bench identity, CLI tools, and AI-assisted hunting.
-- **[Full Hardware & Software Bench Guide (`docs/GUIDE.md`)](docs/GUIDE.md)** - complete route from candidate card and Pico wiring through glitching, burning, 80 GB memory, PCIe Gen4, and full native A100 conversion.
+- **[1-Page Quick Start (`docs/walkthrough/QUICKSTART.md`)](docs/walkthrough/QUICKSTART.md)** - two-track quick start for both 8 GB (`0x20C2`, Pico 2 VFI) and 10 GB (`0x2082`, software RIR, no Pico) cards.
+- **[Illustrated 10-Chapter Walkthrough (`docs/walkthrough/WALKTHROUGH.md`)](docs/walkthrough/WALKTHROUGH.md)** - visual step-by-step console guide covering setup, Green/Yellow/Red burning, resuming interrupted burns, fault handling, bench identity, CLI tools, AI-assisted hunting, and Chapter 10's unified 10 GB AIO, full native A100 conversion, and `cimp diag` qualification.
+- **[Full Hardware & Software Bench Guide (`docs/GUIDE.md`)](docs/GUIDE.md)** - complete 8 GB Pico VFI route from candidate card and needle wiring through glitching, burning, 80 GB memory, PCIe Gen4, and full native A100 conversion.
 - **[10 GB Software AIO & Post-Unlock Diagnostics (`docs/TEN_GB.md`)](docs/TEN_GB.md)** - illustrated 6-stage TUI guide for 10 GB CMP 170HX cards (software RIR unlock with no Pico, 8x8 TPC matrix, A100-PCIE-40GB flash) plus `./cimp diag` qualification for both 8 GB and 10 GB cards.
-- **[Recovery Guide (`docs/walkthrough/RECOVERY.md`)](docs/walkthrough/RECOVERY.md)** & **[Known Issues (`docs/walkthrough/KNOWN_ISSUES.md`)](docs/walkthrough/KNOWN_ISSUES.md)** - every banner, refusal, exit code, and safe rollback step.
+- **[Recovery Guide (`docs/walkthrough/RECOVERY.md`)](docs/walkthrough/RECOVERY.md)** & **[Known Issues (`docs/walkthrough/KNOWN_ISSUES.md`)](docs/walkthrough/KNOWN_ISSUES.md)** - every 8 GB and 10 GB banner, refusal, exit code, and safe rollback step.
 - **[Full A100 Conversion Reference (`docs/ALLSPARK.md`)](docs/ALLSPARK.md)**, **[Fuse Reference (`docs/FUSES.md`)](docs/FUSES.md)**, **[Offline Fuse Planner (`tools/fuseplan/`)](tools/fuseplan/README.md)**, and **[HBM Bad-Block Triage (`docs/HBM_BAD_BLOCKS.md`)](docs/HBM_BAD_BLOCKS.md)**.
+
+## Pick Your Card: 8 GB Pico VFI vs 10 GB Software AIO
+
+`./cimp start` auto-detects seated GA100 PCI IDs and opens the right workflow automatically (switch anytime between 8 GB and 10 GB with `[0]` / `[8]`, or launch explicitly with `--mode 8g` / `--mode 10g`).
+
+| | 8 GB CMP 170HX (`10de:20c2`) | 10 GB CMP 170HX (`10de:2082`) |
+|---|---|---|
+| **DSOV unlock method** | Hardware Pico 2 voltage glitch (VFI) | Software RIR write (`0x00950015` row 0) |
+| **Pico / probes needed?** | Yes (RP2350 Pico 2 / 2 W + 4 spring needles) | **No** (software-only, zero probes) |
+| **TUI workflow (`./cimp start`)** | 7 stages (Welcome, Fuses, Brief, Auto-Hunt, Hold Gate, Burn, Verify) | 6 stages (Intake, RIR Unlock, TPC & Plan, Burn OTP, A100 Flash, Verify & Diag) |
+| **Native A100 target** | **A100 80GB PCIe** (`0x20B5`, HPE `92.00.A0.00.03`, 80 GiB HBM2e, 128 GiB BAR1) | **A100 40GB PCIe** (`0x20F1`, HPE `92.00.90.00.08`, 40/48 GiB HBM2e, 64 GiB BAR1) |
+| **Fuse pass order** | 1-shot (`[R]` -> `ALL`) or staged 2-pass (Green -> Yellow/Red) | Strict 2-pass (Pass 1 FF + `0x20F1` -> Flash -> Pass 2 ECC/FP64 cols) |
+| **Live monitoring & qualification** | `./cimp observe`, `./cimp mem run`, `./cimp media test`, `./cimp diag qualify` | `./cimp 10g`, `./cimp a100 verify-live`, `./cimp diag qualify` |
+
+```mermaid
+flowchart LR
+    Start["./cimp start (Auto-Detect GA100 PCI ID)"]
+    Start -->|"10de:20c2 / 0x20B5 (8 GB)"| G8A["8 GB 7-Stage TUI (Pico 2 VFI)"]
+    Start -->|"10de:2082 / 0x20F1 (10 GB)"| G10A["10 GB 6-Stage TUI (Software RIR, No Pico)"]
+    G8A --> G8B["Stage 2 Plan (1-Shot ALL or 2-Pass) + Stage 4 Trough Hunt"]
+    G8B --> G8C["Stage 6 Guarded OTP Burn (StepBurn or BurnAll)"]
+    G8C --> G8D["Stage 7 Cold Cycle, A100-80GB Flash & Cold Verify"]
+    G10A --> G10B["Stage 1-2 Intake & Software RIR DSOV Unlock"]
+    G10B --> G10C["Stage 3-4 8x8 TPC Matrix & Pass 1 OTP Burn"]
+    G10C --> G10D["Stage 5 A100-40GB Flash -> Pass 2 ECC/FP64 Columns"]
+    G8D --> Verify["Verified Native A100: cimp media, cimp mem, cimp diag qualify"]
+    G10D --> Verify
+```
 
 ### Single-Pane Observer v2 (`./cimp observe`)
 
@@ -32,26 +60,27 @@ telemetry, unified activity timeline, and collapsible multi-boot power-cycle ins
 
 </details>
 
-### CiMP All-in-One Console (`./cimp start`)
+### CiMP All-in-One Console (`./cimp start`, 8 GB Pico VFI)
 
 Launch `./cimp start` with zero flags to auto-select your sole configured profile and auto-identify the seated GPU by
-silicon Die ID on Stage 1 cold read (or pass `--card <label>` explicitly).
+silicon Die ID on Stage 1 cold read (or pass `--card <label>` explicitly). Screenshots below show live TUI renders on
+synthetic demo data (a hold on shot 6 is an illustrative demo sequence, not a typical cold-start shot count).
 
-| Stage 2 `[M]` -> `[T]`: GA100 6-Stack HBM2e Topology | Stage 6 `[A]`: BurnAll Continuous Confirmation |
+| Stage 2 `[R]` -> `ALL`: 1-Shot Full A100 Plan | Stage 4: Live Adaptive Turbo / Trough Hunt (Demo Data) |
 |---|---|
-| ![Stage 2 GA100 6-Stack HBM2e Topology](docs/walkthrough/img/10-v22-features/10-v22-features-04-stage2-hbm-topo.png) | ![Stage 6 BurnAll Green Core Confirmation](docs/walkthrough/img/10-v22-features/10-v22-features-06-stage6-burnall.png) |
+| ![Stage 2 1-Shot Full A100 Fuse Plan](docs/walkthrough/img/10-v22-features/10-v22-features-07-stage2-oneshot-all.png) | ![Stage 4 Live Adaptive Trough Hunt Dashboard (Synthetic Demo Data)](docs/walkthrough/img/10-v22-features/10-v22-features-08-stage4-trough-hunt.png) |
 
-| Stage 2: Card X-Ray & Fuse Checkboxes | Stage 4: Live Auto-Hunt Dashboard |
+| Stage 6 `[A]`: All-Tier BurnAll Confirmation (Demo Data) | Stage 7: Native A100-80GB Cold Verify & Media/ECC (Demo Data) |
 |---|---|
-| ![Stage 2 Card X-Ray and Fuse Checkboxes](docs/walkthrough/img/02-green-happy/02-green-happy-04-fuses.png) | ![Stage 4 Live Auto-Hunt Dashboard](docs/walkthrough/img/02-green-happy/02-green-happy-10-hunt-shots.png) |
+| ![Stage 6 All-Tier BurnAll Continuous Confirmation](docs/walkthrough/img/10-v22-features/10-v22-features-06-stage6-burnall.png) | ![Stage 7 Native A100 80GB Cold Verify and Diagnostics](docs/walkthrough/img/10-v22-features/10-v22-features-09-stage7-a100-verify.png) |
 
-| Stage 6: Guarded Step-by-Step Burn | Stage 7: Cold Verify Unlock Receipt |
+| Stage 2 `[M]` -> `[T]`: GA100 6-Stack HBM2e Topology | Stage 2 `[M]` -> `[R]`: Pinned `memtest_vulkan` & IFTTT |
 |---|---|
-| ![Stage 6 Guarded Step-by-Step Burn](docs/walkthrough/img/02-green-happy/02-green-happy-14-burn-prompt.png) | ![Stage 7 Cold Verify Unlock Receipt](docs/walkthrough/img/02-green-happy/02-green-happy-21-verify-complete.png) |
+| ![Stage 2 GA100 6-Stack HBM2e Topology](docs/walkthrough/img/10-v22-features/10-v22-features-04-stage2-hbm-topo.png) | ![Stage 2 Pinned memtest_vulkan and IFTTT Verdict](docs/walkthrough/img/10-v22-features/10-v22-features-05-stage2-mem-run.png) |
 
 ### Unified 10 GB Software AIO & Diagnostics (`./cimp start`, No Pico Required)
 
-Launch `./cimp start` with zero flags on a local host or configured SSH bench: CiMP scans seated GA100 PCI IDs and automatically routes 10 GB (`0x2082` / `0x20F1`) cards into the 6-stage Software AIO workflow (or switch anytime between 8 GB and 10 GB with `[0]` / `[8]`). See [all 6 stages in `docs/TEN_GB.md`](docs/TEN_GB.md#illustrated-6-stage-10-gb-tui-walkthrough).
+Launch `./cimp start` with zero flags on a local host or configured SSH bench: CiMP scans seated GA100 PCI IDs and automatically routes 10 GB (`0x2082` / `0x20F1`) cards into the 6-stage Software AIO workflow (or switch anytime between 8 GB and 10 GB with `[0]` / `[8]`). See [all 6 stages in `docs/TEN_GB.md`](docs/TEN_GB.md#illustrated-6-stage-10-gb-tui-walkthrough) and [Chapter 10 of `WALKTHROUGH.md`](docs/walkthrough/WALKTHROUGH.md#s10).
 
 | Stage 1: Auto-Detect & 10 GB Intake (No Pico) | Stage 3: Strict-Order Pass 1 / Pass 2 Planner |
 |---|---|
@@ -61,16 +90,21 @@ Launch `./cimp start` with zero flags on a local host or configured SSH bench: C
 |---|---|
 | ![Stage 3 Interactive 8x8 GPC TPC Matrix Editor](docs/walkthrough/img/11-unified-10g-diag/11-unified-10g-04-tpc-matrix.png) | ![Stage 6 Post-Conversion Qualification Report](docs/walkthrough/img/11-unified-10g-diag/11-unified-10g-06-verify-diag.png) |
 
-### Full Native A100 80GB PCIe Conversion (Software-Only, Zero Disassembly)
+### Full Native A100 Conversion (8 GB -> A100-80GB & 10 GB -> A100-40GB, Zero Disassembly)
 
-CiMP now automates the complete path from a stock CMP 170HX 8 GB (`10de:20c2`) to a native **NVIDIA A100 80GB PCIe** (`10de:20b5:10de:1533`, `128 GiB` BAR1, PCIe Gen4, full SMs, MIG, NVDEC/NVJPG/OFA, FP64, row remapping, and hardware HBM2e ECC under unmodified stock `nvidia-open`):
+CiMP automates the complete software conversion path for **both** CMP 170HX variants under unmodified stock `nvidia-open`:
 
-1. **Fetch & verify the A100 kit once:** `./cimp a100 fetch-kit` (or Stage 2 `[D]`) downloads and SHA-256 verifies the signed HPE A100 ROM (`92.00.A0.00.03`), runtime OC payload, `nvflashk-k4`, and `nvflash` into `~/.config/cimp/a100-kit` for automatic discovery.
-2. **Back up stock VBIOS & InfoROM before changing PCI ID:** Stage 2 `[R]` -> `[K]` (or `./cimp a100 remote-backup`) saves the card's stock `0x20C2` ROM + InfoROM from the bench over SSH and verifies them locally against the card's die ID (rows 8-15).
-3. **Fuse unlock (single-pass 1-shot or staged 2-pass):**
-   - **1-shot full A100 (single Goldilocks hold):** Capture a cold `--ext` snapshot (Stage 1 `[E]`), back up stock VBIOS + InfoROM (Stage 2 `[K]`), then press Stage 2 `[R]` -> type **`ALL`** to combine all pending Green Core (`compute`, `memory`, `pcie`) + Yellow (`sys_pipe`, `nvdec`, `nvjpg_ofa`; `OPT_SYS_PIPE_DISABLE` targets `OPT_SYS_PIPE_DEFECTIVE & 0xFF` directly so primary `SYS_PIPE 0` stays intact on `GPC 0`-defective dies) + Red (`speed_select`, `reconfig`, `col_fp64`, `col_ecc`, `col_row_remap`, and `a100_devid` `DEVIDA=0x20B5` / `DEVIDB=0x20F5`, with `a100_devid` burned dead last and `(1,1)` ECC-kill dies auto-skipping `col_ecc`/`col_row_remap`) in one plan. Shared FF blocks merge cleanly, and Stage 6 `[A]` BurnAll (`--no-step`) works across Green, Yellow, Red, and Combined plans after typed `BURN ALL` and one `BURN <n>` (`--yes` remains forbidden for Yellow and Red).
-   - **Staged 2-pass (optional):** Burn Green Core first, cold-cycle (`[C]`) and cold-verify (`[V]`), capture a fresh cold `--ext` snapshot, then burn Yellow + Red (`[R]` -> `A100` or individual toggles).
-4. **In-TUI VBIOS, InfoROM & hardware verification:** Cold-cycle in Stage 7 (`[C]`), press **`[F]`** when `10de:20b5` recovery mode is detected to flash the signed A100 VBIOS and sync/patch InfoROM (`IMG` PCI device ID `0x20C2 -> 0x20B5` + `EEN`/`ECC`/`RRL` with full readback verify), cold-cycle (`[C]`) and verify (`[V]`), then validate NVDEC/NVJPG/OFA + HBM2e ECC (`./cimp media test` / Stage 7 `[T]`) and 80 GiB HBM (`./cimp mem run`, with live streaming output, clean `Ctrl+C` restore, and native A100 Hardware Row Remapper `Xid 63` self-healing). Note: once `col_ecc` and `col_row_remap` are burned, complete `a100_devid` (`0x20B5`) plus signed A100 VBIOS and InfoROM patching BEFORE loading `nvidia.ko` for Media/ECC tests; after any `--temp-driver` test run, cold-cycle (`[7]` -> `[C]`) before taking another cold snapshot or hunt (`bootrun.sh` and Stage 1 `[R]` enforce the `RECONFIG_OVERRIDE` cold-cycle guard automatically).
+- **8 GB (`10de:20c2`) -> Native NVIDIA A100 80GB PCIe (`10de:20b5:10de:1533`, `128 GiB` BAR1, PCIe Gen4, 80 GiB HBM2e with HW ECC + Hardware Row Remapper, MIG, 5x NVDEC, NVJPG, OFA):**
+  1. **Fetch & verify the A100 kit once:** `./cimp a100 fetch-kit` (or Stage 2 `[D]`) downloads and SHA-256 verifies the signed HPE A100 ROM (`92.00.A0.00.03`), runtime OC payload, `nvflashk-k4`, and `nvflash` into `~/.config/cimp/a100-kit` for automatic discovery.
+  2. **Back up stock VBIOS & InfoROM before changing PCI ID:** Stage 2 `[R]` -> `[K]` (or `./cimp a100 remote-backup`) saves the card's stock `0x20C2` ROM + InfoROM from the bench over SSH and verifies them locally against the card's die ID (rows 8-15).
+  3. **Fuse unlock (single-pass 1-shot or staged 2-pass):**
+     - **1-shot full A100 (single Goldilocks hold):** Capture a cold `--ext` snapshot (Stage 1 `[E]`), back up stock VBIOS + InfoROM (Stage 2 `[K]`), then press Stage 2 `[R]` -> type **`ALL`** to combine all pending Green Core (`compute`, `memory`, `pcie`) + Yellow (`sys_pipe`, `nvdec`, `nvjpg_ofa`; `OPT_SYS_PIPE_DISABLE` targets `OPT_SYS_PIPE_DEFECTIVE & 0xFF` directly so primary `SYS_PIPE 0` stays intact on `GPC 0`-defective dies) + Red (`speed_select`, `reconfig`, `col_fp64`, `col_ecc`, `col_row_remap`, and `a100_devid` `DEVIDA=0x20B5` / `DEVIDB=0x20F5`, with `a100_devid` burned dead last and `(1,1)` ECC-kill dies auto-skipping `col_ecc`/`col_row_remap`) in one plan. Shared FF blocks merge cleanly, and Stage 6 `[A]` BurnAll (`--no-step`) works across Green, Yellow, Red, and Combined plans after typed `BURN ALL` and one `BURN <n>` (`--yes` remains forbidden for Yellow and Red).
+     - **Staged 2-pass (optional):** Burn Green Core first, cold-cycle (`[C]`) and cold-verify (`[V]`), capture a fresh cold `--ext` snapshot, then burn Yellow + Red (`[R]` -> `A100` or individual toggles).
+  4. **In-TUI VBIOS, InfoROM & hardware verification:** Cold-cycle in Stage 7 (`[C]`), press **`[F]`** when `10de:20b5` recovery mode is detected to flash the signed A100 VBIOS and sync/patch InfoROM (`IMG` PCI device ID `0x20C2 -> 0x20B5`; live BAR0 auto-detection sets `EEN=ON` when hardware ECC fuses are active and keeps `EEN=OFF` on `(1,1)` ECC-locked or non-ECC cards so A100 VBIOS still flashes cleanly without GSP Booter `0x57`), cold-cycle (`[C]`) and verify (`[V]`), then validate NVDEC/NVJPG/OFA + HBM2e ECC (`./cimp media test` / Stage 7 `[T]`), 80 GiB HBM (`./cimp mem run`, with live streaming output, clean `Ctrl+C` restore, and native A100 Hardware Row Remapper `Xid 63` self-healing), and SM/BF16/leakage/AER qualification (`./cimp diag qualify` / Stage 7 `[D]`; Stage 7 `[T]` and `[D]` automatically pass `--allow-ecc-disabled` with an on-screen notice when verified fuses show a non-ECC or `(1,1)`-locked card, while keeping strict ECC enforcement on ECC-capable cards; from CLI pass `--allow-ecc-disabled` to `cimp a100 verify-live`, `cimp media test`, or `cimp diag qualify`). Note: once `col_ecc` and `col_row_remap` are burned, complete `a100_devid` (`0x20B5`) plus signed A100 VBIOS and InfoROM patching BEFORE loading `nvidia.ko` for Media/ECC tests; after any `--temp-driver` test run, cold-cycle (`[7]` -> `[C]`) before taking another cold snapshot or hunt (`bootrun.sh` and Stage 1 `[R]` enforce the `RECONFIG_OVERRIDE` cold-cycle guard automatically).
+- **10 GB (`10de:2082`) -> Native NVIDIA A100 40GB PCIe (`10de:20f1`, HPE `92.00.90.00.08`, 40/48 GiB HBM2e, 64 GiB BAR1, HW ECC + FP64 + opt-in `--mig` / `--nvdec` / `--nvjpg-ofa`, no Pico):**
+  1. **Driverless intake & binning:** `./cimp start` (or `./cimp 10g intake --bdf <BDF>`) dumps 512+8 rows, decodes RIR slots, checks `(1,1)` ECC lock status, and bins 40 vs 48 GiB capacity.
+  2. **Software RIR DSOV unlock:** Open BAR0 PLMs (`gpu_unlock.ko`) and write proven row-0 `0x00950015`, then cold-cycle so `DSOV=0` latches permanently.
+  3. **Strict two-pass burn & VBIOS cross-flash:** Pass 1 burns FF records (with optional 8x8 TPC matrix exclusions) and `DEVID=0x20F1` dead last (zero columns) -> cold-verify -> flash signed HPE `92.00.90.00.08` ROM + InfoROM `IMG` (`EEN OFF`) -> cold boot onto A100 VBIOS (`subsys=0x145F`, `GFW=0x3FF`) -> Pass 2 burns guarded single-bit columns (`ecc`, `row_remap`, `fp64`) -> cold-verify -> enable InfoROM `EEN ON` -> qualify with `./cimp a100 verify-live` and `./cimp diag qualify`. Full details in [`docs/TEN_GB.md`](docs/TEN_GB.md).
 
 **How it is meant to be used:** an LLM coding agent with a shell on your controller machine runs the whole thing.
 It plans each phase, power-cycles the bench, shoots, reads the logs, picks the next phase and stops when a goldilocks
@@ -185,12 +219,22 @@ temperature gate, and the first shot of every boot is never scored.
 ```sh
 # Skip git clone if you already have the checkout.
 git clone https://github.com/darkmaniac7/cmp170hx-8gb-vfi-tools && cd cmp170hx-8gb-vfi-tools
-# 1. Firmware: plug in a fresh Pico 2 and run `./cimp pico flash --board pico2_w --local` (or rebuild from source via `./cimp pico build`, docs/PICO_FLASH.md).
-# 2. Bench host: a venv with the patched ga100vfi host package, Node.js (for arm-check and burn cross-checks),
-#    and a glitch boot with no nvidia driver (Setup below).
-# 3. This machine: ssh to the bench host with a key, and power control (Wake-on-LAN, IPMI, or you at the button).
-./cimp config                         # set bench_mac / wol_mac (or bench_id) and add your card; required for bench commands
+
+# Track A: 8 GB card (10de:20c2, Pico 2 VFI bench)
+# 1. Plug in a fresh Pico 2 and run `./cimp pico flash --board pico2_w --local` (docs/PICO_FLASH.md).
+# 2. Bench host: `/opt/vfi/venv` with patched ga100vfi (`./cimp pico setup-host`), Node.js, and a glitch boot with no nvidia driver.
+# 3. Controller: ssh key to the bench + power control (IPMI, Wake-on-LAN, or POWER=manual).
+./cimp config                         # set bench_mac / wol_mac (or bench_id) and add your card
 ./cimp config --test                  # every check green before you go on
+./cimp start                          # auto-detects card and launches the 7-stage 8 GB TUI
+
+# Track B: 10 GB card (10de:2082, software RIR, NO Pico required)
+# Local Linux host with Secure Boot off, iomem=relaxed, pci=noaer, and no nvidia/nouveau loaded:
+./cimp start                          # auto-detects 0x2082/0x20F1 locally and opens the 6-stage 10 GB TUI
+# Remote SSH 10 GB bench (no Pico or /opt/vfi/venv required):
+./cimp config --set bench_host=<bench-ip> --set bench_user=root \
+  --set ssh_auth=key --set ssh_key=~/.ssh/id_ed25519 --set bench_py=/usr/bin/python3
+./cimp config --test && ./cimp start --mode 10g
 ```
 
 ### With an agent (the way it is meant to run)
@@ -223,22 +267,32 @@ refuses non-TTY stdin and has no `--yes`).
 
 ### By hand
 
-For a guided single-screen flow from cold card read through auto-hunt, pre-burn brief, interactive step burn, cold
-cycle, and verification, run `./cimp start --card <label>` (walkthrough in
-[`docs/CIMP.md`](docs/CIMP.md#start-all-in-one-single-screen-terminal-ui)). Every step also works from the CLI:
+For a guided single-screen flow, run `./cimp start` (auto-detects 8 GB vs 10 GB; pass `--card <label>` or `--mode 8g|10g` explicitly; see [`docs/CIMP.md`](docs/CIMP.md#start-all-in-one-single-screen-terminal-ui) and [`docs/TEN_GB.md`](docs/TEN_GB.md)). Every step also works directly from the CLI:
 
 ```sh
+# --- 8 GB (10de:20c2, Pico 2 VFI) ---
 ./cimp hunt strategy                                 # the search order and the stop rules, worth reading once
-./cimp hunt train --out plan.json                    # plan the first phase (the community pulse train)
+./cimp hunt train --out plan.json                    # plan a hunt phase (or use Stage 4 Mode 1 Adaptive Turbo / trough)
 ./cimp hunt run plan.json --card <label>             # dry run: every boot and shot it would fire
 ./cimp hunt run plan.json --card <label> --execute   # power-cycle and shoot; stops on a hold
-./cimp watch                                         # in a second terminal, the whole time
+./cimp watch                                         # live terminal panel (or `./cimp observe` for browser Observer v2)
 ./cimp hunt tally hunt-logs/<run>                    # what happened, per cell, and which phase to plan next
 ./cimp burn run --card <label>                       # once a goldilocks is held: interactive step-by-step OTP burn (TTY only)
-# After any interactive burn or arm-check: cold-cycle first, then cold-verify:
-./cimp cycle                                         # cold power-cycle (cycle.sh), verify boot_id, clear armed marker (keeps verify_required)
+./cimp cycle                                         # cold power-cycle (cycle.sh), verify boot_id, clear armed marker
 ./cimp burn verify --card <label> --capture          # capture cold post-burn snapshot, verify + no-op check, clear verify_required
-./cimp burnstate show                                # inspect bench-wide burnstate (owner-only: clear-verify / burn resolve / ack-suspect / bind-replan / rebind)
+./cimp burnstate show                                # inspect bench-wide burnstate (owner-only escapes in RECOVERY.md)
+
+# --- 10 GB (10de:2082, Software RIR, no Pico) ---
+./cimp 10g intake --bdf 0000:01:00.0                 # driverless 512+8-row dump, RIR decode, 40/48 GiB binning
+./cimp 10g rir open-plm --bdf 0000:01:00.0 --execute # open BAR0 PLMs via gpu_unlock.ko (0x2082 only)
+./cimp 10g rir burn --bdf 0000:01:00.0 --yes-burn    # burn proven row-0 0x00950015 RIR DSOV record, then cold-cycle
+./cimp 10g plan --ecid <ECID> --pass 1               # build Pass-1 strict-order FF + 0x20F1 plan (zero columns)
+./cimp 10g burn --bdf 0000:01:00.0 --plan <plan.json> --yes-burn
+./cimp 10g verify-cold --bdf 0000:01:00.0 --plan <plan.json>
+
+# --- Post-conversion qualification (both 8 GB A100-80GB and 10 GB A100-40GB) ---
+./cimp a100 verify-live --local --bdf 0000:01:00.0   # nvidia-smi, BAR1, ECC, and ~90% VRAM sweep
+./cimp diag qualify --bdf 0000:01:00.0               # UUID-pinned SM/BF16, VRAM+CE, idle power leakage, PCIe AER, ECC/Xid
 ```
 
 A card is a few values from `tools/vfi_snap.py` on a cold boot: `./cimp config --set card.b.tag="card B"
@@ -289,15 +343,16 @@ or the file `vfi_snap.py --rows` writes): then a different card in the slot stop
 | Path | What |
 |---|---|
 | `firmware/` | Thirteen patches (`0001..0013`) against pico-ga100vfi (`git am`-ready), with a README. The current firmware is push3 (`fw=lab-psr1-push3`, `0011`): push2 plus one change, a PMBus write may run across the reset release (`docs/PUSH3.md`). push2 (`0009`): `PEX_RST` released by a primed hardware alarm from SRAM, on time from the first shot of a boot, and a timeline that fails closed (card kept in reset on a failed step). Also: each card's own VRM profile restored after every shot, a classifier that stops at a poisoned fuse controller and no longer writes EN_SW_OVERRIDE unless asked, an unlock that always writes and reads back the config registers, lab knobs, per-step timing telemetry, a passive BAR0 snapshot, and serial replies read to the end of the line |
-| `cimp`, `tools/cimp/` | CiMP, one command for the bench: 7-stage terminal UI (`start` / `ui`), configurator with profiles, `--find-bench` and `--test` (including `HotPlug+` check), status panel with `STALE` detection and opt-in `--live-temp` (`watch`), hunter (`hunt`, `NO_ON_HOLD=1`), fuse feature selector/calculator (`plan`), safe interactive burner CLI wrapper (`burn`), cold power-cycle verifier (`cycle`), burnstate inspector and owner escapes (`burnstate`), HBM memory suite (`mem`), A100 conversion (`a100`), media/ECC verifier (`media`), Pico firmware flasher (`pico`), reboot observer (`observe`), redacted diagnostics (`support-bundle`), opt-in glitch telemetry (`telemetry`), build/update checker (`version`, `update`), and ladder (`ladder`, `classify`); see `docs/CIMP.md` |
-| `tools/burn/` | Guarded OTP fuse burner core (`vfi_burn.py`, `ffcheck.py`, `ffmacro.py`, `fuseplan_export.js`, `media_sweep.py`; end-to-end verified on silicon across Green, Yellow, and Red native A100 conversions; interactive human terminal only); see `tools/burn/README.md` |
+| `cimp`, `tools/cimp/` | CiMP, one command for both 8 GB and 10 GB benches: auto-detecting terminal UI (`start` / `ui`: 7-stage 8 GB Pico VFI + 6-stage 10 GB Software AIO via `cimp_10g_ui.py`), configurator with profiles (`config`), status panel (`watch`), hunter (`hunt`, `NO_ON_HOLD=1`), fuse planner (`plan`), safe interactive burner CLI (`burn`), cold power-cycle verifier (`cycle`), burnstate inspector (`burnstate`), 10 GB software AIO CLI (`10g`, `cimp_10g.py`), post-unlock diagnostics (`diag`, `cimp_diag.py`), HBM memory suite (`mem`), A100 conversion (`a100`), media/ECC verifier (`media`), Pico firmware flasher (`pico`), Single-Pane Observer v2 (`observe`), redacted diagnostics (`support-bundle`), opt-in glitch telemetry (`telemetry`), build/update checker (`version`, `update`), and ladder (`ladder`, `classify`); see `docs/CIMP.md` and `docs/TEN_GB.md` |
+| `tools/ten_gb/` | Standalone stdlib-only 10 GB CMP 170HX (`0x2082`) software RIR unlock, 40/48 GiB binning, volatile stack probe, strict-order Pass 1 / Pass 2 OTP fuse planner/burner with `/var/lib/cimp/` host-global safety gates, HPE A100-PCIE-40GB VBIOS/InfoROM flash, and offline hardware simulator (`sim.py`); see `docs/TEN_GB.md` |
+| `tools/burn/` | Guarded 8 GB OTP fuse burner core (`vfi_burn.py`, `ffcheck.py`, `ffmacro.py`, `fuseplan_export.js`, `media_sweep.py`; end-to-end verified on silicon across Green, Yellow, and Red native A100 conversions; interactive human terminal only); see `tools/burn/README.md` |
 | `tools/mem/`, `docs/HBM_BAD_BLOCKS.md` | HBM bad-block triage (`badblk_plan.py`), SHA-256-pinned `memtest_vulkan` v0.5.0 runner + headless Vulkan ICD + IFTTT loop (`mem_runner.py`, `./cimp mem run`), and read-only 6-stack GA100 HBM2e topology decoder (`hbm_topo.py`, `./cimp mem topo`) |
-| `tools/hunter/trough_hunter.py` | Analytical VRM trough-finder backend (`--mode trough` in `goldilocks_hunt.py` / Stage 4): 2-shot ADC trough calibration, overlap escalation, and verified Stage 6 `rc=4` floor feedback (bench qualified: cold-start 3 shots with trace, 2-shot warm-start replay, untraced fallback, and `NOCYCLE=auto` cold-boot skip) |
+| `tools/hunter/trough_hunter.py` | Analytical VRM trough-finder backend (`--mode trough` in `goldilocks_hunt.py` / Stage 4): 2-shot ADC trough calibration, shallow warm-up dwell, overlap escalation with per-pass caps, compact `slow_short`/`slow_mid` probes, and verified Stage 6 `rc=4` floor feedback |
 | `tools/hunter/goldilocks_hunt.py` | The goldilocks hunter: plans each phase of `docs/SWEET_SPOT.md` (community train ladder, fuse-read window map, init-phase release-edge scan, slow-slew edge scan, dwell, and the push3 overlap edge) with every step checked against push2's release rule (or push3's, for plans that opt in), drives `bootrun.sh` through a plan (dry run unless `--execute`, stops on poison, latch, holds and unknown outcomes), and tallies runner logs per cell (counts, GFW/DSOV/CRC/mask/sentinel codes, edges, partial CRC codes, the first shot of each boot left out) into the next phase. Never senses or burns; standard library only |
 | `tools/runner/` | The push2 per-boot runner (`bisect_shots.py`), park and preflight, and the launchers: `bootrun.sh` (power cycle, fresh-boot guard, plan checksum, host guard, preflight, identity, temperature gate, runner, hold hook), `firstshot.sh` (one fresh boot per step) and `campaign.sh` (a ladder across boots), as the lab ran them; see `docs/RUNNER.md`. Since 2026-11-21 the runner also has the lab's behaviour from cards G and H: read-only stall reads, compass frames, no parks with a 100 ms `PEX_RST` recovery and a healthy-read gate, opt-in shooting through stalls and partials, the sentinel rule for DSOV 0, and a machine-readable line per shot |
 | `tools/planner/` | The planner and hunter: an append-only shot ledger, a log parser, a next-shot planner (loss island, delay sweep, CRC compass, drift loop) under never-rules, and `hunt.py`, which runs plan, launch, ingest in a loop with stop rules (dry run unless `--execute`). Example card and family files, an empty ledger and a small synthetic sample; see `tools/planner/README.md` |
 | `tools/hostsim/` | Host simulation of the firmware's shot timeline: compares push2 and push3 shot by shot (`run.sh`, 90 checks) |
-| `tools/diag/` | Two gentle 700 mV checks: where the `PEX_RST` release lands per kind of shot (`timing_controls.py`), and whether EN_SW_OVERRIDE survives `PEX_RST` (`enswtest.py`) |
+| `tools/diag/` | Post-unlock GA100 diagnostic suite (`sm_health_check.cu`, `vram_stress.cu`, `pramin_probe.c`, optional GPL-2.0 `gpcprobe/` kernel module; driven by `./cimp diag`) plus two gentle 700 mV Pico bench checks (`timing_controls.py`, `enswtest.py`) |
 | `tools/vfi_preflight.py` | Read-only checks before a session: firmware marker, who controls the rail, the card's six VRM profile registers (stops on a leftover fast value), host lockdown, driver, config space, FUSECTRL, GFW boot progress |
 | `tools/vfi_park.py` | Hold NVVDD at stock under PMBus, pulse PEX_RST, wait, read config space, hand the rail back |
 | `tools/vfi_rescue.py` | The same sequence step by step with diagnostics, for a card whose link is gone after a crash |
@@ -310,9 +365,10 @@ or the file `vfi_snap.py --rows` writes): then a different card in the slot stop
 | `tools/pcie/` | After the burn: PCIe Gen3, then Gen4, at every boot on finished cards, as the lab runs it on its EPYC server. A systemd service with a crash-loop guard, the driver walk to Gen3 (`cmp-rmwalk`), the seven E1 PHY writes with single 32-bit stores (`cmp-e1steps`, refuses a card whose `OPT_PCIE_BOOT_GEN23_DIS` is still set), one retrain to Gen4, a Gen3/Gen4 switch and a link monitor; see `tools/pcie/README.md` |
 | `driver/` | After the burn: `fb-geometry-80g.patch` for the cmpunlocker driver (open-gpu-kernel-modules 615.71.09). It gives a card 80 GiB only when the card's own masks show 10 of 12 FB partitions active, keeps 64 GiB otherwise, with a kill switch and a log-only mode; see `driver/README.md` |
 | `tests/` | Offline tests against a simulated Pico, voltage controller and card, a fake `ga100vfi` package for the runner, fake `ssh`/`scp`/power tools for the launchers, and a fake sysfs, BAR0 and `setpci` for `tools/pcie/` |
-| `docs/walkthrough/` | Illustrated 9-chapter CiMP walkthrough (`WALKTHROUGH.md`), 1-page `QUICKSTART.md`, `RECOVERY.md`, `KNOWN_ISSUES.md`, and terminal screenshots (`img/`) |
-| `tools/cimp/cimp_a100.py` | A100 conversion automation (`fetch-kit`, `remote-backup`, `preflight`, `backup`, `flash-vbios`, `patch-inforom`, `oc-payload`, `verify-live`) |
-| `tools/diag/sm_health_check.cu` | Standalone SM80 post-unlock per-SM health checker: sweeps all 128 immediate constant cache (`c[0][0x160..0x35C]`) parameter slots across all 4 warp subpartitions (`warpid % 4`) against indexed `LDC`, plus 48 KiB SMEM walking-1/0 and FP32/INT32/FP64/WMMA checks (`nvcc -O3 -arch=sm_80 -o sm_health_check tools/diag/sm_health_check.cu && ./sm_health_check --all`) |
+| `docs/walkthrough/` | Illustrated 10-chapter CiMP walkthrough (`WALKTHROUGH.md`), 2-track `QUICKSTART.md`, `RECOVERY.md`, `KNOWN_ISSUES.md`, and terminal screenshots (`img/`) |
+| `docs/TEN_GB.md` | 10 GB CMP 170HX (`0x2082`) Software AIO guide (6-stage TUI, RIR unlock, 8x8 TPC matrix, A100-PCIE-40GB flash, host-global `/var/lib/cimp` safety) and `./cimp diag` qualification reference for both 8 GB and 10 GB cards |
+| `tools/cimp/cimp_a100.py` | A100 conversion automation (`fetch-kit`, `remote-backup`, `preflight`, `bridge-check`, `blackbox`, `backup`, `flash-vbios`, `patch-inforom`, `oc-payload`, `verify-live`) |
+| `tools/diag/sm_health_check.cu` | Standalone SM80 post-unlock per-SM health checker: sweeps all 128 immediate constant cache (`c[0][0x160..0x35C]`) parameter slots across all 4 warp subpartitions (`warpid % 4`) against indexed `LDC`, plus 48 KiB SMEM walking-1/0 and FP32/INT32/FP64/WMMA checks (`nvcc -O3 -arch=sm_80 -o sm_health_check tools/diag/sm_health_check.cu && ./sm_health_check --all`, or run via `./cimp diag sm-check`) |
 | `docs/GUIDE.md` | Start here: the whole route from candidate card to Gen4 x16 at 80 GiB, in order, with checklists, the troubleshooting table and where to read more |
 | `docs/ALLSPARK.md` | Community-compiled CMP 170HX to A100 unlock guide (2026-11-18 to 2026-12-14), with thanks to everyone involved: RIR and voltage-glitch gates, BAR0 fuse-write mechanics, ordered FF and column burns, A100 VBIOS cross-flash, ECC, MIG, vGPU, SR-IOV and recovery |
 | `docs/OVERLAP_EDGE.md` | What finished card E: the map of the release-edge window push3 opened, the shot, and how to scan it on another card |
@@ -328,24 +384,28 @@ or the file `vfi_snap.py --rows` writes): then a different card in the slot stop
 
 ## Setup
 
+### Common bench host preparation (both 8 GB and 10 GB)
+
+1. **Secure Boot off.** `/sys/kernel/security/lockdown` must show `[none]`, or every BAR0 and config write is refused.
+2. **Driverless boot for intake, glitching, and burning.** Bind your card (`10de:20c2` for 8 GB, `10de:2082` for 10 GB) to `pci-stub` and keep `nvidia` and `nouveau` blacklisted on the bench boot. A driver build that applies fuse overrides at probe time can write to a card whose DSOV reads 0.
+3. **Kernel parameters.** Boot with `iomem=relaxed pci=noaer`.
+4. **Memory decode on** for a cold card with no driver (`vfi_preflight.py --enable-decode`, or `setpci -s <bdf> COMMAND=0x0002`; CiMP's 10 GB intake and 8 GB preflight handle this automatically).
+
+### 10 GB (`10de:2082`) software-only setup (no Pico required)
+
+- **Local host:** Python 3 standard library only; no Pico, no spring needles, and no `/opt/vfi/venv` required. Install `gcc` / `nvcc` on the qualification host if you run `./cimp diag` SM/VRAM/PRAMIN checks. Run `./cimp start` directly on the bench.
+- **Remote SSH controller -> 10 GB bench:** Set `bench_py=/usr/bin/python3` (plus `ssh_auth=key` and `ssh_key`) in `./cimp config`; see [`docs/TEN_GB.md`](docs/TEN_GB.md#remote-10-gb-bench-setup-ssh-from-a-controller).
+
+### 8 GB (`10de:20c2`) Pico 2 VFI hardware & firmware setup
+
 Hardware, wiring and probe placement: see the
-[method page](https://cmp.wiki/wiki/Voltage-glitch_unlock:_lab_method_on_a_Pico_2_W#Parts_and_host). In short: a
+[method page](https://cmp.wiki/wiki/Voltage-glitch_unlock:_lab_method_on_a_Pico_2_W#Parts_and_host) and [`docs/GUIDE.md`](docs/GUIDE.md). In short: a
 Raspberry Pi Pico 2 W class board (RP2350), four needles on the back of the card (SDA, SCL, PEX_RST_BUF*, ground),
 an optional fifth on NVVDD for the debug build's ADC. No soldering. Take the NVVDD lead off while you glitch: on the
 lab's bench an attached lead made one card crash 30 to 70 mV earlier.
 
-Host, before the first shot:
-
-1. Secure Boot off. `/sys/kernel/security/lockdown` must show `[none]`, or every BAR0 and config write is refused.
-2. No NVIDIA driver near the card: bind `10de:20c2` to `pci-stub` and keep `nvidia` blacklisted on the glitch boot.
-   A driver build that applies fuse overrides at probe time can write to a card whose DSOV reads 0.
-3. Boot with `pci=noaer`.
-4. Memory decode on for a cold card with no driver (`vfi_preflight.py --enable-decode`, or
-   `setpci -s <bdf> COMMAND=0x0002`).
-5. **Node.js installed on the bench host** (required by `arm-check` and `burn` for the planner cross-check; also
-   install Node.js on the controller host if you run `cimp plan` or `cimp burn check` there).
-
-Firmware and host package:
+- **Node.js on the bench and controller:** required by 8 GB `cimp plan`, `cimp burn check`, `arm-check`, and `burn` cross-checks.
+- **Fastest firmware + host setup:** plug in a fresh Pico 2 and run `./cimp pico flash --board pico2_w --local` (prebuilt verified UF2s in `firmware/prebuilt/`, [`docs/PICO_FLASH.md`](docs/PICO_FLASH.md)), then `./cimp pico setup-host` to build `/opt/vfi/venv` on the bench. Or build from source:
 
 ```sh
 git clone https://github.com/dalzyu/pico-ga100vfi && cd pico-ga100vfi
@@ -543,56 +603,12 @@ privilege mask stuck at `0xFFFFFEFE`; a sense on one of them poisoned the contro
 
 ## Status
 
-- `firmware/0001-0003` rebuild the firmware the lab ran on its cards up to 2026-11-19 (the debug build is
-  byte-identical; the normal build differs only in its embedded build date). With `0004` the firmware is the timing
-  build the lab ran from 2026-11-20. `0005` is the classifier the lab's bench used from 2026-11-20.
-- `firmware/0006-0010` are push1 and push2 as the lab ran them on one card on 2026-11-20 (push2 for about 500
-  shots), except that the unlock readback of `0007` is arranged differently (see `firmware/README.md`), so the
-  builds differ from the lab's by checksum.
-- `tools/runner/` and `tools/diag/` are the scripts the lab ran on its bench on 2026-11-19 and 20, with the bench's
-  hosts, addresses, paths and card table turned into settings, and the launcher's burn hand-off replaced by the
-  `ON_HOLD` hook. They pass the offline tests in `tests/`; they had not run in this exact form when published
-  (2026-11-20).
-- `tools/planner/` is the lab's planner and hunter with its ledger left out; it planned from the lab's logs and
-  passes its offline tests against a fake bench. It had not run unattended on a card in this form when published.
-- `tools/hunter/` and the runner's additions of 2026-11-21 follow the lab's runner and its strategy for cards G and H
-  (2026-11-20). They pass the offline tests, and the tally reproduces both cards' maps from the lab's logs; they had
-  not run on a card in this form when published (2026-11-21).
-- `firmware/0011` is push3 as the lab ran it on card E on 2026-11-21 (13 shots, 10 of them overlap shots, every release at t = 0 by the
-  alarm, the goldilocks on the 13th), applied to this series; it builds with no warnings and passes the host
-  simulation (90 of 90). The lab's image was built from its own push2 tree, so checksums differ (as for `0006-0010`).
-- `firmware/0012` (2026-11-22) makes `Bar0.wr32` one aligned 32-bit store: `struct.pack_into` wrote `0x00000000`
-  to the register before the value. Host only; with all twelve applied, this repo's tests pass.
-- The die ID check (`DIE_DUMP`, `vfi_snap.py --die-id`), `vfi_snap.py` exiting 1 on an untrusted row read, and the
-  hunter, runner and `cimp` fixes of 2026-11-22 pass the offline tests (149 with the twelve patches). The die ID check
-  follows the lab's bench check of the same day; neither had run on a card in this form when published (2026-11-22).
-- `cimp` and the runner and launcher additions of 2026-11-21 (the `tv` step field, `SENT0_CONTINUE`, per-poll gate
-  lines and `TSTART`, `POWER=manual`) are new: `cimp watch` was checked against the lab's real logs, including card
-  E's winning run, and everything passes the offline tests; the configurator, `hunt run` and the launcher additions
-  had not driven a bench in this form when published (2026-11-21).
-- `POISON_RESET` and the temperature-gate fix of 2026-11-21 follow the lab's bench patch, which cleared 64 of 64
-  poisons in one 129-shot boot on card C (card C's winning shot came before any reset). The published version passes
-  the offline tests and had not run on a card in this exact form when published (2026-11-21).
-- `tools/vfi_*.py` are cleaned-up, generic versions of earlier bench scripts. They pass the offline tests and had
-  not run on a card in this form when published (2026-11-19).
-- `tools/pcie/` (2026-11-25) is the boot service and scripts the lab's EPYC server has run at every boot since
-  2026-11-22, with its paths turned into settings and the service renamed. Two refusals were added to `cmp-e1steps`
-  (a card whose `OPT_PCIE_BOOT_GEN23_DIS` reads 1, or whose DSOV bit 0 reads 0); the boot service already skipped the
-  first. They pass the offline tests (`tests/test_pcie.py`); they had not run on a card in this exact form when
-  published.
-- `driver/fb-geometry-80g.patch` (2026-11-25): its geometry code is byte-identical to the code in the driver the lab's
-  EPYC server runs on seven 80 GB cards (built on the Morrowmake fork of cmpunlocker). On mainstream cmpunlocker
-  `2c7e2ec` it applies with no fuzz and builds with no new warnings; a module built that way had not been loaded on a
-  card when published.
-
-- **Guarded OTP burner (`tools/burn/vfi_burn.py`, `./cimp burn`, `./cimp start` Stage 6) and Green / Yellow / Red A100 tiers:**
-  end-to-end verified on silicon across all eight CMP 170HX 8 GB cards in the lab fleet (`0x20b5`, `972` SMs total,
-  `640 GiB` HBM2e with hardware ECC, MIG, 5x NVDEC, NVJPG, OFA, and PCIe Gen4), with live unmodified `nvidia-open`
-  verification of hardware HBM2e ECC, NVDEC, NVJPG, and OFA. Staged tool verification uses `rc 73` (SHA-256 mismatch),
-  distinct from `rc 74` (Pico lock open failure) and `rc 75` (Pico lock busy).
-- **Analytical trough hunter (`tools/hunter/trough_hunter.py`, `--mode trough`):** bench qualified on fresh silicon
-  (cold-start convergence in 3 shots with NVVDD ADC trace, 2-shot warm-start replay, 2-boot untraced fallback on
-  `--no-trace`, and verified `--v-closed` soft-floor pruning).
+- **8 GB (`10de:20c2`) -> Native A100 80GB PCIe (`10de:20b5`):** Guarded OTP burner (`tools/burn/vfi_burn.py`, `./cimp burn`, `./cimp start` Stage 6) and all Green, Yellow, and Red native A100 conversion tiers (including single-pass 1-shot `[R]` -> `ALL`, `GPC 0`-safe `OPT_SYS_PIPE_DISABLE`, Stage 6 `[A]` all-tier BurnAll, and Stage 7 `[F]` VBIOS + InfoROM flash with live ECC auto-detection for both ECC and non-ECC cards) are silicon-verified end to end on converted CMP 170HX 8 GB cards running unmodified stock `nvidia-open` (`0x20B5`, `80 GiB` HBM2e with hardware ECC and Hardware Row Remapper, MIG, 5x NVDEC, NVJPG, OFA, and PCIe Gen4). Staged tool verification uses `rc 73` (SHA-256 mismatch), distinct from `rc 74` (Pico lock open failure) and `rc 75` (Pico lock busy).
+- **10 GB (`10de:2082`) -> Native A100 40GB PCIe (`10de:20f1`):** Unified 6-stage Software AIO TUI (`./cimp start --mode 10g`) and CLI (`./cimp 10g`) support software RIR DSOV unlock, 40/48 GiB binning, interactive 8x8 GPC/TPC exclusion matrix, strict two-pass FF + column fuse burning with `/var/lib/cimp/` host-global safety gates, and HPE `92.00.90.00.08` VBIOS + InfoROM conversion (verified against real converted 40 GiB and 48 GiB fuse profiles, including 48-to-40 GiB rollback).
+- **Post-conversion qualification (`./cimp diag`, `./cimp mem`, `./cimp media`):** Unified SM/BF16, VRAM+CE, driverless PRAMIN, per-model idle power leakage, PCIe AER, DRAM/SRAM ECC SBE + Hardware Row Remapper, and NVDEC/NVJPG/OFA verification work across both 8 GB (`0x20B5`) and 10 GB (`0x20F1`) cards.
+- **Analytical trough hunter (`tools/hunter/trough_hunter.py`, `--mode trough`):** Bench-qualified on fresh and repeat silicon with 2-shot ADC trough calibration, shallow warm-up dwell, overlap escalation with per-pass shot caps, compact `slow_short`/`slow_mid` probes, and `NOCYCLE=auto` cold-boot skip.
+- **Single-Pane Observer v2 (`./cimp observe`):** Read-only local browser dashboard (`127.0.0.1:8766`, zero external requests) covering the 7-stage bench pipeline, live hunt sparklines, fuse progress, Stage 7 Media/ECC PASS, 80 GiB HBM IFTTT + Row Remapper status, activity timeline, and boot-cycle inspector.
+- **Pico 2 firmware (`firmware/0001..0013`) & after-the-burn CMP tools (`tools/pcie/`, `driver/`):** Prebuilt verified `lab-psr1-push3` UF2s (`./cimp pico flash`) plus `git am`-ready patches against `pico-ga100vfi` `e1ebd97` (including aligned 32-bit `Bar0.wr32`, `POISON_RESET`, and `push3` overlap writes). Legacy CMP-mode 80 GB driver patch (`driver/fb-geometry-80g.patch`) and boot-time PCIe Gen4 script (`tools/pcie/`) remain included for cards kept on CMP VBIOS.
 
 Reports welcome.
 

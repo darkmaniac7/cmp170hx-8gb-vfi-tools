@@ -1,14 +1,14 @@
-# CiMP walkthrough: unlocking a CMP 170HX card, step by step
+# CiMP walkthrough: unlocking CMP 170HX (8 GB & 10 GB) cards, step by step
 
-CiMP is the controller-side tool for this method. It plans the fuse unlock from a cold read of the card, runs the
-glitch hunt on the bench, hands you the burner one row at a time, and then proves the result on a cold boot. This
-guide follows nine scenarios, from a fresh install to the rare bad day, with a screenshot for every screen you will
-meet.
+CiMP is the unified toolkit for converting both **8 GB CMP 170HX** (`10de:20c2`, Pico 2 voltage-glitch VFI) and
+**10 GB CMP 170HX** (`10de:2082`, software RIR unlock, no Pico required) cards into native NVIDIA A100 GPUs. Chapters
+1 to 9 follow the 8 GB Pico VFI workflow from a fresh bench install to the rare bad day, with a screenshot for every
+screen you meet. Chapter 10 covers the unified v2.2 platform: 8 GB 1-shot full A100 conversion + all-tier BurnAll,
+Single-Pane Observer v2, the 6-stage 10 GB Software AIO TUI (no Pico), and `./cimp diag` post-conversion qualification.
 
-This guide matches the release at commit `8d7f502`. The screenshots were recorded on the release candidate `f9aaf0c`;
-where the release prints different text, an italic note under the screenshot says what you see now, and the text of
-this guide always describes the release. If you run a different release, the screens may differ a little; the safety
-rules below do not.
+Chapters 1 to 9 retain their original 8 GB bench simulator captures (where v2.2 prints updated text, italic notes and
+Chapter 10 show the live v2.2 screens). Chapter 10's screenshots come directly from the live v2.2 8 GB and 10 GB TUIs
+and Single-Pane Observer v2. The safety rules below apply to every release and both card families.
 
 <a id="read-this-first"></a>
 
@@ -105,12 +105,17 @@ nothing, except at a `GO <row>` prompt, where a typo just asks again.
 | `UPDATE` | Stage 2 lock | The profile's record of the card changes to the new snapshot (no fuse writes) | Operator, after checking the box |
 | `POWERON` | Stage 1 `[P]` | Power the bench on | Operator |
 | `SYS_PIPE`, `NVDEC`, `NVJPG_OFA` | Stage 2, `Space` on an opt-in group | Opt in to that extended group | Owner |
+| `ALL` / `A100` | Stage 2 `[R]` (second press, 8 GB) | Select 1-shot full A100 (`ALL`: pending Green + Yellow + Red + `0x20B5`, writes `ACCEPT UNTESTED` media record) or Red A100 (`A100`) preset | Owner |
 | `I RAN THE SWEEP <card>` | `tools/burn/media_sweep.py` | The owner personally ran the media sweep on this card | Owner |
-| `ENABLE <groups> [SWEEP <masks>]` | Stage 6 burner, extended groups only | Exactly which extended groups and keep-off masks are about to be burned | Owner |
-| `BURN <n>` | Stage 6 or `./cimp burn run` | Start burning these n rows | Operator |
-| `GO <row>` | Stage 6 or `./cimp burn run`, once per row | Burn exactly this one row, permanently | Operator |
-| `STOP` (or Ctrl-C) | At a `GO <row>` prompt | Stop cleanly between rows | Operator |
+| `ENABLE <groups> [SWEEP <masks>]` | Legacy extended-group prompt (superseded in v2.2 by standard `BURN <n>` + `GO <row>`) | Confirm extended groups and keep-off masks | Owner |
+| `BURN ALL` | Stage 6 `[A]` (8 GB) | Confirm continuous BurnAll across all locked Green, Yellow, Red, or 1-shot rows (followed by `BURN <n>`) | Operator / Owner |
+| `NO-STEP` | `./cimp burn run --no-step` (all tiers, including Green) | Confirm continuous CLI BurnAll without per-row `GO <row>` prompts | Owner |
+| `BURN <n>` | Stage 6 or `./cimp burn run` | Start burning these n writes | Operator |
+| `GO <row>` | Stage 6 or `./cimp burn run`, once per write | Burn exactly this one row or column write, permanently | Operator |
+| `STOP` (or Ctrl-C) | At a `GO <row>` prompt | End the burn cleanly (`rc=2`, verify owed) between writes | Operator |
 | `CYCLE` | Stage 7 `[C]` or `./cimp cycle` | Power the bench fully off and on | Operator (human only, always, after a burn) |
+| `FLASH VBIOS <BDF>` | Stage 7 `[F]` or `./cimp a100 flash-vbios` (8 GB) | Flash signed A100-80GB VBIOS (`92.00.A0.00.03`) onto `<BDF>` | Owner |
+| `TEMP DRIVER` | Stage 7 `[T]` on bench (8 GB) | Temporarily load `nvidia` for Media/ECC verification, then restore `pci-stub` | Operator |
 | `QUIT` | `[Q]` while armed or a verify is owed | Close the console anyway; the owed work stays recorded | Operator |
 | `MEDIA OK <card>` | Stage 7 `[K]` or `./cimp burnstate ack-media --card <card>` | The functional media tests passed after the burn | Owner |
 | `SUSPECT` | Stage 7 `[S]`/`[U]` or `./cimp burnstate ack-suspect --card <card>` | The owner reviewed a faulted or abandoned burn | Owner |
@@ -121,6 +126,15 @@ nothing, except at a `GO <row>` prompt, where a typo just asks again.
 | `REPLAN <card>` | `./cimp burnstate bind-replan --card <card>` | Rare legacy repair | Owner |
 | `COMPLETE-PARTIAL` | `./cimp burn run --complete-partial` | Try to finish a half-written row (needs the prior burn journal) | Owner |
 | `FORCE CYCLE PARTIAL <card>` | `./cimp cycle` with a partial row pending | Cold cycle even though it makes a half-written row permanent | Owner |
+| `OPENPLM` | 10 GB TUI Stage 2 `[O]` | Load/unload `gpu_unlock.ko` on stock `0x2082` to open BAR0 PLMs for RIR | Operator |
+| `BURN RIR <BDF>` | `./cimp 10g rir burn --yes-burn` / 10 GB Stage 2 `[B]` | Burn irreversible proven row-0 `0x00950015` RIR DSOV record on `0x2082` | Operator |
+| `DRY` / `EXEC` | 10 GB TUI Stage 1 `[V]` | Run dry-run or live volatile 48 GiB diagnostic stack probe (0 OTP writes) | Operator |
+| `BURN 10G <ECID>` | `./cimp 10g burn --yes-burn` / 10 GB Stage 4 `[B]` | Burn strict-order 10 GB Pass-1 FF or Pass-2 column OTP plan | Operator |
+| `REPAIR` / `RESTORE` | 10 GB TUI Stage 5 `[W]` / `[L]` | Clamp upstream PCIe bridge `LnkCtl2` for `nvflashk`, or restore saved speed | Operator |
+| `FLASH <PROFILE> <BDF>` | `./cimp 10g a100 flash --execute` / 10 GB Stage 5 `[F]` | Flash signed A100-PCIE-40GB VBIOS (e.g. `FLASH A100-40G 0000:01:00.0`) | Owner |
+| `INFOROM <BDF>` | `./cimp 10g a100 inforom --execute` / 10 GB Stage 5 `[K]` | Write A100 InfoROM `IMG` (`EEN OFF` after Pass 1; toggle `[E]` for `EEN ON` after Pass 2) | Owner |
+| `CLEAR HOLD <ECID>` | `./cimp 10g clear-hold --yes-clear-hold` / 10 GB Stage 4 `[H]` | Owner-only clearance of a host-global `/var/lib/cimp/holds/` ECID hold after journal review | Owner |
+| `RECOVER <ECID>` | `./cimp 10g plan --acknowledge-partial-recovery` | Owner-only acknowledgement of unexpected/garbled rows before recovery planning | Owner |
 
 <a id="contents"></a>
 
@@ -137,6 +151,7 @@ nothing, except at a `GO <row>` prompt, where a typo just asks again.
 | 7 | [The Yellow (extended) tier](#s7) | MIG and media engines on a Green-complete card: extended snapshot, media sweep, `ENABLE`, `MEDIA OK` |
 | 8 | [The advanced command line](#s8) | The whole Green flow without the console, files, environment variables, exit codes, scripting rules |
 | 9 | [Working with an AI agent](#s9) | What an agent may do, what only you do, a worked session, what the agent must refuse |
+| 10 | [Unified v2.2 Platform: 1-Shot A100-80GB, 10 GB Software AIO & Qualification](#s10) | Zero-flag auto-detect, 8 GB 1-shot `ALL` & BurnAll, live `trough` hunter, Observer v2, 6-stage 10 GB Software AIO (no Pico), 8x8 TPC matrix, A100-40GB flash, and `cimp diag qualify` |
 
 Companion documents: [QUICKSTART.md](QUICKSTART.md), [RECOVERY.md](RECOVERY.md), [KNOWN_ISSUES.md](KNOWN_ISSUES.md).
 
@@ -177,8 +192,8 @@ you:
 |---|---|
 | `INIT BENCH <id>` | Write the bench identity file (`bench_id`) on the bench and pin it in your profile. Covered below. |
 | `REANCHOR <profile>` | Owner recovery: rewrite a missing or damaged bench identity file without clearing anything owed. |
-| `GO <row>` | Burn one fuse row, the row number printed on screen. One `GO` per row. |
-| `ENABLE <groups>` | Opt in to an extended (non-core) fuse group for this burn, naming the groups exactly. |
+| `GO <row>` | Burn one fuse row or column write, the row number printed on screen. One `GO` per write. |
+| `ENABLE <groups>` | Legacy v2.1 extended-group confirmation (superseded in v2.2 by standard `BURN <n>` + `GO <row>`). |
 | `I RAN THE SWEEP <label>` | You personally ran the media sweep test on that card and the file you are giving is its result. |
 | `MEDIA OK <label>` | You checked the video decode engines on that card after a burn and they work. |
 | `ABANDON <label>` | Owner escape hatch: give up on a verify that cannot finish. The card is then marked suspect and must be re-planned. |
@@ -3401,10 +3416,12 @@ Enter
 
 **What it means.** The three core Green groups are ticked by default, but the preview says `NO-OP: card already
 matches all selected green targets`. Under **GREEN - OPT-IN** you see the Yellow groups, all `[ ]` (off). They are
-always off when CiMP starts, even if an older plan had them on. The **RED - LOCKED** rows are never offered.
+always off when CiMP starts, even if an older plan had them on. In v2.2, **RED - OPT-IN** native A100 fuses unlock
+via `[R]` (only **RED - LOCKED** full `PCIE_MAGIC_BITS_D` stays permanently refused; see [Chapter 10](#s10)).
 
-Untick the three core groups, because Yellow cannot be mixed with them: press `Space` on Compute, `Down`, `Space` on
-Memory, `Down`, `Space` on PCIe, then `Down` to move onto MIG / SYS_PIPE.
+In this staged Pass-2 walkthrough, untick the three already-complete core groups (or use 1-shot `[R]` -> `ALL` on a
+stock card per [Chapter 10](#s10)): press `Space` on Compute, `Down`, `Space` on Memory, `Down`, `Space` on PCIe, then
+`Down` to move onto MIG / SYS_PIPE.
 
 ```
 Space  Down  Space  Down  Space  Down
@@ -3796,7 +3813,7 @@ burn run --card card1`). Run every command from the top of your CiMP checkout (t
 | `REANCHOR <profile>` | `cimp --profile <p> config --reanchor-bench-id` | owner only: rewrite a lost or garbled bench anchor |
 | `REPLACE NICS <profile>` | `cimp --profile <p> config --reanchor-bench-id` | owner only: accept a replaced NIC, or move a USB-bound anchor (Section 6, Step 5a) |
 | `MEDIA OK <card>` | `cimp burnstate ack-media --card <card>` | owner only: confirm you tested the video engines by hand |
-| `TEMP DRIVER` | Stage 7 `[T]` / Stage 2 `[M]` -> `[R]` on bench | confirm cold-boot temporary `nvidia` load with automatic `pci-stub` restoration |
+| `TEMP DRIVER` | Stage 7 `[T]` on bench | confirm cold-boot temporary `nvidia` load with automatic `pci-stub` restoration |
 | `I RAN THE SWEEP <card>` | `tools/burn/media_sweep.py` (`--owner-attest` or `--log`, both with `--card`) | owner only: attest you ran the media sweep yourself |
 | `COMPLETE-PARTIAL` | `cimp burn run --complete-partial --partial-journal <file>` | owner only: finish a half-written row (Section 4, Step 10) |
 | `FORCE CYCLE PARTIAL <card>` | `cimp cycle` while a partial row is pending | owner only: cold cycle anyway |
@@ -4859,5 +4876,142 @@ you, and wait for you to run Stage 7 `[C]` and `[V]`.
 | After verify | journal, next card | decide what comes next |
 
 If an agent ever asks you to type a word for it, or offers to type one for you, the answer is no.
+
+---
+
+<a id="s10"></a>
+
+## 10. Unified v2.2 Platform: 1-Shot A100-80GB, 10 GB Software AIO & Qualification
+
+CiMP v2.2 brings both CMP 170HX families behind one zero-flag entrypoint (`./cimp start`), adds single-pass 1-shot
+full native A100-80GB conversion and all-tier BurnAll for 8 GB cards, integrates Single-Pane Observer v2
+(`./cimp observe`), adds a complete 6-stage Software AIO TUI for 10 GB (`10de:2082`, no Pico required) cards, and
+unifies post-conversion qualification (`./cimp diag qualify`, `./cimp mem run`, `./cimp media test`).
+
+### Part 1: 8 GB (`10de:20c2`) v2.2 Workflow: 1-Shot Full A100-80GB, Trough Hunter & Observer v2
+
+1. **Zero-flag startup and silicon Die-ID auto-identification:** Run `./cimp start` with no flags on a single-profile
+   controller. On Stage 1 `[E]` (cold `--ext` read), CiMP identifies the seated GPU by fuse rows 8..15, loads or
+   creates its card profile automatically, and verifies `RECONFIG_OVERRIDE[0..7]=0x0` (refusing tainted post-driver
+   boots and guiding you to `[7]` -> `[C]`).
+2. **Fetch kit, back up stock VBIOS, and select 1-shot `ALL` in Stage 2:** Press `[D]` once to download and SHA-256
+   verify the signed HPE A100-80GB kit (`./cimp a100 fetch-kit`), press `[K]` to back up the card's stock `0x20C2`
+   VBIOS + InfoROM (`./cimp a100 remote-backup`), optionally inspect the 6-stack HBM2e topology (`[M]` -> `[T]`,
+   `./cimp mem topo`), and press `[R]` twice -> type **`ALL`** to select all pending Green Core, Yellow (`sys_pipe`
+   with `GPC 0`-safe `OPT_SYS_PIPE_DISABLE`, `nvdec`, `nvjpg_ofa`), and Red native A100 groups (`speed_select`,
+   `reconfig`, `col_fp64`, `col_ecc`, `col_row_remap`, `a100_devid` ordered dead last; `(1,1)` ECC-kill dies auto-skip
+   ECC/row-remap). Typing `ALL` writes an `ACCEPT UNTESTED` media attestation record so engine tests run once after
+   A100 VBIOS flashing.
+
+![Stage 2 1-Shot Full A100 Plan](img/10-v22-features/10-v22-features-07-stage2-oneshot-all.png)
+
+3. **Adaptive Turbo / Trough Hunt (Stage 4):** Mode `1` drives `tools/hunter/trough_hunter.py` with shallow warm-up
+   dwell, ADC trough calibration (or untraced slow-edge fallback), overlap escalation with per-pass shot caps, compact
+   `slow_short`/`slow_mid` probes, and `NOCYCLE=auto` cold-boot skip. Open `./cimp observe` in a local browser
+   (`http://127.0.0.1:8766`) to watch live shot sparklines, temperature, and pipeline status in one pane.
+
+![Stage 4 Live Adaptive Trough Hunt Dashboard (Synthetic Demo Data)](img/10-v22-features/10-v22-features-08-stage4-trough-hunt.png)
+
+*Demo-data note: the Stage 4, Stage 6, and Stage 7 captures above are rendered on synthetic demo data (a hold on shot 6
+is an illustrative sequence, not a typical cold-start shot count).*
+
+![Single-Pane Observer v2 Overview](img/10-v22-features/10-v22-features-01-observer-overview.png)
+
+4. **All-Tier BurnAll or StepBurn (Stage 6):** Once Stage 5 confirms the live Goldilocks window, Stage 6 offers `[B]`
+   StepBurn (per-row `GO <row>`) or `[A]` BurnAll across Green, Yellow, Red, and Combined 1-shot plans (Green/Yellow
+   FF rows -> column writes with ECC before remap -> Red FF rows -> `a100_devid` last). BurnAll requires typing
+   `BURN ALL` in the TUI modal plus one live-TTY `BURN <n>`, and still verifies OTP readback and controller health
+   after every single write (`--yes` remains forbidden).
+
+![Stage 6 All-Tier BurnAll Confirmation (Synthetic Demo Data)](img/10-v22-features/10-v22-features-06-stage6-burnall.png)
+
+5. **Stage 7 Cold Cycle, A100 VBIOS + InfoROM Flash, Cold Verify & Hardware Qualification:**
+   - Press `[C]` (`CYCLE`) to cold-boot into `10de:20b5` recovery mode.
+   - Press `[F]` (`FLASH VBIOS <BDF>`) to flash signed HPE A100 VBIOS `92.00.A0.00.03` and sync/patch InfoROM
+     (`IMG` `0x20C2 -> 0x20B5`; live BAR0 auto-detection via `--auto-ecc` sets `EEN=ON` when hardware ECC fuses are
+     active and keeps `EEN=OFF` on `(1,1)` ECC-locked or non-ECC cards so A100 VBIOS flashes cleanly without GSP Booter
+     `0x57`; if flashed before a post-burn cold cycle latched `OPT_ECC_EN=1`, cold-boot and run
+     `cimp a100 patch-inforom --bdf <BDF> --backup-dir <dir> --nvflash <nvflash> --enable-ecc` to turn ECC on), then
+     `[C]` (`CYCLE`) again onto the live A100 VBIOS (`128 GiB` BAR1).
+   - Press `[V]` to cold-verify every fuse row (`COMPLETE` or `REGISTERS AT TARGET` + `fuseplan no-op check: OK`).
+   - Run `[T]` (`./cimp media test`: 5x NVDEC, NVJPG, OFA, HBM2e ECC bandwidth), `[M]` -> `[R]` (`./cimp mem run`:
+     SHA-256-pinned `memtest_vulkan` v0.5.0 with DRAM vs SRAM ECC SBE tracking and Hardware Row Remapper `Xid 63`
+     self-healing), and `[D]` (`./cimp diag qualify`: SM/BF16, idle power leakage, PCIe AER, ECC/Xid). In the TUI,
+     Stage 7 `[T]` and `[D]` automatically enable `--allow-ecc-disabled` (with an on-screen notice) when the card's
+     verified fuses are non-ECC or `(1,1)`-locked, while keeping strict ECC enforcement on ECC-capable cards; from CLI
+     pass `--allow-ecc-disabled` explicitly to `cimp a100 verify-live`, `cimp media test`, or `cimp diag qualify`. Both receipts appear
+     live in Single-Pane Observer v2, and `./cimp support-bundle` exports a redacted `0600` archive whenever you need
+     help.
+
+![Stage 7 Native A100 80GB Cold Verify and Diagnostics (Synthetic Demo Data)](img/10-v22-features/10-v22-features-09-stage7-a100-verify.png)
+
+![Single-Pane Observer v2 Verification and Boot Cycle Inspector](img/10-v22-features/10-v22-features-02-observer-verify.png)
+
+---
+
+### Part 2: 10 GB (`10de:2082`) Software AIO TUI (No Pico Required)
+
+On a local host (or configured SSH bench with `bench_py=/usr/bin/python3`) containing a 10 GB CMP 170HX (`10de:2082`
+or converted `10de:20f1`), `./cimp start` detects the PCI ID and opens the 6-stage 10 GB Software AIO TUI
+automatically (switch anytime with `[0]` / `[8]`, or run `./cimp start --mode 10g`). Every destructive step suspends
+curses and invokes `cimp_10g.py` or `cimp_diag.py` on the live TTY with `/run/lock/vfi-burn.lock`, host-global
+`/var/lib/cimp/` safety gates, and exact typed confirmations. Full CLI reference: [`docs/TEN_GB.md`](../TEN_GB.md).
+
+#### Stage 1: Auto-Detect & Driverless Intake (`[I]`, `[P]`, `[V]`)
+
+Press `[I]` to capture a two-pass 512+8-row fuse dump, decode RIR slots, verify `(1,1)` ECC-lock status, and classify
+40 vs 48 GiB HBM geometry (`[P]` runs read-only live peek via `/dev/gpcprobe`). Optional `[V]` runs the volatile
+diagnostic stack probe (`DRY` or `EXEC`, 0 OTP writes; stamps a host-global boot taint requiring a cold cycle before
+any subsequent intake or burn).
+
+![10 GB Stage 1 Auto-Detect and Intake](img/11-unified-10g-diag/11-unified-10g-01-intake.png)
+
+#### Stage 2: Software RIR DSOV Unlock (`[O]`, `[D]`, `[B]`)
+
+Strictly allow-lists stock `0x2082`. Press `[O]` (`OPENPLM`) to load/unload `gpu_unlock.ko`, `[D]` to inspect the
+row-0 RIR dry-run plan, and `[B]` (`BURN RIR <BDF>`) to write proven row-0 `0x00950015`. Perform a full cold power
+cycle afterwards so `DSOV=0` latches.
+
+![10 GB Stage 2 Software RIR Unlock](img/11-unified-10g-diag/11-unified-10g-02-rir-unlock.png)
+
+#### Stage 3: Strict-Order Pass 1 / Pass 2 Planner & 8x8 TPC Matrix (`[M]`, `[1]`, `[2]`)
+
+Press `[M]` to inspect or manually exclude marginal GPCs/TPCs in the interactive 8x8 matrix (exclusions persist to
+both workspace `card.json` and host-global `/var/lib/cimp/manual_exclusions/`). Press `[1]` to build Pass 1 (strict-
+order FF records + `DEVIDA`/`DEVIDB=0x20F1` dead last, zero columns). After Pass 1 is cold-verified and A100 VBIOS is
+booted live, return to Stage 3 and press `[2]` for Pass 2 guarded single-bit columns (`ecc`, `row_remap`, `fp64`).
+
+![10 GB Stage 3 Strict-Order Fuse Planner](img/11-unified-10g-diag/11-unified-10g-03-tpc-plan.png)
+
+![10 GB Stage 3 Interactive 8x8 GPC TPC Matrix](img/11-unified-10g-diag/11-unified-10g-04-tpc-matrix.png)
+
+#### Stage 4: Burn OTP (`[D]`, `[B]`, `[C]`, `[V]`)
+
+Press `[D]` for a dry-run, `[B]` (`BURN 10G <ECID>`) to program the locked plan (the burner re-derives every policy
+gate from live silicon rather than trusting the plan JSON), then cold-cycle (`[C]`, refused with `DO NOT COLD-BOOT` if
+any hold or burn-in-progress marker is active) and press `[V]` (`verify-cold`). Passing Pass-1 cold verification mints
+a host-global Pass-1 receipt under `/var/lib/cimp/pass1_receipts/`.
+
+#### Stage 5: HPE A100-PCIE-40GB VBIOS Flash & InfoROM (`[R]`, `[P]`, `[G]`, `[W]`, `[F]`, `[L]`, `[E]`, `[I]`, `[K]`)
+
+After Pass-1 cold verify, press `[R]` if you need to set the ROM path, `[P]` (preflight), `[G]` (bridge inspect),
+`[W]` (`REPAIR`, upstream bridge clamp if required), `[F]` (`FLASH A100-40G <BDF>` - backs up stock ROM via BAR0
+`NV_PROM`, resolves the `nvflashk --list` adapter by BDF, and flashes signed HPE `92.00.90.00.08`), `[L]` (`RESTORE`),
+`[I]` (InfoROM dry-run), and `[K]` (`INFOROM <BDF>`, `EEN OFF`). Cold-cycle onto live A100 VBIOS (`subsys=0x145F`,
+`GFW=0x3FF`), run Pass 2 (Stage 3 `[2]` -> Stage 4 `[B]` -> `[C]` -> `[V]`), then return to Stage 5, press `[E]` to
+toggle InfoROM `EEN ON`, `[I]` to dry-run, and `[K]` (`INFOROM <BDF>`) to write `EEN ON` once OTP rows `6`/`7` bit 28
+confirm ECC.
+
+![10 GB Stage 5 A100-PCIE-40GB VBIOS Flash and InfoROM](img/11-unified-10g-diag/11-unified-10g-05-a100-flash.png)
+
+#### Stage 6: Post-Conversion Qualification (`[U]`, `[S]`, `[V]`, `[B]`)
+
+Boot with stock `nvidia-open` loaded and press `[U]` (`./cimp diag qualify`; also `[S]` SMCheck, `[V]` VRAMStress,
+`[B]` Blackbox; `[Q]` quits) to verify UUID-pinned SM/BF16 health (`sm_health_check`), 94% VRAM + Copy Engine stress
+(`vram_stress`), fixed per-model idle leakage limits (with optional `--idle-settle`), PCIe link speed/width and AER,
+post-stress DRAM/SRAM ECC and Row Remapper state, and zero new per-BDF `dmesg` Xids. You can also run
+`./cimp a100 verify-live --local --bdf <BDF>` directly from the CLI.
+
+![10 GB Stage 6 Post-Conversion Qualification](img/11-unified-10g-diag/11-unified-10g-06-verify-diag.png)
 
 [Back to contents](#contents)

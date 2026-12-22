@@ -1,9 +1,9 @@
 # CiMP known issues
 
-These are the issues still open in the release at commit `8d7f502`. Each one has a workaround you can use today. None
-of them makes a burn happen on its own; most are screen text that is cut off or says less than it could, small
-surprises in the command line, or work that is planned for a later release. Severity: **MED** misleads or blocks but
-fails safe, **LOW** is cosmetic or a small surprise. No HIGH issue is open.
+These are the known issues and caveats for CiMP v2.2 (including items carried forward from the initial 8 GB console
+baseline). Each open item has a workaround you can use today. None of them makes a burn happen on its own; most are
+screen text that wraps tightly at 120 columns or small CLI surprises. Severity: **MED** misleads or blocks but fails
+safe, **LOW** is cosmetic or a small surprise. No HIGH issue is open.
 
 Where a section of [WALKTHROUGH.md](WALKTHROUGH.md) is named (S1 = Section 1, and so on), it shows the issue on
 screen. For what to do when a message appears, see [RECOVERY.md](RECOVERY.md).
@@ -12,7 +12,7 @@ screen. For what to do when a message appears, see [RECOVERY.md](RECOVERY.md).
 
 | ID | Severity | Area | Issue |
 |---|---|---|---|
-| KI-01 | MED | Release scope | Yellow cannot be planned together with Green; a combined pass is planned, not shipped |
+| KI-01 | RESOLVED | Release scope | Combined 1-shot Green + Yellow + Red + A100 pass is supported via Stage 2 `[R]` -> `ALL` (two-pass remains optional) |
 | KI-02 | RESOLVED | Release scope | Yellow and Red native A100 tiers are now silicon-verified end to end in v2.2; `col_ecc` + `col_row_remap` require `a100_devid` (`0x20B5`) + A100 VBIOS/InfoROM before loading `nvidia.ko` for Media/ECC tests |
 | KI-03 | MED | Faults | A fault can be reported as a stop (`rc=2`) when the console fails during the abort |
 | KI-04 | MED | Upgrades | Running an older build on state this release wrote is unsupported |
@@ -340,6 +340,9 @@ The following workflow, hardware-guard, and HBM/Observer issues are fixed in CiM
 | Stage 2 `[M]` HBM header kept a stale pre-burn 64 GiB bound after an 80 GiB unlock or did not flag unlockable stock capacity | Live 80 GiB `nvidia-smi` and post-burn topology automatically update the HBM header to `80GiB`, while unlockable stock 64 GiB snapshots display `VRAM:64->80GiB` |
 | Stage 6 `[A]` BurnAll prompt and floor modal passed an invalid `col=` keyword argument | Removed invalid `col=` kwarg so Stage 6 `[A]` Green Core BurnAll (`BURN ALL` confirmation) and Stage 4 floor modal run cleanly |
 | `cimp observe` showed only boot-cycle logs | Upgraded to Single-Pane Observer v2 (zero-flag `./cimp observe`, 7-stage pipeline stepper, glitch hunt sparklines, fuse plan/burn progress, silicon geometry, Stage 7 Media/ECC PASS, 80 GiB HBM IFTTT + Hardware Row Remapper telemetry, die/UUID corroboration, unified activity timeline, hidden-tab poll pause, and collapsible Boot & Power Cycle Inspector) |
+| Stage 6 `[A]` BurnAll only allowed Green Core plans | Extended `[A]` BurnAll (`--no-step`) across Green, Yellow, Red, and Combined 1-shot plans (Green/Yellow FF -> columns with ECC before remap -> Red FF -> `a100_devid` last) after typed `BURN ALL` and one live-TTY `BURN <n>` (`--yes` remains forbidden) |
+| 10 GB (`0x2082`) cards had no unified TUI or qualification gate | Added unified auto-detecting `./cimp start` (6-stage 10 GB Software AIO TUI, no Pico required, `[0]`/`[8]` switch), interactive 8x8 GPC/TPC matrix, `/var/lib/cimp/` host-global safety gates, and `./cimp diag` qualification for both 8 GB and 10 GB cards |
+| Supermicro H12SSL `ipmitool 1.8.19` `lan print` rc=1 blocked BMC MAC caching, `setup-host` hit missing `setuptools` on Ubuntu 24.04, and single-attempt `power.sh` IPMI power-on failed on dropped UDP packets | `read_bmc_lan_mac` parses valid MAC lines before exit code, `setup-host` installs `setuptools`/`wheel` before `--no-build-isolation`, and `power.sh` retries confirmed-off IPMI power-on with a bounded delay cap |
 
 ## Fixed in this release
 

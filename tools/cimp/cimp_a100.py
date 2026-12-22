@@ -509,12 +509,42 @@ def enable_een(een: bytes) -> bytes:
             return een
         enabled = bytearray(een)
         struct.pack_into("<I", enabled, offset, word & (word - 1))
-        return bytes(enabled)
+        out = bytes(enabled)
+        if not een_is_enabled(out):
+            raise ValueError("EEN journal post-toggle verification failed (not enabled); refusing to enable ECC")
+        return out
     raise ValueError("EEN journal is exhausted; refusing to enable ECC")
 
 
-def patch_ifr(data: bytes, *, enable_ecc: bool = False, target_pci_did: int | None = None) -> tuple[bytes, list[str]]:
-    """Preserve existing IFR objects byte-for-byte, append missing EEN/ECC, optionally enable ECC and sync IMG pciDeviceId."""
+def disable_een(een: bytes) -> bytes:
+    """Clear one bit in the first nonzero EEN dword when parity is odd, disabling ECC."""
+    if len(een) != 112 or een[:8] != IFR_DEFAULTS[b"EEN"][:8]:
+        raise ValueError("Unvalidated EEN format; refusing to disable ECC")
+    for offset in range(8, len(een), 4):
+        word = struct.unpack_from("<I", een, offset)[0]
+        if not word:
+            continue
+        if not (word.bit_count() & 1):
+            return een
+        disabled = bytearray(een)
+        struct.pack_into("<I", disabled, offset, word & (word - 1))
+        out = bytes(disabled)
+        if een_is_enabled(out):
+            raise ValueError("EEN journal post-toggle verification failed (still enabled); refusing to disable ECC")
+        return out
+    raise ValueError("EEN journal is exhausted; refusing to disable ECC")
+
+
+def patch_ifr(
+    data: bytes,
+    *,
+    enable_ecc: bool = False,
+    disable_ecc: bool = False,
+    target_pci_did: int | None = None,
+) -> tuple[bytes, list[str]]:
+    """Preserve existing IFR objects byte-for-byte, append missing EEN/ECC, optionally toggle ECC and sync IMG pciDeviceId."""
+    if enable_ecc and disable_ecc:
+        raise ValueError("Cannot set both enable_ecc and disable_ecc")
     if target_pci_did is not None and target_pci_did not in INFOROM_SUPPORTED_DEVICES:
         raise ValueError("Unsupported target_pci_did %#06x for IFR IMG sync" % target_pci_did)
     objects = parse_ifr(data)
@@ -556,20 +586,34 @@ def patch_ifr(data: bytes, *, enable_ecc: bool = False, target_pci_did: int | No
             objects[b"IMG"] = bytes(img)
             img_updated = True
             changes.append("IMG(did->0x%04x)" % target_pci_did)
+    een_updated = False
     if enable_ecc:
         een = enable_een(objects[b"EEN"])
-        offset = next(
-            struct.unpack_from("<H", patched, slot + 3)[0]
-            for slot in IFR_DIRECTORY if patched[slot:slot + 3] == b"EEN"
-        )
-        patched[offset:offset + len(een)] = een
-        objects[b"EEN"] = een
+        if een != objects[b"EEN"]:
+            offset = next(
+                struct.unpack_from("<H", patched, slot + 3)[0]
+                for slot in IFR_DIRECTORY if patched[slot:slot + 3] == b"EEN"
+            )
+            patched[offset:offset + len(een)] = een
+            objects[b"EEN"] = een
+            een_updated = True
+    elif disable_ecc:
+        een = disable_een(objects[b"EEN"])
+        if een != objects[b"EEN"]:
+            offset = next(
+                struct.unpack_from("<H", patched, slot + 3)[0]
+                for slot in IFR_DIRECTORY if patched[slot:slot + 3] == b"EEN"
+            )
+            patched[offset:offset + len(een)] = een
+            objects[b"EEN"] = een
+            een_updated = True
+            changes.append("EEN(disabled)")
     result = bytes(patched)
     verified = parse_ifr(result)
     for tag, obj in orig_objects.items():
         if tag == b"ROM":
             continue
-        if tag == b"EEN" and enable_ecc:
+        if tag == b"EEN" and (enable_ecc or een_updated):
             continue
         if tag == b"IMG" and img_updated:
             continue
@@ -578,6 +622,10 @@ def patch_ifr(data: bytes, *, enable_ecc: bool = False, target_pci_did: int | No
     for tag, obj in objects.items():
         if tag != b"ROM" and verified.get(tag) != obj:
             raise ValueError("Internal error: patched object %r failed round-trip check" % (tag,))
+    if enable_ecc and not een_is_enabled(verified[b"EEN"]):
+        raise ValueError("Internal error: patched EEN did not verify as enabled")
+    if disable_ecc and een_is_enabled(verified[b"EEN"]):
+        raise ValueError("Internal error: patched EEN did not verify as disabled")
     return result, changes
 
 
@@ -1813,7 +1861,10 @@ def _read_bar0_inforom_guard(bdf: str, *, need_ecid: bool = False) -> dict:
                     raise ValueError("FUSEADDR failed to latch row %d" % row)
                 _wr(_REG_FUSECTRL, 0x1)
                 _wait_idle()
-                return _rd_raw(_REG_FUSERDATA)
+                val = _rd_raw(_REG_FUSERDATA)
+                if val == 0xFFFFFFFF:
+                    raise ValueError("BAR0 fuse row %d read all-ones (0xffffffff; unreadable)" % row)
+                return val
 
             en_sw = _rd_checked(_REG_EN_SW_OVERRIDE)
             iff_sw = _rd_checked(_REG_IFF_SW_FUSING)
@@ -1847,6 +1898,12 @@ def _read_bar0_inforom_guard(bdf: str, *, need_ecid: bool = False) -> dict:
                 mm.close()
             os.close(fd)
 
+    if (r6 & 0xFFFFFFFF) == 0xFFFFFFFF or (r7 & 0xFFFFFFFF) == 0xFFFFFFFF:
+        raise ValueError(
+            "BAR0 fuse row read returned all-ones (r6=0x%08x, r7=0x%08x); refusing unreadable fuse state"
+            % (r6 & 0xFFFFFFFF, r7 & 0xFFFFFFFF)
+        )
+
     live_sw: list[str] = []
     if (en_sw & 1) != 0:
         live_sw.append("EN_SW_OVERRIDE=0x%08x" % en_sw)
@@ -1865,6 +1922,21 @@ def _read_bar0_inforom_guard(bdf: str, *, need_ecid: bool = False) -> dict:
     }
 
 
+def _resolve_live_ecc_fuses(st_bar0: dict) -> tuple[bool, bool, bool]:
+    """Derive (fuse_ecc_active, ecc_locked_11, fuse_ecc_bits_on) from live BAR0 OTP rows 6/7 + OPT_ECC_EN."""
+    r6 = int(st_bar0["r6"]) & 0xFFFFFFFF
+    r7 = int(st_bar0["r7"]) & 0xFFFFFFFF
+    if r6 == 0xFFFFFFFF or r7 == 0xFFFFFFFF:
+        raise ValueError(
+            "Unreadable all-ones OTP fuse row (r6=0x%08x, r7=0x%08x); refusing ECC fuse decision" % (r6, r7)
+        )
+    opt_ecc = int(st_bar0["opt_ecc"])
+    ecc_locked_11 = (((r6 >> 29) & 1) == 1) or (((r7 >> 29) & 1) == 1)
+    fuse_ecc_bits_on = (((r6 >> 28) & 1) == 1) and (((r7 >> 28) & 1) == 1)
+    fuse_ecc_active = fuse_ecc_bits_on and (opt_ecc == 1) and (not ecc_locked_11)
+    return fuse_ecc_active, ecc_locked_11, fuse_ecc_bits_on
+
+
 def _guard_live_20f1_inforom(
     bdf: str,
     *,
@@ -1872,7 +1944,7 @@ def _guard_live_20f1_inforom(
     allow_preboot_img: bool = False,
     device_id: int = 0x20F1,
     subsys_device: int | None = None,
-) -> None:
+) -> dict:
     """Fail-closed BAR0 fuse + GFW + subsys + state guard before live InfoROM writes on any supported GA100."""
     if subsys_device is None:
         sp = Path(_PCI_SYSFS_DEVICES_ROOT) / normalize_bdf(bdf) / "subsystem_device"
@@ -1963,8 +2035,7 @@ def _guard_live_20f1_inforom(
     r7 = st_bar0["r7"]
 
     # Hardware OR-combines PRI/RED row 6/7 bit 29; verify OTP rows 6/7 bit 28 AND OPT_ECC_EN=1.
-    ecc_locked_11 = (((r6 >> 29) & 1) == 1) or (((r7 >> 29) & 1) == 1)
-    fuse_ecc_bits_on = (((r6 >> 28) & 1) == 1) and (((r7 >> 28) & 1) == 1)
+    _fuse_ecc_active, ecc_locked_11, fuse_ecc_bits_on = _resolve_live_ecc_fuses(st_bar0)
     if enable_ecc:
         # Strict exact GFW==0x000003FF + booted subsys guard is scoped to 0x20F1 (10 GB two-pass flow)
         # and stock-subsys guard on 0x20F5, preserving the proven 8 GB 0x20B5 Stage 7 [F] single-session
@@ -1987,13 +2058,15 @@ def _guard_live_20f1_inforom(
             )
         if ecc_locked_11:
             raise ValueError(
-                "0x%04X %s die is ECC-locked (rows 6/7 bit 29 = (%d,%d)); enabling EEN causes GSP Booter 0x57"
+                "0x%04X %s die is ECC-locked (rows 6/7 bit 29 = (%d,%d)); enabling EEN causes GSP Booter 0x57 "
+                "(omit --enable-ecc or pass --auto-ecc to flash with EEN=OFF)"
                 % (device_id, bdf, (r6 >> 29) & 1, (r7 >> 29) & 1)
             )
         if not fuse_ecc_bits_on or opt_ecc != 1:
             raise ValueError(
                 "0x%04X %s OTP ECC fuse not active (rows 6/7 b28=(%d,%d), OPT_ECC_EN=%d); "
-                "burn ECC column fuse and cold-boot before --enable-ecc"
+                "burn ECC column fuse and cold-boot before --enable-ecc "
+                "(or omit --enable-ecc / pass --auto-ecc to flash with EEN=OFF on non-ECC cards)"
                 % (device_id, bdf, (r6 >> 28) & 1, (r7 >> 28) & 1, opt_ecc)
             )
     elif device_id == 0x20F1 and not allow_preboot_img:
@@ -2007,10 +2080,18 @@ def _guard_live_20f1_inforom(
                 "0x20F1 %s live PCI subsys is still stock CMP 0x1557 (same boot as -6); pass --allow-preboot-img "
                 "only for Pass-1 IMG sync with EEN OFF immediately after flashing A100 VBIOS" % bdf
             )
+    return st_bar0
 
 
 def _cmd_patch_inforom(a, *, _locked: bool = False) -> int:
+    auto_ecc = bool(getattr(a, "auto_ecc", False))
+    if bool(a.enable_ecc) and auto_ecc:
+        print("REFUSED: --enable-ecc and --auto-ecc are mutually exclusive", file=sys.stderr)
+        return 1
     if a.input:
+        if auto_ecc:
+            print("REFUSED: --auto-ecc requires live --bdf mode (cannot read hardware ECC fuses offline)", file=sys.stderr)
+            return 1
         in_p = Path(os.path.abspath(os.path.expanduser(a.input)))
         try:
             raw = in_p.read_bytes()
@@ -2073,17 +2154,95 @@ def _cmd_patch_inforom(a, *, _locked: bool = False) -> int:
             identity = _check_live_device(a.bdf, INFOROM_SUPPORTED_DEVICES)
             live_did = int(identity["device"], 16)
             live_sub = int(identity["subsystem_device"], 16) if identity.get("subsystem_device") else None
-            if live_did in INFOROM_SUPPORTED_DEVICES or bool(a.enable_ecc):
+            eff_enable_ecc = bool(a.enable_ecc)
+            eff_disable_ecc = False
+            if auto_ecc:
+                st_bar0 = _guard_live_20f1_inforom(
+                    identity["bdf"],
+                    enable_ecc=False,
+                    allow_preboot_img=bool(getattr(a, "allow_preboot_img", False)),
+                    device_id=live_did,
+                    subsys_device=live_sub,
+                )
+                if not isinstance(st_bar0, dict) or "r6" not in st_bar0 or "r7" not in st_bar0 or "opt_ecc" not in st_bar0:
+                    raise ValueError(
+                        "0x%04X %s BAR0 fuse guard returned no live ECC fuse data (refusing --auto-ecc)"
+                        % (live_did, identity["bdf"])
+                    )
+                fuse_ecc_active, ecc_locked_11, fuse_ecc_bits_on = _resolve_live_ecc_fuses(st_bar0)
+                r6_v, r7_v, opt_v = int(st_bar0["r6"]), int(st_bar0["r7"]), int(st_bar0["opt_ecc"])
+                can_enable_on_did = live_did not in (0x2082, 0x20C2)
+                if live_did == 0x20F1:
+                    can_enable_on_did = (
+                        int(st_bar0.get("gfw_raw") or 0) == 0x000003FF
+                        and (live_sub is None or live_sub in _A100_40G_SUBSYS_ALLOWLIST)
+                    )
+                elif live_did == 0x20F5 and live_sub in (0x1557, 0x1585):
+                    can_enable_on_did = False
+                eff_enable_ecc = bool(fuse_ecc_active and can_enable_on_did)
+                eff_disable_ecc = not eff_enable_ecc
+                if eff_enable_ecc:
+                    _guard_live_20f1_inforom(
+                        identity["bdf"],
+                        enable_ecc=True,
+                        allow_preboot_img=bool(getattr(a, "allow_preboot_img", False)),
+                        device_id=live_did,
+                        subsys_device=live_sub,
+                    )
+                    print(
+                        "ECC auto-detect (%s): hardware ECC fuses active (r6/r7 b28=(1,1), b29=(0,0), OPT_ECC_EN=1) "
+                        "-> patching InfoROM IMG + EEN=ON." % identity["bdf"]
+                    )
+                elif ecc_locked_11:
+                    print(
+                        "ECC auto-detect (%s): die is (1,1) ECC-locked (r6/r7 b29=(%d,%d)) "
+                        "-> patching InfoROM IMG with EEN=OFF (prevents GSP Booter 0x57)."
+                        % (identity["bdf"], (r6_v >> 29) & 1, (r7_v >> 29) & 1)
+                    )
+                elif fuse_ecc_active and not can_enable_on_did:
+                    if live_did in (0x2082, 0x20C2):
+                        why_blk = "device 0x%04X is still stock CMP (not yet on A100 PCI ID)" % live_did
+                    elif live_did == 0x20F1:
+                        why_blk = "0x20F1 is not yet cold-booted onto A100-40GB VBIOS (GFW=0x%08x, subsys=%s)" % (
+                            int(st_bar0.get("gfw_raw") or 0),
+                            ("0x%04x" % live_sub) if live_sub is not None else "unknown",
+                        )
+                    elif live_did == 0x20F5:
+                        why_blk = "0x20F5 live PCI subsys is still stock CMP 0x%04x" % (live_sub or 0)
+                    else:
+                        why_blk = "device state 0x%04X does not allow EEN yet" % live_did
+                    print(
+                        "ECC auto-detect (%s): hardware ECC fuses are active (r6/r7 b28=(1,1), b29=(0,0), OPT_ECC_EN=1), "
+                        "but device state blocks EEN (%s) -> patching InfoROM IMG with EEN=OFF for now. "
+                        "After cold-booting onto A100 VBIOS, enable ECC with: "
+                        "cimp a100 patch-inforom --bdf %s --backup-dir <dir> --nvflash <nvflash> --enable-ecc"
+                        % (identity["bdf"], why_blk, identity["bdf"])
+                    )
+                elif fuse_ecc_bits_on and opt_v != 1:
+                    print(
+                        "ECC auto-detect (%s): ECC column fuses burned (r6/r7 b28=(1,1)) but OPT_ECC_EN=%d "
+                        "(post-burn cold cycle needed for OPT_ECC_EN to latch) -> patching InfoROM IMG with EEN=OFF for now. "
+                        "After cold-cycling so OPT_ECC_EN=1, enable ECC with: "
+                        "cimp a100 patch-inforom --bdf %s --backup-dir <dir> --nvflash <nvflash> --enable-ecc"
+                        % (identity["bdf"], opt_v, identity["bdf"])
+                    )
+                else:
+                    print(
+                        "ECC auto-detect (%s): hardware ECC fuses not burned (r6/r7 b28=(%d,%d), OPT_ECC_EN=%d) "
+                        "-> patching InfoROM IMG with EEN=OFF."
+                        % (identity["bdf"], (r6_v >> 28) & 1, (r7_v >> 28) & 1, opt_v)
+                    )
+            elif live_did in INFOROM_SUPPORTED_DEVICES or eff_enable_ecc:
                 _guard_live_20f1_inforom(
                     identity["bdf"],
-                    enable_ecc=bool(a.enable_ecc),
+                    enable_ecc=eff_enable_ecc,
                     allow_preboot_img=bool(getattr(a, "allow_preboot_img", False)),
                     device_id=live_did,
                     subsys_device=live_sub,
                 )
             if getattr(a, "preflight_only", False):
                 print("InfoROM preflight OK (%s, device=%s, enable_ecc=%s)." % (
-                    identity["bdf"], identity["device"], bool(a.enable_ecc)
+                    identity["bdf"], identity["device"], eff_enable_ecc
                 ))
                 return 0
             stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
@@ -2100,12 +2259,18 @@ def _cmd_patch_inforom(a, *, _locked: bool = False) -> int:
             parse_ifr(before)
             os.chmod(str(original), 0o400)
             live_did_int = int(identity["device"], 16)
-            patched, added = patch_ifr(before, enable_ecc=bool(a.enable_ecc), target_pci_did=live_did_int)
+            patched, added = patch_ifr(
+                before,
+                enable_ecc=eff_enable_ecc,
+                disable_ecc=eff_disable_ecc,
+                target_pci_did=live_did_int,
+            )
             write_private_file(candidate, patched, mode=0o600)
             manifest = {
                 "target": identity,
                 "added": added,
-                "enable_ecc": bool(a.enable_ecc),
+                "enable_ecc": eff_enable_ecc,
+                "auto_ecc": auto_ecc,
                 "nvflash": a.nvflash,
                 "sha256": {"original.ifr": sha256_bytes(before), "patched.ifr": sha256_bytes(patched)},
             }
@@ -2381,6 +2546,11 @@ def _cmd_remote_backup(a, cimp_mod=None, profile: str = "default") -> int:
 
 def _cmd_stage7_flash(a, profile: str = "default") -> int:
     """Atomic single-lock Stage 7 [F] sequence: wake + InfoROM preflight -> flash-vbios -> wake + patch-inforom."""
+    use_enable_ecc = bool(getattr(a, "enable_ecc", False))
+    use_auto_ecc = bool(getattr(a, "auto_ecc", False))
+    if use_enable_ecc and use_auto_ecc:
+        print("REFUSED: --enable-ecc and --auto-ecc are mutually exclusive", file=sys.stderr)
+        return 1
     try:
         with _cardlock_flock():
             norm_bdf = normalize_bdf(a.bdf)
@@ -2393,7 +2563,8 @@ def _cmd_stage7_flash(a, profile: str = "default") -> int:
                 bdf=norm_bdf,
                 backup_dir=a.ifr_backup_dir or a.backup_dir,
                 nvflash=a.nvflash,
-                enable_ecc=bool(a.enable_ecc),
+                enable_ecc=use_enable_ecc,
+                auto_ecc=use_auto_ecc,
                 allow_preboot_img=bool(getattr(a, "allow_preboot_img", False)),
                 target_did="",
                 preflight_only=True,
@@ -2431,13 +2602,24 @@ def _cmd_stage7_flash(a, profile: str = "default") -> int:
                 bdf=norm_bdf,
                 backup_dir=a.ifr_backup_dir or a.backup_dir,
                 nvflash=a.nvflash,
-                enable_ecc=bool(a.enable_ecc),
+                enable_ecc=use_enable_ecc,
+                auto_ecc=use_auto_ecc,
                 allow_preboot_img=bool(getattr(a, "allow_preboot_img", False)),
                 target_did="",
                 preflight_only=False,
                 dry_run=bool(getattr(a, "dry_run", False)),
             )
-            return _cmd_patch_inforom(pi_args, _locked=True)
+            rc_pi = _cmd_patch_inforom(pi_args, _locked=True)
+            if rc_pi != 0 and not bool(getattr(a, "dry_run", False)):
+                ecc_opt = " --auto-ecc" if use_auto_ecc else (" --enable-ecc" if use_enable_ecc else "")
+                print(
+                    "RECOVERY: A100 VBIOS was already flashed, but the InfoROM patch step failed (stock InfoROM still on card). "
+                    "Do not load nvidia.ko yet; inspect your InfoROM backup and re-run: "
+                    "cimp a100 patch-inforom --bdf %s --backup-dir %s --nvflash %s%s"
+                    % (norm_bdf, a.ifr_backup_dir or a.backup_dir, a.nvflash, ecc_opt),
+                    file=sys.stderr,
+                )
+            return rc_pi
     except ValueError as e:
         print("REFUSED: %s" % e, file=sys.stderr)
         return 1
@@ -2456,7 +2638,7 @@ def run_remote_a100_flash(
     backup_dir: str,
     nvflash_path: str = "",
     bdf: str = "",
-    enable_ecc: bool = True,
+    enable_ecc: bool | None = None,
     log=print,
 ) -> int:
     """Stage A100 kit onto bench /opt/a100-kit/ and run interactive flash-vbios + patch-inforom over ssh -t."""
@@ -2509,7 +2691,12 @@ def run_remote_a100_flash(
         subprocess.run(["ssh"] + batch + ["cimp-bench", "chmod %s %s" % (mode, q(rpath))],
                        env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=20)
     bpy = eff.get("bench_py") or "/opt/vfi/venv/bin/python"
-    ecc_flag = " --enable-ecc" if enable_ecc else ""
+    if enable_ecc is None:
+        ecc_flag = " --auto-ecc"
+    elif enable_ecc:
+        ecc_flag = " --enable-ecc"
+    else:
+        ecc_flag = ""
     remote_cmd = (
         "%s -I %s/cimp_a100.py stage7-flash --bdf %s --card %s "
         "--flasher %s --nvflash %s --rom %s --backup-dir %s/backups "
@@ -3141,6 +3328,7 @@ def evaluate_live_a100_report(
     expect_gib: int = 0,
     expect_patterns: int = 0,
     allow_unverified_sm: bool = False,
+    allow_ecc_disabled: bool = False,
 ) -> tuple[bool, list[str]]:
     """Evaluate a verify-live JSON probe dictionary against converted A100 80GB (0x20B5) or 40/48GB (0x20F1) criteria."""
     errs = list(data.get("errors") or [])
@@ -3184,8 +3372,12 @@ def evaluate_live_a100_report(
             errs.append("BAR1 size missing/unreadable (expected >= 128 GiB)")
         elif bar1 < 120000:
             errs.append("BAR1 %d MiB < 128 GiB" % bar1)
-    if str(c.get("ecc_current", "")).lower() != "enabled":
-        errs.append("HW ECC Current=%r (expected Enabled)" % (c.get("ecc_current"),))
+    ecc_cur_low = str(c.get("ecc_current", "")).strip().lower()
+    ecc_is_disabled = (ecc_cur_low == "disabled")
+    if ecc_cur_low != "enabled":
+        if not (allow_ecc_disabled and ecc_is_disabled):
+            hint = "; pass --allow-ecc-disabled on non-ECC cards" if ecc_is_disabled else ""
+            errs.append("HW ECC Current=%r (expected Enabled%s)" % (c.get("ecc_current"), hint))
     if require_gen4 and str(c.get("pcie_gen_max", "")).strip() != "4":
         errs.append("PCIe max gen=%r (expected 4)" % (c.get("pcie_gen_max"),))
     sm = c.get("sm_count")
@@ -3200,18 +3392,19 @@ def evaluate_live_a100_report(
             "SM count NOT verified for 0x20F1 (live=%r%s; pass --expect-sm <N>, --state-dir <dir>, "
             "or --allow-unverified-sm)" % (sm, extra)
         )
-    if c.get("ecc_post_ok") is False:
-        errs.append("post-sweep ECC telemetry probe failed")
-    for k in ("ecc_uncorr_dram_post", "ecc_uncorr_sram_post", "ecc_corr_dram_post", "ecc_corr_sram_post",
-              "remapped_uncorr_post", "remapped_corr_post"):
-        raw_v = c.get(k)
-        val = str(raw_v).strip() if raw_v is not None else ""
-        if val != "0":
-            errs.append("%s=%r (expected '0')" % (k, raw_v))
-    rf_raw = c.get("remapped_fail_post")
-    rf_val = str(rf_raw).strip().lower() if rf_raw is not None else ""
-    if rf_val not in ("no", "0"):
-        errs.append("remapped_rows.failure=%r (expected 'No')" % (rf_raw,))
+    if not (allow_ecc_disabled and ecc_is_disabled):
+        if c.get("ecc_post_ok") is False:
+            errs.append("post-sweep ECC telemetry probe failed")
+        for k in ("ecc_uncorr_dram_post", "ecc_uncorr_sram_post", "ecc_corr_dram_post", "ecc_corr_sram_post",
+                  "remapped_uncorr_post", "remapped_corr_post"):
+            raw_v = c.get(k)
+            val = str(raw_v).strip() if raw_v is not None else ""
+            if val != "0":
+                errs.append("%s=%r (expected '0')" % (k, raw_v))
+        rf_raw = c.get("remapped_fail_post")
+        rf_val = str(rf_raw).strip().lower() if rf_raw is not None else ""
+        if rf_val not in ("no", "0"):
+            errs.append("remapped_rows.failure=%r (expected 'No')" % (rf_raw,))
     if c.get("dmesg_ok") is False:
         errs.append("dmesg probe failed (Xids unverified)")
     xid_cnt = c.get("xid_count")
@@ -3336,6 +3529,7 @@ def _cmd_verify_live(a, cimp_mod=None, profile: str = "default") -> int:
             c_chk.get("memory_mib") if isinstance(c_chk, dict) else None,
         )
     allow_unv = bool(getattr(a, "allow_unverified_sm", False))
+    allow_ecc_off = bool(getattr(a, "allow_ecc_disabled", False))
     ok, errs = evaluate_live_a100_report(
         data,
         expect_sm=eff_expect_sm,
@@ -3344,6 +3538,7 @@ def _cmd_verify_live(a, cimp_mod=None, profile: str = "default") -> int:
         expect_gib=eff_expect_gib,
         expect_patterns=0 if a.no_sweep else int(a.patterns),
         allow_unverified_sm=allow_unv,
+        allow_ecc_disabled=allow_ecc_off,
     )
     clean_checks = data.get("checks")
     if isinstance(clean_checks, dict):
@@ -3437,7 +3632,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--backup-dir", default="", help="directory containing stock backups + manifest.json")
     p.add_argument("--ifr-backup-dir", default="", help="working directory for InfoROM backup/patch/readback")
     p.add_argument("--snapshot", default="", help="cold snapshot JSON to verify backup manifest die-ID match")
-    p.add_argument("--enable-ecc", action="store_true", help="set EEN to request ECC enabled at next boot")
+    p.add_argument("--enable-ecc", action="store_true", help="set EEN to request ECC enabled at next boot (refuses if ECC fuses inactive)")
+    p.add_argument("--auto-ecc", action="store_true", help="derive EEN from live BAR0 ECC fuses (EEN=ON if active, EEN=OFF on non-ECC or (1,1)-locked dies)")
     p.add_argument("--allow-preboot-img", action="store_true", help="allow Pass-1 IMG-only sync on 0x20F1")
     p.add_argument("--dry-run", action="store_true", help="dry-run without writing VBIOS or InfoROM")
 
@@ -3449,7 +3645,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--bdf", default="", help="live target GPU PCI BDF (accepts 0x20C2 and 0x20B5)")
     p.add_argument("--backup-dir", default="", help="live persistent backup directory")
     p.add_argument("--nvflash", default="nvflash", help="path to Linux x86-64 nvflash binary")
-    p.add_argument("--enable-ecc", action="store_true", help="set EEN to request ECC enabled at next boot")
+    p.add_argument("--enable-ecc", action="store_true", help="set EEN to request ECC enabled at next boot (refuses if ECC fuses inactive)")
+    p.add_argument("--auto-ecc", action="store_true", help="live mode: derive EEN from live BAR0 ECC fuses (EEN=ON if active, EEN=OFF otherwise)")
     p.add_argument("--allow-preboot-img", action="store_true", help="allow Pass-1 IMG-only sync (EEN OFF) on 0x20F1 before A100 cold boot")
     p.add_argument("--target-did", default="", help="offline optional PCI device ID for IMG sync (e.g. 0x20b5)")
     p.add_argument("--preflight-only", action="store_true", help="live mode: verify hardware lock, driverless state, and BAR0 ECC/SW-IFF guards without calling nvflash")
@@ -3473,6 +3670,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--patterns", type=int, default=4, help="number of 32-bit patterns 1..4 (default 4)")
     p.add_argument("--expect-sm", type=int, default=0, help="exact SM count check (required on 0x20F1 when no unique 10 GB workspace record matches)")
     p.add_argument("--allow-unverified-sm", action="store_true", help="explicitly permit 0x20F1 verify-live without a matched 10 GB SM record or --expect-sm")
+    p.add_argument("--allow-ecc-disabled", action="store_true", help="explicitly permit verify-live on non-ECC A100 cards (ECC Current=Disabled)")
     p.add_argument("--require-gen4", action="store_true", help="fail if PCIe max gen != 4")
     p.add_argument("--no-sweep", action="store_true", help="skip CUDA HBM2e sweep (nvidia-smi + BAR1 + Xid checks only)")
     p.add_argument("--local", action="store_true", help="run directly on this host instead of SSHing to bench")

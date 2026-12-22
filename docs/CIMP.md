@@ -901,18 +901,18 @@ from a stock CMP 170HX 8 GB (`0x20C2`) to a native A100 80GB PCIe (`0x20B5`):
 - `cimp a100 backup --bdf <BDF> [--snapshot cold.json]`: local-host SPI `.rom` + `.ifr` backup with SHA-256 manifest.
 - `cimp a100 preflight --bdf <BDF> [--snapshot cold.json]`: verify 128 GiB 64-bit MMIO, ReBAR, driverless `0x0302`
   device class, ELF64 flasher, signed ROM, and die-ID-matched stock backups before flashing.
-- `cimp a100 stage7-flash --bdf <BDF> --enable-ecc`: atomic single-lock Stage 7 `[F]` flow holding `/run/lock/vfi-burn.lock`
+- `cimp a100 stage7-flash --bdf <BDF> [--auto-ecc | --enable-ecc]`: atomic single-lock Stage 7 `[F]` flow holding `/run/lock/vfi-burn.lock` (Stage 7 `[F]` uses `--auto-ecc` by default: enables `EEN=ON` when live BAR0 ECC fuses are active, and keeps `EEN=OFF` on `(1,1)` ECC-locked or non-ECC cards so A100 VBIOS still flashes cleanly without GSP Booter `0x57`; explicit `--enable-ecc` refuses without active ECC fuses; if `--auto-ecc` runs before a post-burn cold cycle latched `OPT_ECC_EN=1` or while on stock CMP subsystem, it safely patches `EEN=OFF` and prints the follow-up command to turn ECC on after cold-boot: `cimp a100 patch-inforom --bdf <BDF> --backup-dir <dir> --nvflash <nvflash> --enable-ecc`)
   continuously across runtime-PM / PCI memory-decode wake (`COMMAND=0x0002:0x0002`), InfoROM preflight, VBIOS flash
   (`--protectoff` + `nvflashk -6`), and live InfoROM patch + readback verification (live 10 GB `0x2082`/`0x20F1` runs require a full CiMP repo checkout with non-symlinked `tools/ten_gb`).
 - `cimp a100 flash-vbios --bdf <BDF> [--dry-run]`: re-run preflight + ROM verification under `/run/lock/vfi-burn.lock`,
   execute `--protectoff`, and flash the signed A100 VBIOS via `nvflashk -6`. When running standalone CLI steps instead of
   `stage7-flash`, run `cimp a100 patch-inforom --bdf <BDF> --enable-ecc --preflight-only` before `flash-vbios`.
-- `cimp a100 patch-inforom --bdf <BDF> --enable-ecc [--preflight-only]` (or offline `--input`/`--output`): pure-Python ROM
-  v1.2 InfoROM parser/patcher waking PCI BAR0 decode, verifying SW-IFF and OTP rows 6/7 ECC fuses, and synchronizing `IMG`
-  PCI device ID (`0x20C2 -> 0x20B5`) and `EEN`/`ECC` with full readback verification (live 10 GB `0x2082`/`0x20F1` runs require a full CiMP repo checkout with non-symlinked `tools/ten_gb`).
+- `cimp a100 patch-inforom --bdf <BDF> [--auto-ecc | --enable-ecc] [--preflight-only]` (or offline `--input`/`--output`): pure-Python ROM
+  v1.2 InfoROM parser/patcher waking PCI BAR0 decode, verifying SW-IFF and OTP rows 6/7 ECC fuses (refusing all-ones reads), and synchronizing `IMG`
+  PCI device ID (`0x20C2 -> 0x20B5`) and `EEN`/`ECC` with post-toggle EEN verification and full readback verification (if `--auto-ecc` chose `EEN=OFF` before a post-burn cold cycle latched `OPT_ECC_EN=1`, cold-boot and run `patch-inforom --bdf <BDF> --backup-dir <dir> --nvflash <nvflash> --enable-ecc`; live 10 GB `0x2082`/`0x20F1` runs require a full CiMP repo checkout with non-symlinked `tools/ten_gb`).
 - `cimp a100 oc-payload --payload <bin> [--spi-rom <rom>]`: inspect a `0x55AA` runtime OC payload against the signed SPI
   ROM and emit the `modprobe` snippet.
-- `cimp a100 verify-live [--bdf <BDF>] [--gib 75] [--patterns 4]`: verify a converted native A100 80GB PCIe under
+- `cimp a100 verify-live [--bdf <BDF>] [--gib 75] [--patterns 4] [--allow-ecc-disabled]`: verify a converted native A100 80GB/40GB/48GB PCIe under
   unmodified `nvidia-open` with `128 GiB` BAR1, PCIe Gen4, SM count, Xid checks, and a 300 GiB HBM2e ECC sweep (`--bdf`
   requires an exact PCI BDF `[DDDD:]BB:DD.F`; unrelated or non-BDF unreadable sibling lines are tolerated while any unreadable or
   warning line naming the target BDF fails, and auto-detect mode without `--bdf` refuses any unreadable row).
@@ -1093,7 +1093,7 @@ only a person at an interactive terminal can run burns, and `cimp hunt` never bu
 | `BURN <n>` | Exact uppercase | Stage 6 `[B]` / `[A]` / `[X]` or `cimp burn run` | Confirm starting the fuse burn of `<n>` records (where `<n>` is the record count printed on screen). |
 | `GO <row>` | Case-insensitive spacing (`go <row>` / `GO  <row>`) | Stage 6 `[B]` / `[X]` or `cimp burn run --step` | Confirm programming the single fuse row `<row>` printed on screen (the actual fuse row number, for example `GO 251`, not the 1-based list index; typos re-prompt, `STOP`/`ABORT` stops cleanly). |
 | `NO-STEP` | Exact unstripped uppercase | CLI `cimp burn run --no-step` (owner-only; TUI uses Stage 6 `[A]` `BURN ALL` instead) | Confirm skipping per-row `GO <row>` prompts so all remaining column writes and FF rows program back-to-back after `BURN <n>` (allowed for Green, Yellow, Red, and Combined plans; `--yes` stays forbidden for Yellow/Red). |
-| `TEMP DRIVER` | Exact unstripped uppercase | Stage 7 `[T]` TestMedia or Stage 2/7 `[M]` -> `[R]` RunMemtest on bench | Confirm cold-boot (`DSOV=1`, `EN_SW=0`) temporary `nvidia`/`nvidia-uvm` load on a `pci-stub` bench with automatic `pci-stub` restoration on exit. |
+| `TEMP DRIVER` | Exact unstripped uppercase | Stage 7 `[T]` TestMedia on bench | Confirm cold-boot (`DSOV=1`, `EN_SW=0`) temporary `nvidia`/`nvidia-uvm` load on a `pci-stub` bench with automatic `pci-stub` restoration on exit. |
 | `COMPLETE-PARTIAL` | Exact unstripped uppercase | CLI `cimp burn run --complete-partial` only (owner-only; never in TUI) | Confirm programming remaining 1 bits into a half-programmed fuse row (unproven on a card; requires locally verified `--partial-journal`). |
 | `CYCLE` | Exact uppercase | Stage 7 `[C]` or `cimp cycle` | Confirm a cold power-off and power-on via `cycle.sh` (`45s` post-burn `offwait` floor), verifying `boot_id` changed before clearing `armed_boot_id` in `bench-burnstate.json` while preserving `verify_required`, `suspect`, `replan_required`, and `media_functional_owed`. Refused when `partial_pending` is active. |
 | `FORCE CYCLE PARTIAL <card>` | Exact unstripped uppercase `FORCE CYCLE PARTIAL ` + card label | Stage 7 `[C]` or `cimp cycle` when `partial_pending` is active (owner-only; interactive TTY; `--yes` refused) | Explicit owner override to cold power-cycle while a half-taken / partial fuse row is pending (cold boot permanently applies the partial record); logs `force_cycle_partial` to `burnstate-journal.jsonl` and clears `partial_pending` only once `boot_id` changes. |

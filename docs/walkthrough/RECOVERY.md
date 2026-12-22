@@ -17,7 +17,9 @@ Contents: [Setup and preflight](#setup-and-preflight) | [Bench identity](#bench-
 [Console stages 1 to 5](#console-stages-1-to-5) | [The burner](#the-burner-stage-6-or-cimp-burn-run) |
 [Cold cycle](#cold-cycle) | [Cold verify](#cold-verify) | [Owed gates and stuck states](#owed-gates-and-stuck-states) |
 [Locks and second sessions](#locks-and-second-sessions) | [Command line and agents](#command-line-and-agents) |
-[Media sweep and the Yellow tier](#media-sweep-and-the-yellow-tier) | [Exit codes](#exit-codes) |
+[Media sweep and the Yellow tier](#media-sweep-and-the-yellow-tier) |
+[10 GB Software AIO and Diagnostics](#10-gb-software-aio-and-diagnostics) |
+[v2.2 Guards and Troubleshooting](#v22-guards-and-troubleshooting) | [Exit codes](#exit-codes) |
 [Backout](#backout)
 
 ## Setup and preflight
@@ -242,6 +244,38 @@ profile that points at this bench.
 | Sweep file refused for another card or snapshot | It is tied to a different die or snapshot | Make a new sweep file against the snapshot you loaded | S7 Step 7 |
 | Media tests fail after the burn | Engines not proven | Do **not** type `MEDIA OK`. Leave the record in place and get help | S7 Step 13 |
 
+## 10 GB Software AIO and Diagnostics
+
+10 GB safety state lives host-wide under operator-owned `0700` `/var/lib/cimp/` (`holds/`, `in_progress/`,
+`pending_verify/`, `journals/`, `recovery/`, `taint/`, `pass1_receipts/`, `manual_exclusions/`), independent of `HOME`
+and `--state-dir`. Never delete or hand-edit files under `/var/lib/cimp/`. Full details: [`docs/TEN_GB.md`](../TEN_GB.md).
+
+| You see | What it means | What to do | See |
+|---|---|---|---|
+| `DO NOT COLD-BOOT` on `[C]` or `./cimp cycle`, or `ECID hold` / `burn-in-progress` marker active | A 10 GB RIR or OTP burn hit a readback mismatch, stray write, or interrupted mid-write | **Stop.** Do not cycle on your own. Inspect `/var/lib/cimp/journals/` and `./cimp 10g clear-hold --ecid <ECID>`. Only after the owner reviews the journal, run `./cimp 10g clear-hold --ecid <ECID> --reason "<why>" --yes-clear-hold` (typing `CLEAR HOLD <ECID>`). | S10 Part 2, TEN_GB |
+| `unexpected` / `garbled` row refusal during `cimp 10g plan` or `burn` | An interrupted burn left a non-prefix row state compared against `/var/lib/cimp/recovery/` | Inspect the journal and dump. Clean ordered prefixes re-plan automatically; garbled rows stay refused unless the owner explicitly runs `./cimp 10g plan --ecid <ECID> --acknowledge-partial-recovery --recovery-reason "<why>"` (typing `RECOVER <ECID>`). | S10 Part 2, TEN_GB |
+| Conflicting host-global vs workspace `pending_verify` gate on `verify-cold` | Two different `--state-dir` workspaces hold pending verification gates | Verify the host-global gate in its owning workspace **first** using the exact flag order printed (`--state-dir` BEFORE `verify-cold`): `./cimp 10g --state-dir <STATE_DIR> verify-cold --bdf <BDF> --plan <PLAN_JSON>`, then verify the workspace gate in its own workspace. | TEN_GB |
+| `Pass-2 column burns refused` (no host-global Pass-1 receipt, or wrong `subsys` / `GFW`) | Either Pass 1 was not cold-verified on this host (`machine_id`-bound), or the card is not yet booted on signed HPE A100 VBIOS (`subsys=0x145F`, `GFW=0x000003FF`) | Cold-verify Pass 1 on this host, flash signed `92.00.90.00.08` + InfoROM `EEN OFF`, cold-cycle onto A100 VBIOS, then run `--pass 2`. If you moved the card to a new host or reinstalled the OS, copy `--state-dir` (or re-enter exclusions via `tpc-matrix`) and run a fresh `cimp 10g intake`; note that Pass-2 column burns are refused by design on a new host unless a matching host-global Pass-1 receipt exists on the current host. | TEN_GB |
+| `mixed-direction` fuse plan refused | The requested plan tries to both enable and disable GPCs or FBPs in a single burn | Split into two boots: run `--disable-only`, burn, cold-cycle and `verify-cold`, then run `--pass 1` on the next boot so every interrupted prefix stays bootable. | TEN_GB |
+| `cimp 10g intake` or `burn` refused due to volatile probe taint or live `EN_SW_OVERRIDE` / `IFF_SW_FUSING` | A `probe48g` run touched volatile registers on this boot | Perform a full cold power cycle so volatile overrides clear, then re-run `intake`. | TEN_GB |
+| `a100 flash` or `a100 inforom` refused on a multi-GPU host | Multiple GA100s are seated and no verified adapter index was passed | Check `nvflashk --list`, confirm the adapter index matching your target BDF, and pass `--allow-multi-card --index <N>` for `a100 flash` (or `--index <N>` for `a100 inforom`). | TEN_GB |
+| `nvflashk` fails with PCIe BAR / bridge error on a 10 GB card | Upstream PCIe bridge needs `MEM32`/`PREF64` check or Gen1 `LnkCtl2` clamp | Run `./cimp 10g a100 bridge --bdf <BDF> --repair --yes` (Stage 5 `[W]`, type `REPAIR`), flash, then `./cimp 10g a100 bridge --bdf <BDF> --restore-lnkctl2 --yes` (Stage 5 `[L]`, type `RESTORE`). | TEN_GB |
+| Remote 10 GB SSH bench fails looking for `/opt/vfi/venv/bin/python` or non-root `sudo` | 10 GB benches do not require an 8 GB `/opt/vfi/venv`; CiMP never guesses another Python | Set `./cimp config --set bench_py=/usr/bin/python3` (and grant passwordless `sudo -n` if `bench_user` is not `root`). | TEN_GB |
+| `cimp diag qualify` fails idle power on a freshly stressed warm GPU | Fixed per-model power limits do not apply thermal inflation | Pass `--idle-settle 600` on CLI (or set `diag_idle_settle_s` in your profile for the `./cimp start` TUIs) so CiMP waits for the card to cool below 50 C before measuring idle power. | TEN_GB |
+| `cimp diag qualify` fails PCIe link generation on a Gen1/Gen2 riser bench | Default minimum link target is Gen3 x4 | Pass `--min-pcie-gen 1` / `--min-pcie-width 1` on CLI (or set `diag_min_pcie_gen` / `diag_min_pcie_width` in your profile for the `./cimp start` TUIs). | TEN_GB |
+| `cimp diag sm-check --all` or `qualify` refuses numeric `CUDA_VISIBLE_DEVICES` | Numeric CUDA indices can disagree with `nvidia-smi` bus order | Set `CUDA_DEVICE_ORDER=PCI_BUS_ID` or pass explicit GPU UUIDs in `CUDA_VISIBLE_DEVICES`, or target one card directly with `--bdf <BDF>`. | TEN_GB |
+
+## v2.2 Guards and Troubleshooting
+
+| You see | What it means | What to do | See |
+|---|---|---|---|
+| Stage 1 `[R]`/`[E]` or `bootrun.sh` refuses snapshot/hunt with `RECONFIG_OVERRIDE` dirty or `/run/cimp-temp-driver-tainted.boot_id` | A `--temp-driver` memory (`cimp mem run`) or media (`cimp media test`) check loaded `nvidia.ko` on this boot, leaving GA100 `RECONFIG_OVERRIDE` dirty | Press `[7]` then `[C]` (`CYCLE`) to cold-boot the bench cleanly before taking another cold snapshot or starting a hunt. Any tainted capture is quarantined as `.dirty-post-driver`. | S10 Part 1, KI |
+| `bench_mac` / `wol_mac` refused as cloned or locally administered, or `permaddr` mismatch | The bench NIC has a software-cloned MAC or uses a locally administered BMC USB / virtual MAC | Remove the software MAC override on at least one physical NIC, or configure the permanent hardware MAC (`ethtool -P <if>` / onboard port) in `bench_mac`. | S6 Step 2 |
+| `cimp start` fails with unknown `TERM` or non-interactive SSH terminal | The terminal type is unsupported by curses or stdin is not a TTY | Run with `TERM=xterm-256color ./cimp start`, or pass `--summary` (`./cimp start --mode 10g --summary`) for a non-interactive read-only status summary. | TEN_GB |
+| `HOST GUARD` trips briefly at boot on a bench with NVIDIA Container Toolkit | `nvidia-cdi-refresh.service` transiently loads `nvidia.ko` during boot | Add a glitch boot marker (e.g. `cmp_glitch_bench`) to GRUB and create `/etc/systemd/system/nvidia-cdi-refresh.service.d/glitch.conf` with `ConditionKernelCommandLine=!cmp_glitch_bench`, then `systemctl daemon-reload`. | GUIDE 1.5 |
+| `cimp pico setup-host` fails on Ubuntu 24.04 with `No module named setuptools` | Older build ran `--no-build-isolation` before installing build prerequisites | Update CiMP (`./cimp update`): v2.2 installs `setuptools` and `wheel` into `/opt/vfi/venv` automatically. | PICO_FLASH |
+| `OTP ECC fuse not active` or `die is ECC-locked` when flashing A100 VBIOS on a non-ECC 8 GB card | Explicit `--enable-ecc` (or an older Stage 7 `[F]` build) refuses enabling InfoROM `EEN` without hardware ECC fuses | Update CiMP (`./cimp update`): Stage 7 `[F]` runs `--auto-ecc` (keeps `EEN=OFF` on `(1,1)`-locked or non-ECC cards while flashing A100 VBIOS + syncing `IMG`), and Stage 7 `[T]`/`[D]` automatically apply `--allow-ecc-disabled` on non-ECC cards. If `--auto-ecc` ran before a post-burn cold cycle latched `OPT_ECC_EN=1`, cold-boot and run `cimp a100 patch-inforom --bdf <BDF> --backup-dir <dir> --nvflash <nvflash> --enable-ecc`. From CLI on non-ECC cards, omit `--enable-ecc` (or pass `--auto-ecc`), and pass `--allow-ecc-disabled` to `cimp a100 verify-live` / `cimp media test` / `cimp diag qualify`. | S10 Part 1 |
+
 ## Exit codes
 
 | Command | Code | Meaning | Next |
@@ -286,11 +320,11 @@ profile that points at this bench.
 
 ### What cannot be undone
 
-- **Burned fuse rows.** A row you said `GO` to stays burned forever, whatever CiMP, the profile or the state files say.
+- **Burned fuse rows (8 GB and 10 GB).** Every confirmed RIR, FF, or column OTP write is permanent, whatever CiMP, the profile, or the state files say.
 - **A half-written row after a cold boot.** The cold boot makes the partial record permanent.
 - **A retired snapshot or plan.** After `ABANDON` it stays retired forever; that is on purpose, because the card's rows
   changed.
-- **Journal entries.** The journals are append-only records of who did what and when. Never edit or truncate them.
+- **Journal entries and `/var/lib/cimp/` safety records.** Never edit, truncate, or delete burnstate files, `/var/lib/cimp/*`, or append-only journals to bypass a gate.
 
 ### Going back to a previous CiMP release safely
 

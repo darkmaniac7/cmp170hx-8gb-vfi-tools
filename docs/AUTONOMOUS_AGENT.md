@@ -5,8 +5,8 @@ host and a shell on it; the agent runs the tests itself, one boot per run, and w
 scripts in `tools/runner/` are the ones it drives. This page mirrors the
 [section on cmp.wiki](https://cmp.wiki/wiki/Voltage-glitch_unlock:_lab_method_on_a_Pico_2_W#Running_the_bench_autonomously_with_an_LLM_agent)
 and maps each step to the code here. `tools/planner/hunt.py` can also run the plan, run, ingest loop by itself
-(section "The hunter loop" below), and `tools/hunter/goldilocks_hunt.py` drives the strategy that finished cards G
-and H (section "The goldilocks hunter").
+(section "The hunter loop" below), `tools/hunter/goldilocks_hunt.py` drives the phased strategy (`--mode strategy`),
+and `tools/hunter/trough_hunter.py` drives v2.2's analytical VRM trough hunter (`--mode trough`).
 
 ## What the agent controls
 
@@ -104,19 +104,58 @@ pico-ga100vfi: no `g`, `r`/`j` or FLR while GFW is `0x01`; `run` refuses such a 
 `--owner-ok-shoot-through`), before `--on-poison continue`, before a floor below the plan's default, and before
 anything physical.
 
-## CiMP for agents (`cimp`)
+## Analytical trough hunter (`tools/hunter/trough_hunter.py`, `--mode trough`)
+
+In CiMP v2.2, Stage 4 Mode `1` (`Adaptive Turbo`) and `goldilocks_hunt.py --mode trough` replace slow static ladders
+with an analytical VRM trough search:
+
+- **Warm-up & calibration:** Starts with a shallow warm-up dwell (`--warmup`, skipping cold-boot cycles via
+  `NOCYCLE=auto` whenever the bench is clean and idle) and calibrates the card's real undershoot offset (`d_card`) in
+  2 shots when the debug firmware and NVVDD ADC trace lead are present, or walks the untraced slow-edge ladder
+  (`SLOW_UNTRACED_VIDS`: `394..338 mV`; note that `344 mV` is the deepest step at default `--min-v 338` due to 6.25 mV
+  VID rounding, while `338 mV` is reachable when `--min-v <= 337` is explicitly passed) across `SLOW_EDGE_TDS`
+  (`60, 58, 62, 56, 53, 64, 66`).
+- **Overlap escalation & compact probes:** Escalates cleanly into `push3` `overlap_sweep` on `slow_cliff` signals
+  (`2x` CRC `0x77` or `3x` `stall_01`), capped at `24` cold shots (`36` when hot signals are active) per pass before
+  yielding to `fast_fallback` and compact non-overlapping `slow_short` / `slow_mid` probes (`356..344 mV`).
+- **Closed-window floor feedback:** If Stage 5/6 reports a non-goldilocks closed window (`rc=4`), `--v-closed` feeds
+  that soft floor back into the hunter state so subsequent passes prune shallow dead cells automatically.
+- **Stop rules stay identical:** `trough` mode always runs under `NO_ON_HOLD=1` and stops immediately on any hold,
+  unexpected poison, controller-off latch, or unknown outcome.
+
+## CiMP for agents (`cimp`, 8 GB & 10 GB)
 
 `./cimp config --yes --set KEY=VALUE ...` configures a bench without questions (or `CIMP_*` variables, no file at
 all), `./cimp config --json` reads the settings back with secrets masked, `./cimp config --test` checks the
-environment read-only (exit 1 on a failure), and `./cimp watch --log` gives one line per change of phase,
-temperature, fan cue or shot outcome. `./cimp hunt ...` is the goldilocks hunter with the profile's settings.
-`docs/CIMP.md` has the details. The stop rules below do not change.
+environment read-only (exit 1 on a failure), `./cimp watch --log` gives one line per change of phase, temperature, fan
+cue or shot outcome, and `./cimp observe --json` prints a read-only JSON snapshot of pipeline stage, hunt metrics,
+Media/ECC, and HBM IFTTT status. `./cimp telemetry` is opt-in and OFF by default (`DO_NOT_TRACK=1` and
+`CIMP_TELEMETRY=0` disable it everywhere); never enable telemetry or send payloads without owner approval. `./cimp
+hunt ...` runs the goldilocks / trough hunter with the profile's settings (`docs/CIMP.md`).
+
+### 10 GB Software AIO (`cimp 10g`) and Diagnostics (`cimp diag`) boundaries
+
+- **Allowed read-only / inspection commands:** `./cimp 10g intake --bdf <BDF>` (driverless), `./cimp 10g plan ...`
+  (builds and checks plans only; never burns), `./cimp 10g clear-hold --ecid <ECID>` (status inspection without
+  `--yes-clear-hold`), `./cimp 10g a100 preflight`, `./cimp a100 blackbox`, `./cimp diag blackbox`, and `./cimp start
+  --mode 10g --summary`.
+- **Ask the owner before active GPU stress:** `./cimp diag qualify`, `sm-check`, `vram-stress`, and `pramin` stress or
+  probe live hardware. Always pin a single target with `--bdf` or UUID-based `CUDA_VISIBLE_DEVICES` and never stress a
+  production GPU without owner approval.
+- **Strictly human-only (agents must NEVER execute or script):**
+  - `cimp 10g rir open-plm --execute`, `cimp 10g rir burn --yes-burn`, `cimp 10g burn --yes-burn`, `cimp 10g a100
+    flash --execute`, `cimp 10g a100 inforom --execute`, `cimp 10g clear-hold --yes-clear-hold`,
+    `--acknowledge-partial-recovery`, and `--non-interactive-confirm` (simulator-only).
+  - `cimp burn run` (including `--no-step` / BurnAll for any tier), `cimp burn arm-check`, `cimp a100 flash-vbios`,
+    `cimp a100 patch-inforom`, and post-burn `cimp cycle`.
 
 ## What stays with people
 
 - Physical work: swapping cards, placing and checking the probes, the fan.
-- Any burn approval, given per card for that card's reviewed plan, and the sense, window check and burn themselves.
-- Turning on shoot-through stalls, or going on after a poison without stopping.
+- Every burn, flash, InfoROM, and RIR approval, and typing every interactive confirmation word (`BURN`, `GO`, `BURN
+  ALL`, `NO-STEP`, `CYCLE`, `FLASH VBIOS`, `BURN RIR`, `BURN 10G`, `FLASH A100-40G`, `INFOROM`, `CLEAR HOLD`,
+  `RECOVER`, `ABANDON`, `SUSPECT`, `MEDIA OK`).
+- Turning on shoot-through stalls, going on after a poison without stopping, or enabling telemetry submission.
 - The agent asks before anything that cannot be undone.
 
 ## What this buys
@@ -134,8 +173,14 @@ settings can be compared on equal terms.
   (`--trace`) and hit in two or three shots per card, aiming by the measured trough. Either way, clip it on with the
   bench off, away from the I2C header: it knocked the harness loose more than once, and a loose harness reads as a
   dead regulator ("I2C ERR -2", or "bus low").
+- **Post-driver `RECONFIG_OVERRIDE` cold-cycle guard:** Any `--temp-driver` memory or media test leaves GA100
+  `RECONFIG_OVERRIDE` dirty and stamps `/run/cimp-temp-driver-tainted.boot_id`. Always cold-cycle before taking another
+  cold snapshot or starting a hunt (`bootrun.sh` and Stage 1 `[R]`/`[E]` enforce this automatically).
+- **Never delete or redirect safety state:** Never remove or edit `bench-burnstate.json`, `bench-state/*`, or
+  `/var/lib/cimp/*`, and never change `CIMP_CONFIG`, `CIMP_BENCH_STATE_DIR`, or `--state-dir` to bypass a pending gate.
 - Check that every shot really ran (`pwd=1`, `e1=0xc2fa`).
-- Burns only from a verified goldilocks state, and only with the owner's explicit approval.
+- Burns only from a verified goldilocks state (8 GB) or verified software RIR DSOV=0 cold boot (10 GB), and only by
+  the human operator on an interactive TTY.
 
 ## Suggestions for the agent's instructions
 

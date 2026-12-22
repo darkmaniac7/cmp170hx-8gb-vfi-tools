@@ -55,8 +55,10 @@ Contents:
 
 ### 1.1 Is your card a candidate
 
-- **The device ID must be `10de:20c2`** (`lspci -nn`). The 10 GB card is `10de:2082` and opens with an RIR burn and no
-  glitch ([RIR fuse burn](https://cmp.wiki/wiki/RIR_fuse_burn)); nothing in this guide applies to it.
+- **The device ID for this guide is `10de:20c2` (8 GB)** (`lspci -nn`). Have a **10 GB CMP 170HX (`10de:2082`)**?
+  It unlocks in software via RIR with **no Pico or probes required**: jump straight to [`docs/TEN_GB.md`](TEN_GB.md)
+  and run `./cimp start` (which auto-detects `0x2082` and opens the 6-stage 10 GB Software AIO TUI; background on
+  [RIR fuse burn](https://cmp.wiki/wiki/RIR_fuse_burn)).
 - **Read the floorsweep first.** On a cold boot with no driver bound, `tools/vfi_snap.py` (BAR0 reads only) prints
   the GPC and FBP disable and defective masks, `SM now` and the SM `ceiling`, and the PCIe option words.
   [gpcprobe](https://cmp.wiki/wiki/Gpcprobe) (@matstatman) reads the same fuses with the driver bound, and
@@ -189,6 +191,16 @@ any config read (section 2.5); do not add your own config reads between shots.
 
 ### 1.6 Firmware and host package
 
+The fastest way to flash a fresh Pico 2 and build `/opt/vfi/venv` on the bench is CiMP's built-in helper
+([`docs/PICO_FLASH.md`](PICO_FLASH.md)):
+
+```sh
+./cimp pico flash --board pico2_w --local   # flashes verified prebuilt lab-psr1-push3 UF2
+./cimp pico setup-host                      # creates /opt/vfi/venv with patched ga100vfi + setuptools/wheel
+```
+
+To build firmware and the host package manually from source:
+
 ```sh
 git clone https://github.com/dalzyu/pico-ga100vfi && cd pico-ga100vfi
 git checkout e1ebd97                       # the base the patches were made against
@@ -199,7 +211,7 @@ python3 -m venv ~/vfi-venv && ~/vfi-venv/bin/pip install ./host
 
 - The lab built with pico-sdk 2.3.1 and the Arm GNU toolchain 14.2, with no warnings. One member's UF2 flashed but
   never showed a serial device: the cause was the SDK. Upstream's prebuilt images do not carry these patches.
-- With all twelve patches the `v` status line shows `fw=lab-psr1-push3` (`-debug` on the debug build, which the
+- With all thirteen patches the `v` status line shows `fw=lab-psr1-push3` (`-debug` on the debug build, which the
   NVVDD trace needs). push3 is the current firmware: a PMBus write may run across the reset release
   ([`PUSH3.md`](PUSH3.md)). The patches, one by one: [`firmware/README.md`](../firmware/README.md).
 - **The BOOTSEL trap.** `picotool load -f` did not get a running board into the bootloader on the lab's bench. Hold
@@ -687,7 +699,11 @@ Traps:
 ### 4.5 Burn-in
 
 Test one card at a time, with a stop rule and a watcher, before you trust it with work
-([Testing and burn-in](https://cmp.wiki/wiki/Testing_and_burn-in)):
+([Testing and burn-in](https://cmp.wiki/wiki/Testing_and_burn-in)). CiMP bundles automated post-unlock qualification
+via **`./cimp diag qualify --bdf <BDF>`** (also Stage 7 `[D]`: UUID-pinned `sm_health_check` IMC/SMEM/FP64/BF16 WMMA,
+`vram_stress` + Copy Engine, per-model idle power leakage with `--idle-settle`, PCIe AER, DRAM/SRAM ECC + Row Remapper,
+and per-BDF `dmesg` Xids), **`./cimp media test`** (Stage 7 `[T]`: 5x NVDEC, NVJPG, OFA, and ECC bandwidth), and
+**`./cimp mem run`** (Stage 2/7 `[M]`: SHA-256-pinned `memtest_vulkan` v0.5.0 + IFTTT). Manual checklist:
 
 1. **Identity:** `lspci`, `nvidia-smi`, 0 Xid since boot, the memory size you expect.
 2. **Memory, quick:** memtest_vulkan, the 5-minute test, right after a cold boot.
@@ -758,17 +774,20 @@ cap (for example `nvidia-smi -pl 180`) during tests is common practice.
 
 In this repository:
 
-- [`README.md`](../README.md): the front page, CiMP both ways, setup, safety behaviour, status.
+- [`README.md`](../README.md): the front page, 8 GB vs 10 GB card selector, CiMP both ways, setup, safety behaviour, status.
+- [`walkthrough/QUICKSTART.md`](walkthrough/QUICKSTART.md) and [`walkthrough/WALKTHROUGH.md`](walkthrough/WALKTHROUGH.md): 2-track 1-page quick start and 10-chapter illustrated CiMP walkthrough.
+- [`TEN_GB.md`](TEN_GB.md): 10 GB CMP 170HX (`10de:2082`) 6-stage Software AIO TUI (no Pico) and `./cimp diag` qualification for both 8 GB and 10 GB cards.
+- [`HBM_BAD_BLOCKS.md`](HBM_BAD_BLOCKS.md) and [`PICO_FLASH.md`](PICO_FLASH.md): HBM2e topology, pinned `memtest_vulkan` + Hardware Row Remapper triage, and RP2350 Pico 2 firmware flashing.
 - [`AGENTS.md`](../AGENTS.md): the rules for an agent that runs the bench, the loop, exit codes, holds.
 - [`SWEET_SPOT.md`](SWEET_SPOT.md): the search order with cards G, H and C as worked examples.
 - [`OVERLAP_EDGE.md`](OVERLAP_EDGE.md) and [`PUSH3.md`](PUSH3.md): the push3 overlap shot that finished card E, and
   how to flash push3.
-- [`CIMP.md`](CIMP.md): every `cimp` command, setting and the watch panel.
+- [`CIMP.md`](CIMP.md): every `cimp` command, setting, Single-Pane Observer v2, and the watch panel.
 - [`RUNNER.md`](RUNNER.md): the per-boot runner and the launchers by hand.
-- [`AUTONOMOUS_AGENT.md`](AUTONOMOUS_AGENT.md): what an agent controls and what stays with people.
+- [`AUTONOMOUS_AGENT.md`](AUTONOMOUS_AGENT.md): what an agent controls, `trough_hunter`, 10 GB boundaries, and what stays with people.
 - [`ALLSPARK.md`](ALLSPARK.md): Community-compiled CMP 170HX to A100 conversion guide (2026-11-18 to 2026-12-14, with thanks to everyone involved: RIR and glitch gates, BAR0 fuse-write mechanics, ordered FF and column burns, A100 VBIOS cross-flash, ECC, MIG, vGPU, SR-IOV and recovery).
 - [`METHOD.md`](METHOD.md) and [`MEASUREMENTS.md`](MEASUREMENTS.md): the push2 nights and what the bench measured.
-- [`firmware/README.md`](../firmware/README.md): the twelve patches.
+- [`firmware/README.md`](../firmware/README.md): the thirteen patches.
 - [`tools/planner/README.md`](../tools/planner/README.md): the shot ledger and the next-shot planner.
 - [`tools/pcie/README.md`](../tools/pcie/README.md): Gen3 and Gen4 at every boot.
 - [`driver/README.md`](../driver/README.md): the 80 GB geometry patch.

@@ -2623,6 +2623,7 @@ def qualify_fleet(
         "idle_settle_waited_s": idle_settle_waited_s,
         "min_pcie_gen": int(min_pcie_gen),
         "min_pcie_width": int(min_pcie_width),
+        "allow_ecc_disabled": bool(allow_ecc_disabled),
         "total_cards": len(reports),
         "passed_cards": sum(1 for r in reports if r["passed"]),
         "failed_cards": sum(1 for r in reports if not r["passed"]),
