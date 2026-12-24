@@ -52,7 +52,7 @@ adapted from `matstatman/gpcprobe` (see `tools/diag/gpcprobe/README.md`).
 ## 10 GB CMP 170HX (`0x2082`) Software AIO (`cimp 10g`)
 
 Workspace intakes, plans, backups, and `0600` fsynced journals live under `${XDG_CONFIG_HOME:-~/.config}/cimp/ten-gb` (override with `--state-dir` or `CIMP_CONFIG_DIR`).
-Host-global safety state lives under operator-owned `0700` `/var/lib/cimp/` (holds in `holds/`, burn-in-progress crash markers in `in_progress/`, pending cold-verify gates in `pending_verify/`, crash-resilient mirrored journals in `journals/`, pre-burn recovery baselines in `recovery/`, volatile probe taint in `taint/`, Pass-1 cold-verify receipts in `pass1_receipts/`, and saved manual exclusions plus authorized `--ignore-saved-exclusions` plan bindings in `manual_exclusions/`), independent of `HOME`, `--state-dir`, and environment variables, opened with `O_NOFOLLOW` and failing closed on empty, corrupt, or unreadable files.
+Host-global safety state lives under operator-owned `0700` `/var/lib/cimp/` (holds in `holds/`, burn-in-progress crash markers in `in_progress/`, pending cold-verify gates in `pending_verify/`, crash-resilient mirrored journals in `journals/`, pre-burn recovery baselines in `recovery/`, volatile probe taint in `taint/`, Pass-1 cold-verify receipts in `pass1_receipts/`, VBIOS flash boot markers in `vbios_flash/`, and saved manual exclusions plus authorized `--ignore-saved-exclusions` plan bindings in `manual_exclusions/`), independent of `HOME`, `--state-dir`, and environment variables, opened with `O_NOFOLLOW` and failing closed on empty, corrupt, or unreadable files.
 Hardware locks share `/run/lock/vfi-burn.lock` with CiMP's 8 GB core and InfoROM path across the entire span of intake, RIR open-plm/burn, FF/column burn, VBIOS flash, and InfoROM provisioning (opened with `O_NOFOLLOW`, ownership verification, and no production environment overrides).
 CiMP's 8 GB VFI frozen core (`tools/burn/*`, `tools/fuseplan/*`) is untouched.
 
@@ -76,7 +76,10 @@ CiMP's 8 GB VFI frozen core (`tools/burn/*`, `tools/fuseplan/*`) is untouched.
    Uses the lab-proven `ga100_rir.c` direct write (`FUSEADDR == 0`, requiring blank RIR row 0 `0x00000000`
    for `0x00950015`; non-zero RIR rows are refused until proven on hardware), holds `/run/lock/vfi-burn.lock`
    across both `open-plm` and `burn`, records a host-global burn-in-progress marker before writing, and engages
-   a host-global ECID hold on any readback error or stray write. Dry-run never loads `gpu_unlock.ko`. Perform a full cold power cycle so `DSOV=0` latches.
+   a host-global ECID hold on any readback error or stray write. Dry-run never loads `gpu_unlock.ko`. Perform a full S5/AC cold power cycle so `DSOV=0` latches, then run a fresh intake to clear the RIR gate and refresh the saved snapshot:
+   ```sh
+   ./cimp 10g intake --bdf 0000:01:00.0
+   ```
 
 3. **Optional volatile diagnostic stack probe (zero OTP writes, diagnostic only):**
    ```sh
@@ -102,17 +105,22 @@ CiMP's 8 GB VFI frozen core (`tools/burn/*`, `tools/fuseplan/*`) is untouched.
      ./cimp 10g verify-cold --bdf 0000:01:00.0 --plan <plan.json>
      ```
      Passing cold verification records a host-global Pass-1 cold-verify receipt in `/var/lib/cimp/pass1_receipts/`.
-   - **Flash HPE A100-PCIE-40GB VBIOS (`92.00.90.00.08`) + InfoROM IMG (`EEN OFF`):**
+   - **Flash HPE A100-PCIE-40GB VBIOS (`92.00.90.00.08`), cold-cycle, fresh intake, then InfoROM IMG (`EEN OFF`):**
      ```sh
      ./cimp 10g a100 preflight --bdf 0000:01:00.0 --rom 92.00.90.00.08.rom
      ./cimp 10g a100 bridge --bdf 0000:01:00.0 --repair --yes
      ./cimp 10g a100 flash --bdf 0000:01:00.0 --rom 92.00.90.00.08.rom --execute
      ./cimp 10g a100 bridge --bdf 0000:01:00.0 --restore-lnkctl2 --yes
+     # Full S5/AC cold power cycle onto signed A100 VBIOS (subsys=0x145F, GFW=0x3FF), then:
+     ./cimp 10g intake --bdf 0000:01:00.0
      ./cimp 10g a100 inforom --bdf 0000:01:00.0 --match-img-ids --no-ecc --execute
      ```
      `a100 flash` backs up stock VBIOS via BAR0 `NV_PROM` (zero Falcon touch), resolves and verifies the `nvflashk --list`
      adapter index by normalized BDF (failing closed on missing/duplicate BDFs, missing device IDs, or `--index` mismatch),
-     and executes single-op `nvflashk -6` interactively. Cold-cycle onto the A100 VBIOS (`subsys=0x145F`, `GFW=0x3FF`).
+     executes single-op `nvflashk -6` interactively, and records the flash boot ID in `/var/lib/cimp/vbios_flash/`.
+     Cold-cycle onto the A100 VBIOS (`subsys=0x145F`, `GFW=0x3FF`) before running `a100 inforom --execute` (same-boot InfoROM
+     writes after `a100 flash` are refused) and run a fresh `cimp 10g intake --bdf 0000:01:00.0` so Pass 2 planning sees the
+     booted A100 subsystem and `GFW_BOOT`.
    - **Pass 2 (guarded single-bit column fuses + InfoROM EEN ON):**
      ```sh
      ./cimp 10g plan --ecid <ECID> --pass 2
@@ -124,12 +132,15 @@ CiMP's 8 GB VFI frozen core (`tools/burn/*`, `tools/fuseplan/*`) is untouched.
      and `fp64`) are Pass-2 only and require live `DEVIDA == 0x20F1`, live PCI subsystem `0x145F`, exact live
      `GFW_BOOT == 0x000003FF`, and a verified host-global Pass-1 cold-verify receipt bound to the real Pass-1 burn journal
      from an earlier boot. `(1,1)` ECC-locked dies (`r6 b29 OR r7 b29`) automatically skip `ecc` and `row_remap`.
-     After one cold cycle and `verify-cold`, enable InfoROM EEN only when OTP rows `6`/`7` bit 28 and live `OPT_ECC_EN` confirm ECC:
+     After one cold cycle and `verify-cold`, enable InfoROM EEN only when OTP rows `6`/`7` bit 28 and live `OPT_ECC_EN` confirm ECC (skip on `(1,1)` ECC-locked dies), then cold-cycle before booting `nvidia-open` for qualification:
      ```sh
+     ./cimp 10g verify-cold --bdf 0000:01:00.0 --plan <pass2_plan.json>
      ./cimp 10g a100 inforom --bdf 0000:01:00.0 --execute
      ```
-     `a100 inforom` holds `/run/lock/vfi-burn.lock` across its full span, checks host-global holds, taint, and live SW-IFF,
-     derives EEN strictly from OTP rows `6`/`7` bit 28 plus live `OPT_ECC_EN == 1`, and refuses EEN ON whenever either `r6/r7` bit 29
+     `a100 inforom` holds `/run/lock/vfi-burn.lock` across its full span, checks host-global holds, taint, live SW-IFF, and
+     same-boot `vbios_flash` markers, derives EEN strictly from OTP rows `6`/`7` bit 28 plus live `OPT_ECC_EN == 1` (`--no-ecc`
+     keeps EEN off during Pass-1 IMG sync and refuses if EEN is already on; turning active ECC off requires explicit `--disable-ecc`
+     with typed `DISABLE ECC <BDF>` confirmation), and refuses EEN ON whenever either `r6/r7` bit 29
      is set, `GFW != 0x000003FF`, or the card is still running stock CMP subsystem `0x1557` (while preserving the proven
      single-session Stage 7 `[F]` flow on 8 GB `0x20B5` cards).
 
@@ -156,8 +167,9 @@ CiMP's 8 GB VFI frozen core (`tools/burn/*`, `tools/fuseplan/*`) is untouched.
      `--disable-only --fbp-mask 0x600`) write parent disables before child blocks and persist explicit GPC/TPC exclusions;
      mixed-direction plans that both enable and disable GPCs or FBPs in one pass are refused so every interrupted prefix
      remains bootable (split into `--disable-only`, burn, cold verify, then `--pass 1` on the next boot).
-   - External binaries (`nvflash`, `nvflashk-k4`, VBIOS ROMs, `gpu-unlock` packages) are discovered from
-     `~/.config/cimp/a100-kit`, `~/.config/cimp/ten-gb/`, or `PATH` and are never bundled in the repository.
+   - External binaries (`nvflash`, `nvflashk-k4`, `gpu-unlock` packages) and validated A100-PCIE-40GB (`0x20F1`) VBIOS ROMs
+     are auto-discovered from `~/.config/cimp/a100-kit`, `~/.config/cimp/ten-gb/` (and `bin/`/`roms/`), or `PATH` and are never bundled in the repository.
+   - Stage 6 `[U]` automatically passes `--allow-ecc-disabled` (with an on-screen notice) when verified 512-row intake fuses confirm a `(1,1)` ECC-locked die, while keeping strict ECC enforcement on ECC-capable cards (`remapped_rows` `[N/A]` is only relaxed when ECC is both disabled and explicitly allowed).
 
 ### Remote 10 GB bench setup (SSH from a controller)
 
@@ -180,7 +192,7 @@ When running `./cimp start` from a separate controller host against a remote 10 
 
 CiMP stores 10 GB safety state under `/var/lib/cimp/` (mode `0700`, owned by the operator UID):
 
-- `pending_verify/`, `holds/`, `journals/`, `recovery/`, `taint/`, `pass1_receipts/`, and `manual_exclusions/`.
+- `pending_verify/`, `holds/`, `journals/`, `recovery/`, `taint/`, `pass1_receipts/`, `vbios_flash/`, and `manual_exclusions/`.
 - Every exclusion update (`--disable-only` cold verification, `cimp 10g tpc-matrix`, and `cimp diag qualify --remediate`) persists to both the workspace `card.json` and `/var/lib/cimp/manual_exclusions/<ecid>.json`. Removing an exclusion in `tpc-matrix` records an explicit tombstone; verifying a shader re-enable plan built with `--ignore-saved-exclusions` prunes (and prints) only those saved exclusions that were disabled in the gate's pre-burn rows and became enabled by that verified burn (never on gate-None re-verify, and never touching unburned exclusions).
 - Planning is refused while any cold-boot verification gate is pending for the card. Burning refuses stale plans that omit current saved exclusions; `--ignore-saved-exclusions` plans are bound by plan SHA-256 to the saved exclusion set at plan time and are refused if hand-edited or if new exclusions were added afterwards.
 - Verifying a workspace-bound gate (`--disable-only` or open pre-burn recovery) from a different `--state-dir` is refused with zero files written; re-run `verify-cold` using the exact `--state-dir` printed in the refusal message.

@@ -19,6 +19,7 @@ import json
 import os
 from pathlib import Path
 import re
+import secrets
 import shlex
 import signal
 import struct
@@ -30,12 +31,16 @@ from typing import Any
 from . import constants as C
 from .bar0 import FuseBank, GpcProbeBank, detect_live_sw_iff, hardware_lock, normalize_bdf, read_ecid, require_driverless
 from .state import (
+    FleetWorkspace,
     active_volatile_probe_taint,
     find_tool_binary,
     find_unmatched_journal_begin,
-    get_global_partial_hold,
     get_burn_in_progress,
+    get_global_partial_hold,
     get_pending_cold_verify,
+    get_vbios_flash_boot,
+    host_binding,
+    utc_now,
 )
 
 _PCI_SYSFS_DEVICES_ROOT = "/sys/bus/pci/devices"
@@ -100,6 +105,18 @@ def parse_ifr(data: bytes) -> dict[bytes, bytes]:
     return objects
 
 
+def een_is_enabled(een: bytes) -> bool:
+    """Return True iff the active EEN journal word has odd parity (ECC enabled)."""
+    if len(een) != 112 or een[:8] != DEFAULTS[b"EEN"][:8]:
+        raise ValueError("Unvalidated EEN format; refusing to inspect ECC state")
+    for offset in range(8, len(een), 4):
+        word = struct.unpack_from("<I", een, offset)[0]
+        if not word:
+            continue
+        return bool(bin(word).count("1") & 1)
+    raise ValueError("EEN journal exhausted; refusing to inspect ECC state")
+
+
 def enable_een(een: bytes) -> bytes:
     """Toggle EEN parity bit to request ECC enabled at next boot (preserving journal)."""
     if len(een) != 112 or een[:8] != DEFAULTS[b"EEN"][:8]:
@@ -112,8 +129,30 @@ def enable_een(een: bytes) -> bytes:
             return een
         enabled = bytearray(een)
         struct.pack_into("<I", enabled, offset, word & (word - 1))
-        return bytes(enabled)
+        out = bytes(enabled)
+        if not een_is_enabled(out):
+            raise ValueError("Internal error: EEN did not become enabled after toggle")
+        return out
     raise ValueError("EEN journal exhausted; refusing to enable ECC")
+
+
+def disable_een(een: bytes) -> bytes:
+    """Toggle EEN parity bit to request ECC disabled at next boot (preserving journal)."""
+    if len(een) != 112 or een[:8] != DEFAULTS[b"EEN"][:8]:
+        raise ValueError("Unvalidated EEN format; refusing to disable ECC")
+    for offset in range(8, len(een), 4):
+        word = struct.unpack_from("<I", een, offset)[0]
+        if not word:
+            continue
+        if not (bin(word).count("1") & 1):
+            return een
+        disabled = bytearray(een)
+        struct.pack_into("<I", disabled, offset, word & (word - 1))
+        out = bytes(disabled)
+        if een_is_enabled(out):
+            raise ValueError("Internal error: EEN remained enabled after disable toggle")
+        return out
+    raise ValueError("EEN journal exhausted; refusing to disable ECC")
 
 
 def rebrand_img_ids(img: bytes, target_ids: tuple[int, int, int, int]) -> tuple[bytes, bool]:
@@ -138,9 +177,12 @@ def patch_ifr(
     data: bytes,
     *,
     enable_ecc: bool = False,
+    disable_ecc: bool = False,
     match_pci_ids: tuple[int, int, int, int] | None = None,
 ) -> tuple[bytes, list[str], bool]:
-    """Add missing EEN/ECC objects, optionally enable ECC and update IMG PCI IDs."""
+    """Add missing EEN/ECC objects, optionally enable/disable ECC and update IMG PCI IDs."""
+    if enable_ecc and disable_ecc:
+        raise ValueError("Cannot request both enable_ecc and disable_ecc")
     objects = parse_ifr(data)
     missing = [tag for tag in DEFAULTS if tag not in objects]
     if missing and data[8:10] != bytes(2):
@@ -171,8 +213,8 @@ def patch_ifr(
         patched.extend(DEFAULTS[tag])
         objects[tag] = DEFAULTS[tag]
 
-    if enable_ecc:
-        een = enable_een(objects[b"EEN"])
+    if enable_ecc or disable_ecc:
+        een = enable_een(objects[b"EEN"]) if enable_ecc else disable_een(objects[b"EEN"])
         offset = next(
             struct.unpack_from("<H", patched, slot + 3)[0]
             for slot in DIRECTORY
@@ -185,6 +227,10 @@ def patch_ifr(
     verified = parse_ifr(result)
     if any(verified[tag] != obj for tag, obj in objects.items() if tag != b"ROM"):
         raise ValueError("Internal error: IFR patch altered an unrelated object")
+    if enable_ecc and not een_is_enabled(verified[b"EEN"]):
+        raise ValueError("Internal error: verified EEN is not enabled")
+    if disable_ecc and een_is_enabled(verified[b"EEN"]):
+        raise ValueError("Internal error: verified EEN is still enabled")
     return result, [tag.decode("ascii") for tag in missing], img_updated
 
 
@@ -260,10 +306,12 @@ def provision_inforom(
     *,
     nvflash: str = "nvflash",
     enable_ecc: bool | None = None,
+    allow_disable_ecc: bool = False,
     match_adapter_ids: bool = False,
     target_pci_ids: tuple[int, int, int, int] | None = None,
     dry_run: bool = False,
     index: int | None = None,
+    ws: FleetWorkspace | None = None,
     on_progress=None,
     _locked: bool = False,
 ) -> dict[str, Any]:
@@ -283,10 +331,12 @@ def provision_inforom(
             backup_parent,
             nvflash=nvflash,
             enable_ecc=enable_ecc,
+            allow_disable_ecc=allow_disable_ecc,
             match_adapter_ids=match_adapter_ids,
             target_pci_ids=target_pci_ids,
             dry_run=dry_run,
             index=index,
+            ws=ws,
             on_progress=on_progress,
         )
 
@@ -297,10 +347,12 @@ def _provision_inforom_locked(
     *,
     nvflash: str = "nvflash",
     enable_ecc: bool | None = None,
+    allow_disable_ecc: bool = False,
     match_adapter_ids: bool = False,
     target_pci_ids: tuple[int, int, int, int] | None = None,
     dry_run: bool = False,
     index: int | None = None,
+    ws: FleetWorkspace | None = None,
     on_progress=None,
 ) -> dict[str, Any]:
     def _prog(msg: str) -> None:
@@ -396,6 +448,34 @@ def _provision_inforom_locked(
         finally:
             bank.close()
 
+    # R20-6: Refuse InfoROM writes on the same boot as a VBIOS flash (cold-cycle onto new VBIOS first).
+    cur_boot_id = host_binding()["boot_id"]
+    same_boot_flash_warnings: list[str] = []
+    vfb_global = get_vbios_flash_boot(ecid_human)
+    if isinstance(vfb_global, dict) and "corrupt_state_file" in vfb_global:
+        raise RuntimeError(
+            f"REFUSED InfoROM provision on {bdf} ({ecid_human}): corrupt vbios_flash state file ({vfb_global})"
+        )
+    recorded_flash_boots: list[str] = []
+    if isinstance(vfb_global, dict) and vfb_global.get("boot_id"):
+        recorded_flash_boots.append(str(vfb_global["boot_id"]))
+    if ws is not None:
+        try:
+            _wrec = ws.load_card(ecid_human)
+            _wvf = _wrec.get("vbios_flashed")
+            if isinstance(_wvf, dict) and _wvf.get("boot_id"):
+                recorded_flash_boots.append(str(_wvf["boot_id"]))
+        except Exception:
+            pass
+    if cur_boot_id and cur_boot_id != "unknown" and cur_boot_id in recorded_flash_boots:
+        msg_sb = (
+            f"VBIOS was flashed on this same boot (boot_id={cur_boot_id}) for {bdf} ({ecid_human}). "
+            "Perform a full S5/AC cold power cycle onto the flashed A100 VBIOS before writing InfoROM."
+        )
+        if not dry_run:
+            raise RuntimeError(f"REFUSED InfoROM write on {bdf} ({ecid_human}): {msg_sb}")
+        same_boot_flash_warnings.append(msg_sb)
+
     # Check BOTH OTP fuse rows 6/7 bit 28 AND bit 29 OR lock (never trust volatile OPT_ECC_EN alone!)
     ecc_locked_11 = ((r6 >> 29) & 1) == 1 or ((r7 >> 29) & 1) == 1
     fuse_ecc_bits_on = ((r6 >> 28) & 1) == 1 and ((r7 >> 28) & 1) == 1
@@ -443,9 +523,41 @@ def _provision_inforom_locked(
                 "cold-cycle onto the active A100 VBIOS before enabling EEN."
             )
 
+    def _record_ws_inforom(res_obj: dict[str, Any]) -> None:
+        if ws is None or dry_run:
+            return
+        try:
+            _rec_if = ws.load_card(ecid_human)
+            _rec_if["last_inforom"] = {
+                "run_id": secrets.token_hex(8),
+                "utc": utc_now(),
+                "bdf": bdf,
+                "flashed": bool(res_obj.get("flashed")),
+                "changed": bool(res_obj.get("changed")),
+                "verified": bool(res_obj.get("verified")),
+                "enable_ecc": bool(eff_enable_ecc),
+                "een_enabled_after": res_obj.get("een_enabled_after"),
+                "img_pci_ids_updated": bool(res_obj.get("img_pci_ids_updated")),
+            }
+            if res_obj.get("img_pci_ids_updated") or match_adapter_ids:
+                _rec_if["inforom_img_matched"] = True
+            ws.save_card(ecid_human, _rec_if)
+        except Exception:
+            pass
+
     if sim is not None:
         if index is not None:
-            resolve_adapter_index_for_bdf("nvflash", bdf, requested_index=index)
+            resolve_adapter_index_for_bdf("nvflash", bdf, requested_index=index, ws=ws)
+        before_sim = bytes.fromhex(card["inforom_hex"])
+        before_sim_objs = parse_ifr(before_sim)
+        een_before_sim = een_is_enabled(before_sim_objs[b"EEN"]) if b"EEN" in before_sim_objs else None
+        would_disable_sim = (not eff_enable_ecc) and (een_before_sim is True)
+        if would_disable_sim and (not dry_run) and (not allow_disable_ecc):
+            raise RuntimeError(
+                f"REFUSED InfoROM write on {bdf} ({ecid_human}): ECC is ON now, this will turn it OFF. "
+                "Default `--no-ecc` will not disable an active EEN flag; pass `--disable-ecc` explicitly "
+                f"(and confirm `DISABLE ECC {bdf}`) to turn ECC OFF."
+            )
         _prog(f"{bdf}: InfoROM -> saving original.ifr backup...")
         res = sim.provision_inforom(
             bdf,
@@ -459,11 +571,19 @@ def _provision_inforom_locked(
         res["fuse_opt_ecc_en"] = opt_ecc_on
         res["fuse_ecc_bits_on"] = fuse_ecc_bits_on
         res["fuse_ecc_locked_11"] = ecc_locked_11
+        res["would_disable_ecc"] = would_disable_sim
+        if same_boot_flash_warnings:
+            res.setdefault("warnings", []).extend(same_boot_flash_warnings)
+        if would_disable_sim and dry_run:
+            res.setdefault("warnings", []).append(
+                f"ECC is ON now, this will turn it OFF (pass --disable-ecc and confirm `DISABLE ECC {bdf}` to execute)."
+            )
+        _record_ws_inforom(res)
         if not dry_run and res.get("changed"):
             _prog(f"{bdf}: InfoROM -> flashed patched.ifr & verified readback.ifr")
         return res
 
-    exe = find_tool_binary(nvflash)
+    exe = find_tool_binary(nvflash, ws=ws)
     if not exe:
         raise ValueError(f"NVFlash executable not found/executable: {nvflash!r}")
     # Fail-closed BDF -> adapter index verification (refuses any user --index mismatch!)
@@ -472,6 +592,7 @@ def _provision_inforom_locked(
         bdf,
         requested_index=index,
         expected_devids=(chip,),
+        ws=ws,
     )
 
     Path(backup_parent).mkdir(parents=True, exist_ok=True)
@@ -507,9 +628,30 @@ def _provision_inforom_locked(
     else:
         target_ids = None
 
+    before_objs = parse_ifr(before)
+    een_before = een_is_enabled(before_objs[b"EEN"]) if b"EEN" in before_objs else None
+    would_disable_ecc = (not eff_enable_ecc) and (een_before is True)
+    if would_disable_ecc and (not dry_run) and (not allow_disable_ecc):
+        raise RuntimeError(
+            f"REFUSED InfoROM write on {bdf} ({ecid_human}): ECC is ON now, this will turn it OFF. "
+            "Default `--no-ecc` will not disable an active EEN flag; pass `--disable-ecc` explicitly "
+            f"(and confirm `DISABLE ECC {bdf}`) to turn ECC OFF."
+        )
     _prog(f"{bdf}: InfoROM -> patching IFR objects (EEN={'ON' if eff_enable_ecc else 'OFF'}{' + IMG IDs' if target_ids else ''})...")
-    patched, added, img_updated = patch_ifr(before, enable_ecc=eff_enable_ecc, match_pci_ids=target_ids)
+    patched, added, img_updated = patch_ifr(
+        before,
+        enable_ecc=eff_enable_ecc,
+        disable_ecc=(not eff_enable_ecc),
+        match_pci_ids=target_ids,
+    )
+    after_objs = parse_ifr(patched)
+    een_after = een_is_enabled(after_objs[b"EEN"]) if b"EEN" in after_objs else None
     _write_exclusive(cand, patched)
+    warnings_live: list[str] = list(same_boot_flash_warnings)
+    if would_disable_ecc and dry_run:
+        warnings_live.append(
+            f"ECC is ON now, this will turn it OFF (pass --disable-ecc and confirm `DISABLE ECC {bdf}` to execute)."
+        )
     manifest = {
         "bdf": bdf,
         "ecid": ecid_human,
@@ -518,6 +660,10 @@ def _provision_inforom_locked(
         "subsys": f"0x{sub_ven:04X}:0x{sub_dev:04X}",
         "added": added,
         "enable_ecc": eff_enable_ecc,
+        "een_enabled_before": een_before,
+        "een_enabled_after": een_after,
+        "een_changed": een_before != een_after,
+        "would_disable_ecc": would_disable_ecc,
         "fuse_opt_ecc_en": opt_ecc_on,
         "fuse_ecc_bits_on": fuse_ecc_bits_on,
         "fuse_ecc_locked_11": ecc_locked_11,
@@ -528,11 +674,14 @@ def _provision_inforom_locked(
         "sha256_patched": hashlib.sha256(patched).hexdigest(),
         "backup_dir": str(directory),
     }
+    if warnings_live:
+        manifest["warnings"] = warnings_live
     _write_exclusive(directory / "backup.json", (json.dumps(manifest, indent=2) + "\n").encode())
 
     if patched == before or dry_run:
         manifest["flashed"] = False
         manifest["verified"] = patched == before
+        _record_ws_inforom(manifest)
         return manifest
 
     with _uninterrupted():
@@ -556,6 +705,7 @@ def _provision_inforom_locked(
     manifest["verified"] = True
     manifest["rom_timestamp_updated"] = diffs == ["ROM"]
     manifest["sha256_readback"] = hashlib.sha256(rb.read_bytes()).hexdigest()
+    _record_ws_inforom(manifest)
     return manifest
 
 # ---- Read-Only InfoROM Blackbox Decoder (BBX / DEM / OMS) -----------------

@@ -673,6 +673,17 @@ def _infer_stage(snap: dict[str, Any], rec: dict[str, Any]) -> str:
             or (col["opt_ecc_en"] == 1 and col["opt_row_remapper_en"] == 1)
         )
     )
+    sku_id = int(snap.get("sku_id") or 0)
+    pci_sub_raw = (snap.get("pci") or {}).get("subsys_device")
+    if isinstance(pci_sub_raw, str):
+        try:
+            pci_sub = int(pci_sub_raw, 0)
+        except ValueError:
+            pci_sub = 0
+    else:
+        pci_sub = int(pci_sub_raw or 0)
+    if sku_id == 0x20F1 and ff_done and pci_sub not in C.A100_40G_SUBSYS_ALLOWLIST:
+        return "PASS1_VERIFIED_NEEDS_FLASH"
     if ff_done and col_done:
         if rec.get("qualified_pass"):
             return "QUALIFIED_READY"

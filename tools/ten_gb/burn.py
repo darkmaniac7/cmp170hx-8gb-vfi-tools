@@ -357,6 +357,7 @@ def _validate_burn_policy(
     live_rows: dict[int, int] | None = None,
     live_opt: dict[str, int] | None = None,
     is_live_hardware: bool = False,
+    bdf_hint: str = "",
 ) -> None:
     """Enforce all 10 GB plan/burn policy gates (re-run identically at plan time AND burn time)."""
     if sku_id not in (0x2082, 0x20F1):
@@ -389,10 +390,17 @@ def _validate_burn_policy(
     # Owner policy: ALL 10 GB column fuses (ecc, row_remap, AND fp64) are Pass-2 ONLY!
     if col_targets:
         if sku_id != 0x20F1:
+            if is_live_hardware:
+                raise HardwareError(
+                    f"REFUSED column burn {list(col_targets)} on live DEVIDA=0x{sku_id:04X}: "
+                    "all 10 GB column fuses (ecc, row_remap, fp64) are ONLY permitted in Pass 2 after A100-40GB "
+                    "Pass 1 cold boot (live DEVIDA == 0x20F1, subsys == 0x145F, GFW == 0x000003FF, Pass-1 receipt)."
+                )
+            bdf_s = bdf_hint or "<BDF>"
             raise HardwareError(
-                f"REFUSED column burn {list(col_targets)} on DEVIDA=0x{sku_id:04X}: "
-                "all 10 GB column fuses (ecc, row_remap, fp64) are ONLY permitted in Pass 2 after A100-40GB "
-                "Pass 1 cold boot (live DEVIDA == 0x20F1, subsys == 0x145F, GFW == 0x000003FF, Pass-1 receipt)."
+                f"REFUSED Pass-2 columns: saved intake still shows DEVIDA=0x{sku_id:04X} (expected 0x20F1; "
+                "either Pass 1 / A100 VBIOS flash has not cold-booted yet, or the saved intake is stale from before "
+                f"Pass 1 / VBIOS flash). If you already flashed A100 VBIOS and cold-cycled, run `cimp 10g intake --bdf {bdf_s}` first."
             )
         if is_live_hardware and live_pci_device is None:
             raise HardwareError(
@@ -403,15 +411,32 @@ def _validate_burn_policy(
                 f"REFUSED Pass-2 column burn: live PCI device is 0x{live_pci_device:04X}, expected 0x20F1"
             )
         if live_gfw is not None and live_gfw != 0x000003FF:
+            if is_live_hardware:
+                raise HardwareError(
+                    f"REFUSED Pass-2 columns before A100 VBIOS has booted "
+                    f"(GFW_BOOT=0x{live_gfw:08X} != 0x000003FF); flash A100-PCIE-40GB VBIOS and cold-cycle first"
+                )
+            bdf_s = bdf_hint or "<BDF>"
             raise HardwareError(
-                f"REFUSED Pass-2 columns before A100 VBIOS has booted "
-                f"(GFW_BOOT=0x{live_gfw:08X} != 0x000003FF); flash A100 VBIOS + IMG (EEN OFF) and cold-cycle first"
+                f"REFUSED Pass-2 columns: saved intake has GFW_BOOT=0x{live_gfw:08X} != 0x000003FF "
+                "(either the saved intake is stale from before the A100 VBIOS flash, or the card has not "
+                "cold-booted onto A100 VBIOS yet). If you already flashed A100 VBIOS and cold-cycled, run "
+                f"`cimp 10g intake --bdf {bdf_s}` first."
             )
         if live_subsys is not None and live_subsys not in C.A100_40G_SUBSYS_ALLOWLIST:
+            if is_live_hardware:
+                raise HardwareError(
+                    f"REFUSED Pass-2 columns: live PCI subsys 0x{live_subsys:04X} not in "
+                    f"allow-list {[hex(x) for x in sorted(C.A100_40G_SUBSYS_ALLOWLIST)]}; "
+                    "flash A100-PCIE-40GB VBIOS (subsys 0x145F) and cold-cycle first"
+                )
+            bdf_s = bdf_hint or "<BDF>"
             raise HardwareError(
-                f"REFUSED Pass-2 columns: live PCI subsys 0x{live_subsys:04X} not in "
-                f"allow-list {[hex(x) for x in sorted(C.A100_40G_SUBSYS_ALLOWLIST)]}; "
-                "flash A100-PCIE-40GB VBIOS (subsys 0x145F) and cold-cycle first"
+                f"REFUSED Pass-2 columns: saved intake has PCI subsys 0x{live_subsys:04X} not in "
+                f"allow-list {[hex(x) for x in sorted(C.A100_40G_SUBSYS_ALLOWLIST)]} "
+                "(either the saved intake is stale from before the A100 VBIOS flash, or the card has not "
+                "cold-booted onto A100-PCIE-40GB VBIOS yet). If you already flashed A100 VBIOS and cold-cycled, run "
+                f"`cimp 10g intake --bdf {bdf_s}` first."
             )
         if require_pass1_receipt:
             p1 = get_pass1_cold_verify_receipt(ecid)
@@ -1169,6 +1194,7 @@ def create_combined_plan(
         live_gfw=in_gfw,
         live_subsys=in_sub_val,
         require_pass1_receipt=False,
+        bdf_hint=str(intake.get("bdf") or "").strip(),
     )
 
     rec = ws.load_card(ecid)
@@ -1654,6 +1680,8 @@ def execute_combined_burn(
                 "ecid": ecid,
                 "plan_path": str(plan_path),
                 "mode": "burn" if yes_burn else "dry-run",
+                "skip_ff": bool(skip_ff),
+                "skip_column": bool(skip_column),
                 "ff_planned": len(ff_records),
                 "column_planned": len(col_ops),
                 "ff_burned": [],
@@ -1879,6 +1907,8 @@ def execute_combined_burn(
                 "post_dump_path": receipt["post_dump_path"],
                 "ff_burned": len(receipt["ff_burned"]),
                 "column_burned": len(receipt["column_burned"]),
+                "skip_ff": bool(skip_ff),
+                "skip_column": bool(skip_column),
                 "pass_kind": pass_kind,
                 "state_dir": str(ws.root.resolve()),
                 "disable_only": bool((plan.get("ff") or {}).get("options", {}).get("disable_only")),
@@ -2053,12 +2083,35 @@ def verify_cold_boot(
                 exp_db = int(plan["ff"]["targets"]["devidb"], 16)
                 devidb_ok = (opt_regs["devidb"] & 0xFFFF) == exp_db
 
+            gate_det_pre = (
+                gate.get("details")
+                if isinstance(gate, dict) and isinstance(gate.get("details"), dict)
+                else {}
+            )
+            plan_col_targets = tuple((plan.get("column") or {}).get("selected_targets") or ())
+            plan_col_pending = int((plan.get("column") or {}).get("pending_count", 0))
+            gate_skipped_cols = False
+            if isinstance(gate, dict) and gate.get("kind") == "ff_and_column":
+                if gate_det_pre.get("skip_column") is True:
+                    gate_skipped_cols = True
+                elif (
+                    plan_col_pending > 0
+                    and "column_burned" in gate_det_pre
+                    and int(gate_det_pre.get("column_burned", -1)) == 0
+                    and len(gate_det_pre.get("planned_col_ops") or []) == 0
+                ):
+                    # Recovery for already-locked gates created by earlier builds with `burn --skip-column`
+                    gate_skipped_cols = True
+            eff_col_targets = () if gate_skipped_cols else plan_col_targets
             col_verify = verify_column_fuses_cold(
                 rows,
                 opt_regs,
-                plan["column"]["selected_targets"],
+                eff_col_targets,
                 auto_safe=True,
             )
+            if gate_skipped_cols:
+                col_verify["skipped_by_burn_gate"] = True
+                col_verify["skipped_plan_targets"] = list(plan_col_targets)
 
             passed = (
                 (not row_mismatches)
@@ -2238,9 +2291,13 @@ def verify_cold_boot(
                 )
                 legacy_ff_ok = isinstance(gate_ff_raw, int) and not isinstance(gate_ff_raw, bool) and gate_ff_raw == plan_ff_cnt
                 legacy_col_ok = (
-                    (plan_col_cnt == 0)
-                    if gate_col_raw is None
-                    else (isinstance(gate_col_raw, int) and not isinstance(gate_col_raw, bool) and gate_col_raw == plan_col_cnt)
+                    True
+                    if gate_skipped_cols and isinstance(gate_col_raw, int) and not isinstance(gate_col_raw, bool) and gate_col_raw == 0
+                    else (
+                        (plan_col_cnt == 0)
+                        if gate_col_raw is None
+                        else (isinstance(gate_col_raw, int) and not isinstance(gate_col_raw, bool) and gate_col_raw == plan_col_cnt)
+                    )
                 )
                 gate_post_dump = str(gate_det.get("post_dump_path") or "").strip()
                 legacy_post_dump_ok = False
@@ -2254,7 +2311,7 @@ def verify_cold_boot(
                                 _lpd_rows[int(fr["row"])] == int(fr["record"])
                                 for fr in plan["ff"]["records"]
                             )
-                            _plan_col_in_dump = all(
+                            _plan_col_in_dump = True if gate_skipped_cols else all(
                                 (_lpd_rows[int(op["row"])] & int(op["delta"])) == int(op["delta"])
                                 for op in plan["column"]["ops"]
                                 if not op.get("already_satisfied")
@@ -2490,7 +2547,12 @@ def verify_cold_boot(
                 elif gate is None or gate_matched_plan or legacy_gate_no_sha:
                     cleared_now = ws.clear_cold_verify(
                         ecid,
-                        summary={"sms_active": sm_act, "devida": result["devida"], "receipt": str(out_path)},
+                        summary={
+                            "sms_active": sm_act,
+                            "devida": result["devida"],
+                            "receipt": str(out_path),
+                            "column_skipped_by_burn_gate": bool(gate_skipped_cols),
+                        },
                         expected_gate=gate,
                         expect_no_gate=(gate is None),
                     )

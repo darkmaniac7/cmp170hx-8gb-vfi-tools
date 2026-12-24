@@ -34,6 +34,7 @@ from ten_gb import ff_plan as FP  # noqa: E402
 from ten_gb import inforom as IF  # noqa: E402
 from ten_gb import intake as IN  # noqa: E402
 from ten_gb import probe48g as P48  # noqa: E402
+from ten_gb import qualify as Q  # noqa: E402
 from ten_gb import rir as RIR  # noqa: E402
 from ten_gb import state as ST  # noqa: E402
 _TESTS_DIR = str(Path(__file__).resolve().parent)
@@ -1189,16 +1190,20 @@ class TestLiveInfoRomBridgeAndCli(unittest.TestCase):
             self.assertTrue(cv1["passed"])
             self.assertIsNotNone(ST.get_pass1_cold_verify_receipt(snap1["ecid"]))
 
-            # Stage 3: Flash A100-40GB VBIOS + InfoROM IMG (EEN OFF) -> cold reboot onto 0x20F1/0x145F
+            # Stage 3: Flash A100-40GB VBIOS -> cold reboot onto 0x20F1/0x145F -> fresh intake -> InfoROM IMG (EEN OFF)
             rom = self.root / "92.00.90.00.08.rom"
             _make_fake_a100_rom(rom, 0x20F1)
             fl = AV.flash_a100_vbios(bdf, "a100-40g", rom, ws, yes_flash=True, interactive_tty=False)
             self.assertEqual(fl["status"], "flashed_needs_cold_boot")
-            IF.provision_inforom(bdf, ws.root / "backups" / "ifr", enable_ecc=False, dry_run=False, match_adapter_ids=True)
+            # Same-boot InfoROM write after VBIOS flash MUST be refused until cold-cycled
+            with self.assertRaises(RuntimeError) as ctx_sb:
+                IF.provision_inforom(bdf, ws.root / "backups" / "ifr_sameboot", enable_ecc=False, dry_run=False, match_adapter_ids=True, ws=ws)
+            self.assertIn("cold power cycle", str(ctx_sb.exception).lower())
             sim.reboot(cold=True)
 
-            # Stage 4: Pass 2 columns (ecc -> row_remap -> fp64) -> cold reboot -> cold verify -> InfoROM EEN ON!
+            # Stage 4: Fresh intake on booted A100 VBIOS -> InfoROM IMG (EEN OFF) -> Pass 2 columns -> cold verify -> InfoROM EEN ON!
             snap2 = IN.intake_card_driverless(bdf, ws)
+            IF.provision_inforom(bdf, ws.root / "backups" / "ifr", enable_ecc=False, dry_run=False, match_adapter_ids=True, ws=ws)
             p2 = BU.create_combined_plan(
                 snap2,
                 ws,
@@ -9872,6 +9877,508 @@ class TestHostToolStubs(unittest.TestCase):
         with _HW_GUARD.expect_guard_block(), self.assertRaises(PermissionError):
             subprocess.run(["sh", "-c", "setpci --version"], capture_output=True, timeout=10)
 
+
+
+class TestTenGbWorkflowFixesAndRecovery(unittest.TestCase):
+    """Regressions for Pass-2 intake diagnostics, skip-column gate recovery, InfoROM ordering/EEN-off,
+    ECC-locked remapped-rows policy, tool/ROM discovery, and stage/qualification persistence."""
+
+    def setUp(self) -> None:
+        self._td = tempfile.TemporaryDirectory()
+        self.root = Path(self._td.name)
+        _HW_GUARD.isolate_unittest_env(self, self.root)
+        p_sys = mock.patch.object(B, "_PCI_SYSFS_DEVICES_ROOT", str(self.root / "empty_sysfs"))
+        p_gs = mock.patch.object(ST, "_TEST_GLOBAL_STATE_OVERRIDE", self.root / "_global_state")
+        p_lk = mock.patch.object(B, "_TEST_LOCK_PATH_OVERRIDE", self.root / "lock" / "vfi-burn.lock")
+        for pm in (p_sys, p_gs, p_lk):
+            pm.start()
+            self.addCleanup(pm.stop)
+
+    def tearDown(self) -> None:
+        self._td.cleanup()
+
+    def _run_to_pass1_verified(self, ws: ST.FleetWorkspace, sim: SimMachine, bdf: str) -> tuple[dict, Path]:
+        IN.intake_card_driverless(bdf, ws)
+        RIR.execute_rir_open(bdf, ws, yes_burn=True, auto_open_plm=True)
+        sim.reboot(cold=True)
+        snap1 = IN.intake_card_driverless(bdf, ws)
+        p1 = BU.create_combined_plan(
+            snap1,
+            ws,
+            ff_opts=FP.FFPlanOptions(rebrand="a100-40g", also_burn_devidb=True),
+        )
+        with mock.patch.object(BU.time, "sleep", lambda _s: None):
+            b1 = BU.execute_combined_burn(bdf, Path(p1["plan_path"]), ws, yes_burn=True)
+        self.assertEqual(b1["status"], "burn_complete_needs_cold_boot")
+        sim.reboot(cold=True)
+        cv1 = BU.verify_cold_boot(bdf, Path(p1["plan_path"]), ws)
+        self.assertTrue(cv1["passed"])
+        self.assertTrue(cv1["gate_cleared"])
+        return snap1, Path(p1["plan_path"])
+
+    def test_pass2_plan_stale_intake_message_and_pass1_stage(self) -> None:
+        ws = ST.FleetWorkspace.open(self.root / "ws_stale")
+        SimMachine.init(ws, preset="clean", card_count=1, start_driverless=True)
+        with sim_session(ws) as sim:
+            bdf = sorted(sim.cards)[0]
+            snap1, _ = self._run_to_pass1_verified(ws, sim, bdf)
+            ecid = snap1["ecid"]
+            # After Pass-1 cold verify, stage MUST be PASS1_VERIFIED_NEEDS_FLASH (not BURNED_NEEDS_QUALIFY)
+            self.assertEqual(ws.load_card(ecid)["stage"], "PASS1_VERIFIED_NEEDS_FLASH")
+
+            # Take a pre-flash intake on 0x20F1 (still subsys 0x1557): stage stays PASS1_VERIFIED_NEEDS_FLASH
+            pre_flash_snap = IN.intake_card_driverless(bdf, ws)
+            self.assertEqual(ws.load_card(ecid)["stage"], "PASS1_VERIFIED_NEEDS_FLASH")
+
+            # Flash A100 VBIOS and cold-cycle, but DO NOT re-run intake yet
+            rom = self.root / "92.00.90.00.08.rom"
+            _make_fake_a100_rom(rom, 0x20F1)
+            fl = AV.flash_a100_vbios(bdf, "a100-40g", rom, ws, yes_flash=True, interactive_tty=False)
+            self.assertEqual(fl["status"], "flashed_needs_cold_boot")
+            sim.reboot(cold=True)
+
+            # Planning Pass 2 against the pre-Pass-1 (0x2082) saved intake must ALSO say "saved intake" + `cimp 10g intake --bdf`
+            with self.assertRaises(B.HardwareError) as ctx_2082:
+                BU.create_combined_plan(
+                    snap1,
+                    ws,
+                    ff_opts=FP.FFPlanOptions(include_shaders=False, include_pcie=False, include_smspeed=False),
+                    column_targets=C.DEFAULT_COLUMN_TARGETS,
+                )
+            self.assertIn("saved intake", str(ctx_2082.exception).lower())
+            self.assertIn(f"cimp 10g intake --bdf {bdf}", str(ctx_2082.exception))
+
+            # Planning Pass 2 against the pre-flash intake must say "saved intake" and instruct `cimp 10g intake --bdf`
+            with self.assertRaises(B.HardwareError) as ctx_sub:
+                BU.create_combined_plan(
+                    pre_flash_snap,
+                    ws,
+                    ff_opts=FP.FFPlanOptions(include_shaders=False, include_pcie=False, include_smspeed=False),
+                )
+            msg_sub = str(ctx_sub.exception)
+            self.assertIn("saved intake", msg_sub.lower())
+            self.assertIn(f"cimp 10g intake --bdf {bdf}", msg_sub)
+            self.assertNotIn("live PCI subsys", msg_sub)
+
+            # Same for GFW_BOOT mismatch in saved intake
+            bad_gfw_snap = dict(pre_flash_snap)
+            bad_gfw_snap["gfw_boot"] = "0x000000FF"
+            with self.assertRaises(B.HardwareError) as ctx_gfw:
+                BU.create_combined_plan(
+                    bad_gfw_snap,
+                    ws,
+                    ff_opts=FP.FFPlanOptions(include_shaders=False, include_pcie=False, include_smspeed=False),
+                )
+            msg_gfw = str(ctx_gfw.exception)
+            self.assertIn("saved intake", msg_gfw.lower())
+            self.assertIn(f"cimp 10g intake --bdf {bdf}", msg_gfw)
+
+            # Live hardware path still says live PCI subsys
+            with self.assertRaises(B.HardwareError) as ctx_live:
+                BU._validate_burn_policy(
+                    ecid=ecid,
+                    sku_id=0x20F1,
+                    ff_opts=FP.FFPlanOptions(include_shaders=False, include_pcie=False, include_smspeed=False),
+                    col_targets=("ecc",),
+                    live_pci_device=0x20F1,
+                    live_gfw=0x000003FF,
+                    live_subsys=0x1557,
+                    is_live_hardware=True,
+                )
+            self.assertIn("live PCI subsys", str(ctx_live.exception))
+
+            # Fresh intake unlocks Pass 2 planning cleanly
+            fresh_snap = IN.intake_card_driverless(bdf, ws)
+            p2 = BU.create_combined_plan(
+                fresh_snap,
+                ws,
+                ff_opts=FP.FFPlanOptions(include_shaders=False, include_pcie=False, include_smspeed=False),
+            )
+            self.assertGreater(p2["column"]["pending_count"], 0)
+
+    def test_skip_column_burn_gate_verify_and_legacy_locked_gate_recovery(self) -> None:
+        ws = ST.FleetWorkspace.open(self.root / "ws_skipcol")
+        SimMachine.init(ws, preset="clean", card_count=1, start_driverless=True)
+        with sim_session(ws) as sim:
+            bdf = sorted(sim.cards)[0]
+            snap1, _ = self._run_to_pass1_verified(ws, sim, bdf)
+            ecid = snap1["ecid"]
+            rom = self.root / "92.00.90.00.08.rom"
+            _make_fake_a100_rom(rom, 0x20F1)
+            AV.flash_a100_vbios(bdf, "a100-40g", rom, ws, yes_flash=True, interactive_tty=False)
+            sim.reboot(cold=True)
+            snap_a100 = IN.intake_card_driverless(bdf, ws)
+
+            # Repro: 0x20F1 card, plan with --nvdec (has BOTH FF records and pending columns), burn --skip-column
+            p_mixed = BU.create_combined_plan(
+                snap_a100,
+                ws,
+                ff_opts=FP.FFPlanOptions(
+                    include_shaders=False,
+                    include_pcie=False,
+                    include_smspeed=False,
+                    include_nvdec=True,
+                ),
+            )
+            self.assertGreater(len(p_mixed["ff"]["records"]), 0)
+            self.assertGreater(p_mixed["column"]["pending_count"], 0)
+            with mock.patch.object(BU.time, "sleep", lambda _s: None):
+                b_sc = BU.execute_combined_burn(
+                    bdf,
+                    Path(p_mixed["plan_path"]),
+                    ws,
+                    yes_burn=True,
+                    skip_column=True,
+                )
+            self.assertEqual(b_sc["status"], "burn_complete_needs_cold_boot")
+            self.assertTrue(b_sc["skip_column"])
+            self.assertEqual(len(b_sc["column_burned"]), 0)
+            gate_rec = ST.get_pending_cold_verify(ecid)
+            self.assertIsNotNone(gate_rec)
+            self.assertTrue(gate_rec["details"]["skip_column"])
+
+            sim.reboot(cold=True)
+            cv_sc = BU.verify_cold_boot(bdf, Path(p_mixed["plan_path"]), ws)
+            self.assertTrue(cv_sc["passed"])
+            self.assertTrue(cv_sc["gate_cleared"])
+            self.assertTrue(cv_sc["column"]["skipped_by_burn_gate"])
+            self.assertIsNone(ST.get_pending_cold_verify(ecid))
+            self.assertEqual(ws.load_card(ecid)["stage"], "GATE_OPEN_READY_TO_PLAN")
+
+            # Without a pending burn gate, verifying the same plan still requires columns and FAILS
+            cv_nogate = BU.verify_cold_boot(bdf, Path(p_mixed["plan_path"]), ws)
+            self.assertFalse(cv_nogate["passed"])
+            self.assertFalse(cv_nogate["column"]["verified"])
+
+            # Recovery of an ALREADY-LOCKED gate written by an older build (no skip_column key, column_burned=0, planned_col_ops=[])
+            legacy_gate_det = dict(gate_rec["details"])
+            legacy_gate_det.pop("skip_column", None)
+            legacy_gate_det["column_burned"] = 0
+            legacy_gate_det["planned_col_ops"] = []
+            ST.set_pending_cold_verify(
+                ecid,
+                {
+                    "kind": "ff_and_column",
+                    "boot_id": "prior-locked-boot-001",
+                    "utc": ST.utc_now(),
+                    "details": legacy_gate_det,
+                },
+            )
+            cv_rec = BU.verify_cold_boot(bdf, Path(p_mixed["plan_path"]), ws)
+            self.assertTrue(cv_rec["passed"])
+            self.assertTrue(cv_rec["gate_cleared"])
+            self.assertTrue(cv_rec["column"]["skipped_by_burn_gate"])
+            self.assertIsNone(ST.get_pending_cold_verify(ecid))
+
+            # R21-3 negative gate shapes (each pins a single conjunct of legacy skip-column recovery!):
+            # 1) column_burned > 0 with NO planned_col_ops key (kills removing `column_burned == 0`)
+            bad_no_ops = dict(legacy_gate_det)
+            bad_no_ops["column_burned"] = 2
+            bad_no_ops.pop("planned_col_ops", None)
+            # 2) column_burned > 0 with empty planned_col_ops=[] (also kills removing `column_burned == 0`)
+            bad_empty_ops = dict(legacy_gate_det)
+            bad_empty_ops["column_burned"] = 2
+            bad_empty_ops["planned_col_ops"] = []
+            # 3) column_burned == 0 with non-empty planned_col_ops (kills removing `len(planned_col_ops) == 0`)
+            bad_planned_ops = dict(legacy_gate_det)
+            bad_planned_ops["column_burned"] = 0
+            bad_planned_ops["planned_col_ops"] = [{"row": 6, "delta": 1 << 28}]
+            # 4) missing column_burned AND missing planned_col_ops (kills removing `"column_burned" in gate_det_pre`)
+            bad_missing_both = dict(legacy_gate_det)
+            bad_missing_both.pop("column_burned", None)
+            bad_missing_both.pop("planned_col_ops", None)
+
+            for idx_b, b_det in enumerate((bad_no_ops, bad_empty_ops, bad_planned_ops, bad_missing_both), 2):
+                ST.set_pending_cold_verify(
+                    ecid,
+                    {
+                        "kind": "ff_and_column",
+                        "boot_id": f"prior-locked-boot-00{idx_b}",
+                        "utc": ST.utc_now(),
+                        "details": b_det,
+                    },
+                )
+                cv_fail = BU.verify_cold_boot(bdf, Path(p_mixed["plan_path"]), ws)
+                self.assertFalse(cv_fail["passed"], f"negative gate shape #{idx_b} unexpectedly passed")
+                self.assertFalse(cv_fail["gate_cleared"], f"negative gate shape #{idx_b} unexpectedly cleared gate")
+                self.assertFalse(cv_fail["column"]["verified"], f"negative gate shape #{idx_b} skipped column verify")
+                ST.clear_pending_cold_verify(ecid)
+
+            # Card is NOT locked out: Pass 2 columns can now be planned and burned normally
+            snap_after = IN.intake_card_driverless(bdf, ws)
+            p2 = BU.create_combined_plan(
+                snap_after,
+                ws,
+                ff_opts=FP.FFPlanOptions(include_shaders=False, include_pcie=False, include_smspeed=False),
+            )
+            with mock.patch.object(BU.time, "sleep", lambda _s: None):
+                b2 = BU.execute_combined_burn(bdf, Path(p2["plan_path"]), ws, yes_burn=True)
+            self.assertGreater(len(b2["column_burned"]), 0)
+            sim.reboot(cold=True)
+            cv2 = BU.verify_cold_boot(bdf, Path(p2["plan_path"]), ws)
+            self.assertTrue(cv2["passed"])
+            self.assertTrue(cv2["gate_cleared"])
+
+    def test_inforom_same_boot_refusal_cross_workspace_and_een_disable(self) -> None:
+        ws = ST.FleetWorkspace.open(self.root / "ws_ifr_sb")
+        SimMachine.init(ws, preset="clean", card_count=1, start_driverless=True)
+        with sim_session(ws) as sim:
+            bdf = sorted(sim.cards)[0]
+            snap1, _ = self._run_to_pass1_verified(ws, sim, bdf)
+            ecid = snap1["ecid"]
+            rom = self.root / "92.00.90.00.08.rom"
+            _make_fake_a100_rom(rom, 0x20F1)
+            AV.flash_a100_vbios(bdf, "a100-40g", rom, ws, yes_flash=True, interactive_tty=False)
+            self.assertIsNotNone(ST.get_vbios_flash_boot(ecid))
+
+            # Dry-run on same boot succeeds with a warning
+            dry = IF.provision_inforom(bdf, self.root / "bk_dry", enable_ecc=False, dry_run=True, match_adapter_ids=True, ws=ws)
+            self.assertTrue(dry.get("warnings"))
+            self.assertIn("cold power cycle", dry["warnings"][0].lower())
+
+            # Execute on same boot refuses EVEN when ws=None (enforced via host-global vbios_flash state!)
+            with self.assertRaises(RuntimeError) as ctx_sb:
+                IF.provision_inforom(bdf, self.root / "bk_exec", enable_ecc=False, dry_run=False, match_adapter_ids=True, ws=None)
+            self.assertIn("same boot", str(ctx_sb.exception).lower())
+
+            # Corrupt host-global vbios_flash file fails closed even on dry-run
+            vfb_p = ST.vbios_flash_boot_path(ecid)
+            vfb_p.write_text("{corrupt", encoding="utf-8")
+            with self.assertRaises(RuntimeError) as ctx_corrupt:
+                IF.provision_inforom(bdf, self.root / "bk_bad", enable_ecc=False, dry_run=True, ws=ws)
+            self.assertIn("corrupt vbios_flash", str(ctx_corrupt.exception))
+            vfb_p.unlink()
+
+            # After cold reboot, InfoROM execute succeeds; verify Pass 2 -> EEN ON -> EEN OFF -> idempotent no-op!
+            sim.reboot(cold=True)
+            snap2 = IN.intake_card_driverless(bdf, ws)
+            p2 = BU.create_combined_plan(
+                snap2,
+                ws,
+                ff_opts=FP.FFPlanOptions(include_shaders=False, include_pcie=False, include_smspeed=False),
+            )
+            with mock.patch.object(BU.time, "sleep", lambda _s: None):
+                BU.execute_combined_burn(bdf, Path(p2["plan_path"]), ws, yes_burn=True)
+            sim.reboot(cold=True)
+            BU.verify_cold_boot(bdf, Path(p2["plan_path"]), ws)
+
+            r_on = IF.provision_inforom(bdf, self.root / "bk_on", enable_ecc=True, dry_run=False, match_adapter_ids=True, ws=ws)
+            self.assertTrue(r_on["flashed"])
+            self.assertTrue(r_on["een_enabled_after"])
+            self.assertTrue(ws.load_card(ecid)["last_inforom"]["flashed"])
+
+            # R21-1: Dry-run with enable_ecc=False on an EEN=ON card warns "ECC is ON now, this will turn it OFF"
+            r_off_dry = IF.provision_inforom(bdf, self.root / "bk_off_dry", enable_ecc=False, dry_run=True, match_adapter_ids=True, ws=ws)
+            self.assertTrue(r_off_dry["would_disable_ecc"])
+            self.assertTrue(any("ECC is ON now, this will turn it OFF" in w for w in (r_off_dry.get("warnings") or [])))
+
+            # R21-1: Default allow_disable_ecc=False (--no-ecc) MUST REFUSE to turn active EEN OFF!
+            with self.assertRaises(RuntimeError) as ctx_ref_off:
+                IF.provision_inforom(bdf, self.root / "bk_ref_off", enable_ecc=False, allow_disable_ecc=False, dry_run=False, match_adapter_ids=True, ws=ws)
+            self.assertIn("ECC is ON now, this will turn it OFF", str(ctx_ref_off.exception))
+            self.assertTrue(sim._card_ecc_enabled_live(sim.get_card(bdf)))
+
+            # R21-2: CLI rejects mutually exclusive ECC flags and requires explicit DISABLE ECC confirmation for --disable-ecc
+            with self.assertRaises(SystemExit):
+                cimp_10g.main(["--state-dir", str(ws.root), "a100", "inforom", "--bdf", bdf, "--no-ecc", "--disable-ecc"])
+            import argparse as _ap
+            p_help = cimp_10g.build_parser()
+            a100_sp = next(a for a in p_help._actions if isinstance(a, _ap._SubParsersAction)).choices["a100"]
+            ifr_sp = next(a for a in a100_sp._actions if isinstance(a, _ap._SubParsersAction)).choices["inforom"]
+            ifr_help = " ".join(ifr_sp.format_help().split())
+            self.assertIn("--disable-ecc", ifr_help)
+            self.assertIn("refuses if InfoROM EEN is already ON", ifr_help)
+
+            # Now explicitly allow disabling EEN (allow_disable_ecc=True / --disable-ecc): genuinely clears EEN and flashes!
+            r_off = IF.provision_inforom(bdf, self.root / "bk_off", enable_ecc=False, allow_disable_ecc=True, dry_run=False, match_adapter_ids=True, ws=ws)
+            self.assertTrue(r_off["changed"])
+            self.assertTrue(r_off["flashed"])
+            self.assertTrue(r_off["een_enabled_before"])
+            self.assertFalse(r_off["een_enabled_after"])
+            self.assertTrue(ws.load_card(ecid)["last_inforom"]["flashed"])
+
+            # Repeating EEN OFF when already OFF writes nothing (even without allow_disable_ecc) and records flashed=False
+            r_noop = IF.provision_inforom(bdf, self.root / "bk_noop", enable_ecc=False, allow_disable_ecc=False, dry_run=False, match_adapter_ids=True, ws=ws)
+            self.assertFalse(r_noop["changed"])
+            self.assertFalse(r_noop["flashed"])
+            self.assertTrue(r_noop["verified"])
+            self.assertFalse(ws.load_card(ecid)["last_inforom"]["flashed"])
+
+    def test_een_disable_journal_rollover_and_exhaustion(self) -> None:
+        een_default = IF.DEFAULTS[b"EEN"]
+        self.assertFalse(IF.een_is_enabled(een_default))
+        een_on = IF.enable_een(een_default)
+        self.assertTrue(IF.een_is_enabled(een_on))
+        een_off = IF.disable_een(een_on)
+        self.assertFalse(IF.een_is_enabled(een_off))
+        self.assertEqual(IF.disable_een(een_off), een_off)
+
+        # Rollover: word 0 has 1 bit left (odd=enabled), word 1 is 0xFFFFFFFF (even=disabled)
+        roll = bytearray(een_default)
+        struct.pack_into("<I", roll, 8, 0x00000001)
+        struct.pack_into("<I", roll, 12, 0xFFFFFFFF)
+        self.assertTrue(IF.een_is_enabled(bytes(roll)))
+        roll_off = IF.disable_een(bytes(roll))
+        self.assertFalse(IF.een_is_enabled(roll_off))
+        self.assertEqual(struct.unpack_from("<I", roll_off, 8)[0], 0)
+
+        # Exhausted journal: only last word has 1 bit left -> disabling exhausts journal and raises ValueError
+        exh = bytearray(een_default[:8] + b"\x00" * 104)
+        struct.pack_into("<I", exh, 108, 0x00000001)
+        with self.assertRaises(ValueError):
+            IF.disable_een(bytes(exh))
+
+        # Cannot ask patch_ifr for both enable_ecc and disable_ecc
+        with self.assertRaises(ValueError):
+            IF.patch_ifr(b"x" * 200, enable_ecc=True, disable_ecc=True)
+
+    def test_classify_vram_health_remapped_na_only_relaxed_when_ecc_disabled_and_allowed(self) -> None:
+        base = dict(
+            vram_errors=0,
+            ce_errors=0,
+            ecc_dram_dbe=0,
+            ecc_sram_dbe=0,
+            ecc_dram_sbe=0,
+            remapped_failure=False,
+            remapped_pending=False,
+            new_xids=[],
+            vram_stress_ran=True,
+            vram_stress_passed=True,
+            vram_coverage_ok=True,
+            dmesg_available=True,
+            remapped_available=True,
+            remapped_card_present=False,
+            expect_ecc=True,
+            ecc_counters_readable=False,
+            post_refresh_ok=True,
+        )
+        # ECC Disabled + allow_ecc_disabled=True -> PASS
+        r_ok = Q.classify_vram_health(**base, ecc_mode="Disabled", allow_ecc_disabled=True)
+        self.assertTrue(r_ok["passed"], r_ok)
+
+        # ECC Disabled + allow_ecc_disabled=False -> FAIL (both reasons)
+        r_deny = Q.classify_vram_health(**base, ecc_mode="Disabled", allow_ecc_disabled=False)
+        self.assertFalse(r_deny["passed"])
+        self.assertIn("remapped_rows_missing_or_na", r_deny["reasons"])
+        self.assertIn("a100_ecc_disabled", r_deny["reasons"])
+
+        # ECC Enabled + allow_ecc_disabled=True -> STILL FAILS on missing remapped rows!
+        r_en = Q.classify_vram_health(
+            **{**base, "ecc_counters_readable": True},
+            ecc_mode="Enabled",
+            allow_ecc_disabled=True,
+        )
+        self.assertFalse(r_en["passed"])
+        self.assertIn("remapped_rows_missing_or_na", r_en["reasons"])
+
+        # ECC unreadable + allow_ecc_disabled=True -> STILL FAILS!
+        r_na = Q.classify_vram_health(**base, ecc_mode="N/A", allow_ecc_disabled=True)
+        self.assertFalse(r_na["passed"])
+        self.assertIn("remapped_rows_missing_or_na", r_na["reasons"])
+        self.assertIn("ecc_mode_unreadable", r_na["reasons"])
+
+        # remapped_available=False (nvidia-smi query error) -> STILL FAILS!
+        r_qfail = Q.classify_vram_health(
+            **{**base, "remapped_available": False},
+            ecc_mode="Disabled",
+            allow_ecc_disabled=True,
+        )
+        self.assertFalse(r_qfail["passed"])
+        self.assertIn("remapped_rows_query_failed", r_qfail["reasons"])
+
+        # remapped_failure=True -> STILL FAILS!
+        r_rf = Q.classify_vram_health(
+            **{**base, "remapped_failure": True},
+            ecc_mode="Disabled",
+            allow_ecc_disabled=True,
+        )
+        self.assertFalse(r_rf["passed"])
+        self.assertIn("remapped_rows_failure=1", r_rf["reasons"])
+
+    def test_find_tool_binary_and_a100_40g_rom_in_ten_gb_folder(self) -> None:
+        cfg_dir = self.root / "cfg_cimp"
+        ten_gb_dir = cfg_dir / "ten-gb"
+        ten_gb_dir.mkdir(parents=True)
+        fake_nvf = ten_gb_dir / "nvflash"
+        fake_nvfk = ten_gb_dir / "nvflashk-k4"
+        for p in (fake_nvf, fake_nvfk):
+            p.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            p.chmod(0o755)
+
+        # Put a non-matching 0x20B5 (80 GB) ROM first alphabetically and a valid 0x20F1 ROM alongside it
+        rom_80g = ten_gb_dir / "00_a100_80g.rom"
+        _make_fake_a100_rom(rom_80g, 0x20B5)
+        rom_40g = ten_gb_dir / "92.00.90.00.08.rom"
+        _make_fake_a100_rom(rom_40g, 0x20F1)
+
+        with mock.patch.dict(os.environ, {"CIMP_CONFIG_DIR": str(cfg_dir), "PATH": ""}, clear=False):
+            # Called WITHOUT ws (ws=None), matching a100_vbios/inforom callers!
+            self.assertEqual(ST.find_tool_binary("nvflash"), str(fake_nvf.resolve()))
+            self.assertEqual(ST.find_tool_binary("nvflashk"), str(fake_nvfk.resolve()))
+            # Auto-discovery picks ONLY the validated 0x20F1 ROM, never the 0x20B5 ROM!
+            self.assertEqual(ST.find_a100_40g_rom(None), str(rom_40g.resolve()))
+            rom_40g.unlink()
+            self.assertEqual(ST.find_a100_40g_rom(None), "")
+
+        # Also confirm XDG_CONFIG_HOME is honored by tool, ROM, and rir._discover_deb discovery
+        xdg_root = self.root / "xdg_cfg"
+        xdg_debs = xdg_root / "cimp" / "ten-gb" / "debs"
+        xdg_debs.mkdir(parents=True)
+        fake_deb = xdg_debs / "gpu-unlock-dkms_1.0_all.deb"
+        fake_deb.write_bytes(b"deb")
+        env_xdg = {"XDG_CONFIG_HOME": str(xdg_root), "PATH": ""}
+        with mock.patch.dict(os.environ, env_xdg, clear=False):
+            os.environ.pop("CIMP_CONFIG_DIR", None)
+            self.assertEqual(RIR._discover_deb("gpu-unlock*.deb"), fake_deb.resolve())
+
+    def test_qualify_persists_qualified_pass_and_stage_only_when_full_run_passes(self) -> None:
+        ws = ST.FleetWorkspace.open(self.root / "ws_qual_stage")
+        SimMachine.init(ws, preset="clean", card_count=1, start_driverless=True)
+        with sim_session(ws) as sim:
+            bdf = sorted(sim.cards)[0]
+            snap1, _ = self._run_to_pass1_verified(ws, sim, bdf)
+            ecid = snap1["ecid"]
+            rom = self.root / "92.00.90.00.08.rom"
+            _make_fake_a100_rom(rom, 0x20F1)
+            AV.flash_a100_vbios(bdf, "a100-40g", rom, ws, yes_flash=True, interactive_tty=False)
+            sim.reboot(cold=True)
+            snap2 = IN.intake_card_driverless(bdf, ws)
+            p2 = BU.create_combined_plan(
+                snap2,
+                ws,
+                ff_opts=FP.FFPlanOptions(include_shaders=False, include_pcie=False, include_smspeed=False),
+            )
+            with mock.patch.object(BU.time, "sleep", lambda _s: None):
+                BU.execute_combined_burn(bdf, Path(p2["plan_path"]), ws, yes_burn=True)
+            sim.reboot(cold=True)
+            BU.verify_cold_boot(bdf, Path(p2["plan_path"]), ws)
+            IF.provision_inforom(bdf, self.root / "ifr_q", enable_ecc=True, dry_run=False, match_adapter_ids=True, ws=ws)
+            sim.reboot(cold=True)
+            self.assertEqual(ws.load_card(ecid)["stage"], "BURNED_NEEDS_QUALIFY")
+            self.assertFalse(bool(ws.load_card(ecid).get("qualified_pass")))
+
+            # Boot with nvidia driver loaded
+            sim.host["driverless"] = False
+            sim.host["loaded_gpu_modules"] = ["nvidia"]
+            sim.save()
+
+            # skip_vram=True must NOT mark qualified_pass=True
+            q_skip = Q.qualify_fleet(ws, target_bdf=bdf, skip_vram=True, min_pcie_gen=1, min_pcie_width=1)
+            self.assertTrue(q_skip["all_passed"])
+            self.assertFalse(bool(ws.load_card(ecid).get("qualified_pass")))
+
+            # Full qualify pass marks qualified_pass=True and stage=QUALIFIED_READY
+            q_full = Q.qualify_fleet(ws, target_bdf=bdf, skip_vram=False, min_pcie_gen=1, min_pcie_width=1)
+            self.assertTrue(q_full["all_passed"], q_full)
+            rec = ws.load_card(ecid)
+            self.assertTrue(rec["qualified_pass"])
+            self.assertEqual(rec["stage"], "QUALIFIED_READY")
+
+            # Subsequent failing qualify clears qualified_pass back to False
+            sim.set_fault(bdf, "leaky-idle", watts=88.0)
+            q_fail = Q.qualify_fleet(ws, target_bdf=bdf, skip_vram=False, min_pcie_gen=1, min_pcie_width=1)
+            self.assertFalse(q_fail["all_passed"])
+            self.assertFalse(ws.load_card(ecid)["qualified_pass"])
 
 if __name__ == "__main__":
     unittest.main()

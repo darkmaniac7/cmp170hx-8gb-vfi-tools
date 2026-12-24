@@ -42,12 +42,14 @@ if TOOLS_DIR not in sys.path:
     sys.path.insert(0, TOOLS_DIR)
 
 from ten_gb import constants as C  # noqa: E402
-from ten_gb.bar0 import normalize_bdf  # noqa: E402
+from ten_gb.bar0 import decode_ecid, normalize_bdf  # noqa: E402
+from ten_gb import constants as C10  # noqa: E402
 from ten_gb.state import (  # noqa: E402
     FleetWorkspace,
     _global_state_root,
     active_volatile_probe_taint,
     effective_manual_exclusions,
+    find_a100_40g_rom,
     get_burn_in_progress,
     get_pass1_cold_verify_receipt,
     get_pending_cold_verify,
@@ -118,7 +120,7 @@ HELP_10G: dict[int, list[tuple[str, str]]] = {
         ("[2] Pass2", "Generate Pass-2 column plan (ECC/remapper/FP64/TTU; requires Pass-1 receipt)."),
         ("[F] 48G", "Toggle --48g target (clean OPT_FBP_DEFECTIVE==0x000 6-stack dies only)."),
         ("[N/G/E]", "Toggle optional NVLink (--nvlink), MIG (--mig), or Media (--nvdec --nvjpg-ofa)."),
-        ("[X] DisOnly", "Toggle --disable-only for mixed-direction step-1 split plans."),
+        ("[X] DisOnly", "Toggle --disable-only for mixed-direction step-1 split plans (built with [1])."),
     ],
     4: [
         ("[D] DryRun", "Rebuild plan from live 512 OTP rows and verify simulator (zero writes)."),
@@ -131,9 +133,9 @@ HELP_10G: dict[int, list[tuple[str, str]]] = {
         ("[R] ROM", "Set HPE A100-PCIE-40GB VBIOS ROM path (e.g. 92.00.90.00.08)."),
         ("[P] Preflight", "Check PCIR, MMIO64, driverless state, bridge readiness, and nvflashk BDF."),
         ("[G/W/L]", "Inspect bridge ([G]), clamp/repair ([W], prompts REPAIR), restore LnkCtl2 ([L])."),
-        ("[D] DryFlash", "Run A100 VBIOS flash dry-run and BAR0 NV_PROM backup check."),
+        ("[D] DryFlash", "Run A100 flash dry-run (preflight, ROM/BDF, nvflashk --list, ECID/gates; no ROM write)."),
         ("[F] Flash", "Cross-flash A100-PCIE-40GB VBIOS (refused while verify owed or hold active)."),
-        ("[I/K/E]", "InfoROM dry-run ([I]), execute ([K], --match-img-ids), toggle Pass-2 ECC ([E])."),
+        ("[I/K/E]", "InfoROM dry-run ([I]), execute ([K], --match-img-ids), cycle ECC mode ([E]: OFF / ON / DISABLE)."),
     ],
     6: [
         ("[U] Qualify", "Run full `cimp diag qualify` gate (uses cold-verified SM record, no stale snap)."),
@@ -388,20 +390,27 @@ def collect_host_10g_snapshot(
             eff_g, eff_t = set(), set()
             excl_corrupt = str(exc)
         latest_intake_info: dict[str, Any] = {}
+        verified_ecc_locked_11 = False
+        verified_ecc_locked_reason = ""
         ip = rec.get("latest_intake")
         if ip and Path(ip).is_file():
             try:
                 snap = json.loads(Path(ip).read_text(encoding="utf-8"))
+                verified_ecc_locked_11, verified_ecc_locked_reason = _verified_10g_ecc_locked_11(snap, ecid)
                 latest_intake_info = {
                     "path": str(ip),
                     "utc": snap.get("utc", ""),
+                    "boot_id": str((snap.get("host") or {}).get("boot_id") or ""),
                     "mode": snap.get("mode", ""),
                     "dsov": snap.get("dsov"),
                     "devida": snap.get("devida", ""),
                     "sku_id": snap.get("sku_id", 0),
                     "sku_name": snap.get("sku_name", ""),
+                    "subsys_device": (snap.get("pci") or {}).get("subsys_device"),
+                    "gfw_boot": snap.get("gfw_boot", ""),
                     "free_ff_rows": snap.get("free_ff_rows"),
                     "ecc_locked_11": bool((snap.get("ecc_lock") or {}).get("ecc_locked_11")),
+                    "verified_ecc_locked_11": verified_ecc_locked_11,
                     "sms_now": (snap.get("sm") or {}).get("sms_now"),
                     "sms_ceiling": (snap.get("sm") or {}).get("sms_ceiling"),
                     "hbm": snap.get("hbm") or {},
@@ -413,6 +422,8 @@ def collect_host_10g_snapshot(
                 }
             except (OSError, ValueError):
                 latest_intake_info = {}
+                verified_ecc_locked_11 = False
+                verified_ecc_locked_reason = ""
         latest_plan_info: dict[str, Any] = {}
         pp = rec.get("latest_plan")
         if pp and Path(pp).is_file():
@@ -440,9 +451,13 @@ def collect_host_10g_snapshot(
             "sms_now": rec.get("sms_now"),
             "sms_ceiling": rec.get("sms_ceiling"),
             "ecc_locked_11": bool(rec.get("ecc_locked_11")),
+            "verified_ecc_locked_11": verified_ecc_locked_11,
+            "verified_ecc_locked_reason": verified_ecc_locked_reason,
             "candidate_48g": bool(rec.get("candidate_48g")),
             "candidate_48g_reason": rec.get("candidate_48g_reason"),
             "qualified_pass": bool(rec.get("qualified_pass")),
+            "vbios_flashed": rec.get("vbios_flashed") if isinstance(rec.get("vbios_flashed"), dict) else None,
+            "last_inforom": rec.get("last_inforom") if isinstance(rec.get("last_inforom"), dict) else None,
             "latest_intake": latest_intake_info,
             "latest_plan": latest_plan_info,
             "manual_exclude_gpcs": sorted(eff_g),
@@ -482,7 +497,76 @@ def collect_host_10g_snapshot(
         "workspace_cards": cards_out,
         "global_blockers": global_blockers,
         "volatile_probe_taint": bool(host_taint),
+        "discovered_a100_40g_rom": find_a100_40g_rom(ws),
     }
+
+
+def _verified_10g_ecc_locked_11(snap_obj: Any, expected_ecid: str) -> tuple[bool, str]:
+    """Fail-closed verification from saved driverless 512-row OTP intake that this exact ECID is (1,1) ECC-locked."""
+    if not isinstance(snap_obj, dict) or not expected_ecid:
+        return False, ""
+    if str(snap_obj.get("mode") or "") != "driverless":
+        return False, ""
+    if str(snap_obj.get("ecid") or "").strip() != expected_ecid:
+        return False, ""
+    ecid_w_raw = snap_obj.get("ecid_words")
+    if not isinstance(ecid_w_raw, dict):
+        return False, ""
+    try:
+        ecid_w = {
+            k: (int(v, 0) if isinstance(v, str) else int(v))
+            for k, v in ecid_w_raw.items()
+        }
+        dec_human, _ = decode_ecid(ecid_w)
+    except Exception:
+        return False, ""
+    if dec_human != expected_ecid:
+        return False, ""
+    rows = snap_obj.get("rows_512")
+    if not isinstance(rows, list) or len(rows) != 512:
+        return False, ""
+    try:
+        r6 = int(rows[6], 0) if isinstance(rows[6], str) else int(rows[6])
+        r7 = int(rows[7], 0) if isinstance(rows[7], str) else int(rows[7])
+    except (ValueError, TypeError):
+        return False, ""
+    if r6 == 0xFFFFFFFF or r7 == 0xFFFFFFFF:
+        return False, ""
+    ecc_lock_meta = snap_obj.get("ecc_lock")
+    if isinstance(ecc_lock_meta, dict) and ecc_lock_meta.get("ecc_locked_11") is False:
+        return False, ""
+    b6 = (r6 >> 29) & 1
+    b7 = (r7 >> 29) & 1
+    if b6 == 1 or b7 == 1:
+        return True, f"verified OTP rows 6/7 b29=({b6},{b7}) (1,1) ECC-locked die"
+    return False, ""
+
+
+def _is_intake_stale_after_vbios_flash(ws: dict[str, Any]) -> bool:
+    """Return True if VBIOS was flashed and latest intake does not yet reflect a cold-booted A100 VBIOS."""
+    vf = ws.get("vbios_flashed")
+    if not isinstance(vf, dict):
+        return False
+    li = ws.get("latest_intake")
+    if not isinstance(li, dict) or not li:
+        return True
+    vf_boot = str(vf.get("boot_id") or "").strip()
+    li_boot = str(li.get("boot_id") or "").strip()
+    if vf_boot and li_boot and vf_boot == li_boot:
+        return True
+    sub_raw = li.get("subsys_device")
+    try:
+        sub_val = int(sub_raw, 0) if isinstance(sub_raw, str) else int(sub_raw or 0)
+    except (ValueError, TypeError):
+        sub_val = 0
+    gfw_raw = li.get("gfw_boot")
+    try:
+        gfw_val = int(gfw_raw, 0) if isinstance(gfw_raw, str) else int(gfw_raw or 0)
+    except (ValueError, TypeError):
+        gfw_val = 0
+    if sub_val not in C10.A100_40G_SUBSYS_ALLOWLIST or gfw_val != 0x000003FF:
+        return True
+    return False
 
 
 def _validate_rom_path(raw: str) -> tuple[bool, str]:
@@ -663,7 +747,9 @@ class TenGBUIState:
 
         # Flash options (Stage 5)
         self.rom_path: str = str(self.eff.get("a100_40g_rom") or "").strip()
+        self._rom_auto_discovered: bool = False
         self.inforom_enable_ecc: bool = False
+        self.inforom_disable_ecc: bool = False
         self.multi_card_index: int | None = None
         self._used_direct_tty: bool = False
 
@@ -699,12 +785,29 @@ class TenGBUIState:
         if reason:
             self.log(reason, "yellow")
 
+    def cycle_inforom_ecc_mode(self) -> str:
+        """Cycle Stage 5 InfoROM ECC mode: OFF (--no-ecc) -> ON (--enable-ecc) -> DISABLE (--disable-ecc)."""
+        if not self.inforom_enable_ecc and not self.inforom_disable_ecc:
+            self.inforom_enable_ecc = True
+            self.inforom_disable_ecc = False
+            self.log("InfoROM EEN=ON (Pass 2, --enable-ecc).", "cyan")
+            return "enable"
+        if self.inforom_enable_ecc:
+            self.inforom_enable_ecc = False
+            self.inforom_disable_ecc = True
+            self.log("InfoROM DISABLE (--disable-ecc): WARNING - ECC is ON now, this will turn it OFF!", "yellow")
+            return "disable"
+        self.inforom_enable_ecc = False
+        self.inforom_disable_ecc = False
+        self.log("InfoROM EEN=OFF (Pass 1 IMG sync, --no-ecc; refuses if ECC is currently ON).", "cyan")
+        return "keep_off"
+
     def toggle_plan_option(self, attr: str, label: str) -> None:
         cur = bool(getattr(self, attr))
         setattr(self, attr, not cur)
         had_plan = self.active_plan is not None
         self.invalidate_plan()
-        note = " (active plan cleared; rebuild Pass 1)" if had_plan else ""
+        note = " (active plan cleared; rebuild plan)" if had_plan else ""
         self.log(f"{label} toggled {'ON' if not cur else 'OFF'}{note}.", "cyan")
 
     def select_index(self, new_idx: int) -> None:
@@ -1139,6 +1242,15 @@ class TenGBUIState:
         self.driver_detail = str(snap.get("driver_detail") or "unknown")
         self.global_blockers = list(snap.get("global_blockers") or [])
         self.host_taint = bool(snap.get("volatile_probe_taint"))
+        if not self.rom_path:
+            disc_rom = str(snap.get("discovered_a100_40g_rom") or "").strip()
+            if not disc_rom and self.target == "bench":
+                disc_rom = find_a100_40g_rom(None)
+            if disc_rom:
+                ok_r, norm_r = _validate_rom_path(disc_rom)
+                if ok_r:
+                    self.rom_path = norm_r
+                    self._rom_auto_discovered = True
         pci_cards = list(snap.get("pci_cards") or [])
         unr = int(snap.get("unreadable_count") or 0)
         other_nv = list(snap.get("other_nvidia_ids") or ())
@@ -1307,9 +1419,15 @@ class TenGBUIState:
             if not row.get("ecid"):
                 return None, f"REFUSED ({action}): card {row['bdf']} has no intake ECID yet; run Stage 1 [I] Intake first."
             if not allow_post_cycle and self._cold_cycle_needs_reintake and self._is_cached_row(row):
+                pend_r = (row.get("ws") or {}).get("pending_cold_verify")
+                if isinstance(pend_r, dict) and pend_r.get("kind") == "rir":
+                    return None, (
+                        f"REFUSED ({action}): cold power cycle completed after RIR burn; run Stage 1 [I] Intake "
+                        f"(or Stage 2 [I] Re-Intake) to confirm DSOV=0 and card identity at {row['bdf']} first."
+                    )
                 return None, (
                     f"REFUSED ({action}): cold power cycle completed; run Stage 1 [I] Intake "
-                    f"(or Stage 4 [V] Verify Cold) to confirm live card identity at {row['bdf']} first."
+                    f"(or Stage 4 [V] Verify Cold after an OTP burn) to confirm live card identity at {row['bdf']} first."
                 )
         return row, ""
 
@@ -1320,7 +1438,14 @@ class TenGBUIState:
                 f"REFUSED ({action}): DO NOT COLD-BOOT or flash while partial-burn hold / burn-in-progress "
                 f"is active on {row.get('ecid') or row.get('bdf')}. Inspect journal ([H]) first."
             )
-        if ws.get("pending_cold_verify"):
+        pend = ws.get("pending_cold_verify")
+        if pend:
+            if isinstance(pend, dict) and pend.get("kind") == "rir":
+                return (
+                    f"REFUSED ({action}): RIR DSOV unlock cold-boot verification is still pending on "
+                    f"{row.get('ecid') or row.get('bdf')}. Cold-cycle ([C]), then run Stage 1 [I] Intake "
+                    "(or Stage 2 [I] Re-Intake) first."
+                )
             return (
                 f"REFUSED ({action}): Pass-1/burn cold-boot verification is still pending on "
                 f"{row.get('ecid') or row.get('bdf')}. Run Stage 4 [V] VerifyCold on a cold boot first."
@@ -1474,30 +1599,35 @@ class TenGBUIState:
             return 1
         ecid = _validate_ecid(row["ecid"])
         opts_snapshot = self.current_plan_options()
-        args = ["plan", "--ecid", ecid, "--pass", str(pass_num), "--json"]
-        if pass_num == 1:
-            if self.opt_48g:
-                args.append("--48g")
-            if self.opt_nvlink:
-                args.append("--nvlink")
-            if self.opt_mig:
-                args.append("--mig")
-            if self.opt_media:
-                args += ["--nvdec", "--nvjpg-ofa"]
-            if self.opt_disable_only:
-                args.append("--disable-only")
+        is_disable_only = (pass_num == 1) and bool(self.opt_disable_only)
+        plan_title_prefix = "DISABLE-ONLY" if is_disable_only else f"PASS {pass_num}"
+        plan_log_prefix = "Disable-Only" if is_disable_only else f"Pass-{pass_num}"
+        if is_disable_only:
+            # R20-4: Omit --pass 1 (which forces A100 rebrand) and enable flags for pure disable-only split plans.
+            args = ["plan", "--ecid", ecid, "--disable-only", "--json"]
+        else:
+            args = ["plan", "--ecid", ecid, "--pass", str(pass_num), "--json"]
+            if pass_num == 1:
+                if self.opt_48g:
+                    args.append("--48g")
+                if self.opt_nvlink:
+                    args.append("--nvlink")
+                if self.opt_mig:
+                    args.append("--mig")
+                if self.opt_media:
+                    args += ["--nvdec", "--nvjpg-ofa"]
         rc, out, err_s = self.run_captured("cimp_10g", args)
         if rc != 0:
             combined = (out + ("\n" + err_s if err_s else "")).strip()
-            self.set_output(f"PASS {pass_num} PLAN REFUSED", combined)
+            self.set_output(f"{plan_title_prefix} PLAN REFUSED", combined)
             first = (err_s.strip().splitlines() or out.strip().splitlines() or [f"rc={rc}"])[-1][:95]
-            self.log(f"Plan refused/failed (rc={rc}): {first}", "red")
+            self.log(f"{plan_log_prefix} plan refused/failed (rc={rc}): {first}", "red")
             return rc
         try:
             pl = json.loads(out.strip())
         except ValueError:
             # Fallback if unit test returned non-JSON stub text
-            self.set_output(f"PASS {pass_num} STRICT-ORDER PLAN", out.strip())
+            self.set_output(f"{plan_title_prefix} STRICT-ORDER PLAN", out.strip())
             self.log("Plan returned non-JSON output; active plan not armed.", "red")
             return 1
         col_problems = (pl.get("column") or {}).get("problems") or []
@@ -1508,8 +1638,9 @@ class TenGBUIState:
         ff = pl.get("ff") or {}
         summ = ff.get("summary") or {}
         col = pl.get("column") or {}
+        eff_plan_kind = str(pl.get("pass_kind") or ("disable_only" if is_disable_only else f"pass_{pass_num}"))
         lines = [
-            f"10GB Plan ({ecid}, {pl.get('pass_kind', f'pass_{pass_num}')}): {plan_path}",
+            f"10GB Plan ({ecid}, {eff_plan_kind}): {plan_path}",
             f"  SMs: {summ.get('sm_before')} -> {summ.get('sm_after')} | FBP: {summ.get('fbp_before')} -> {summ.get('fbp_after')} | DEVIDA: {summ.get('devida_before')} -> {summ.get('devida_after')}",
             f"  FF records: {len(ff.get('records') or [])} | Column pending: {col.get('pending_count', 0)} (ecc_locked_11={col.get('ecc_locked_11')})",
             f"  Options: 48g={opts_snapshot['opt_48g']} nvlink={opts_snapshot['opt_nvlink']} mig={opts_snapshot['opt_mig']} media={opts_snapshot['opt_media']} dis_only={opts_snapshot['opt_disable_only']}",
@@ -1519,7 +1650,7 @@ class TenGBUIState:
         for op in col.get("ops") or []:
             if not op.get("already_satisfied"):
                 lines.append(f"    [COL] row {op['row']} delta=0x{int(op['delta']):08X} {','.join(op.get('fields') or [])}")
-        self.set_output(f"PASS {pass_num} STRICT-ORDER PLAN", "\n".join(lines))
+        self.set_output(f"{plan_title_prefix} STRICT-ORDER PLAN", "\n".join(lines))
         if col_problems or not plan_path:
             self.log("Plan has column guard problems or missing path; not armed.", "red")
             return 1
@@ -1529,7 +1660,8 @@ class TenGBUIState:
             "ecid": str(pl.get("ecid") or ecid),
             "bdf": str(row.get("bdf") or ""),
             "pass_num": pass_num,
-            "plan_kind": str(pl.get("pass_kind") or f"pass_{pass_num}"),
+            "disable_only": is_disable_only,
+            "plan_kind": eff_plan_kind,
             "options": opts_snapshot,
             "ff_count": len(ff.get("records") or []),
             "col_pending": int(col.get("pending_count", 0)),
@@ -1540,7 +1672,7 @@ class TenGBUIState:
         self.last_plan_ecid = self.active_plan["ecid"]
         self.last_plan_pass = pass_num
         self.refresh_state()
-        self.log(f"Pass-{pass_num} plan verified & armed ({self.active_plan['ff_count']} FF, {self.active_plan['col_pending']} col). Press [Enter] for Stage 4.", "green")
+        self.log(f"{plan_log_prefix} plan verified & armed ({self.active_plan['ff_count']} FF, {self.active_plan['col_pending']} col). Press [Enter] for Stage 4.", "green")
         return 0
 
     def _validate_active_plan_for_row(self, row: dict[str, Any]) -> tuple[dict[str, Any] | None, str]:
@@ -1596,8 +1728,9 @@ class TenGBUIState:
                 self.log("Burn dry-run PASS (0 rows written)." if rc == 0 else f"Burn dry-run REFUSED/FAILED (rc={rc}).", "green" if rc == 0 else "red")
             return rc
         opts = ap.get("options") or {}
+        plan_tag = "Disable-Only" if (ap.get("disable_only") or ap.get("plan_kind") == "disable_only") else f"Pass {ap['pass_num']}"
         opt_summary = (
-            f"Pass {ap['pass_num']} ({ap['plan_kind']}) | FF={ap['ff_count']} Col={ap['col_pending']} | "
+            f"{plan_tag} ({ap['plan_kind']}) | FF={ap['ff_count']} Col={ap['col_pending']} | "
             f"FBP->{ap['target_fbp']} DEVID->{ap['target_devida']} | "
             f"48g={opts.get('opt_48g')} nvlink={opts.get('opt_nvlink')} mig={opts.get('opt_mig')} "
             f"media={opts.get('opt_media')} dis_only={opts.get('opt_disable_only')} | "
@@ -1635,9 +1768,22 @@ class TenGBUIState:
         bdf = normalize_bdf(row["bdf"])
         ws = row.get("ws") or {}
         pend = ws.get("pending_cold_verify") or {}
+        if isinstance(pend, dict) and pend.get("kind") == "rir":
+            self.log(
+                "REFUSED: pending gate is an RIR unlock (not an OTP burn plan). "
+                "Cold-cycle ([C]), then run Stage 1 [I] Intake (or Stage 2 [I] Re-Intake).",
+                "red",
+            )
+            return 1
+        pend_det = pend.get("details") if isinstance(pend, dict) and isinstance(pend.get("details"), dict) else {}
+        pend_plan_path = str(
+            pend_det.get("plan_path")
+            or (pend.get("plan_path") if isinstance(pend, dict) else "")
+            or ""
+        ).strip()
         plan_path = (
-            (self.active_plan["path"] if (self.active_plan and self.active_plan.get("ecid") == row.get("ecid")) else "")
-            or str(pend.get("plan_path") or "")
+            pend_plan_path
+            or (self.active_plan["path"] if (self.active_plan and self.active_plan.get("ecid") == row.get("ecid")) else "")
             or str((ws.get("latest_plan") or {}).get("path") or "")
         )
         if not plan_path:
@@ -1684,6 +1830,29 @@ class TenGBUIState:
             self.refresh_state()
             self.log("Cold power cycle completed." if rc == 0 else f"Cold power cycle refused/exited rc={rc}.", "green" if rc == 0 else "red")
             return rc
+        if self.target == "bench":
+            bh = str(self.eff.get("bench_host") or "remote-bench").strip()
+            bu = str(self.eff.get("bench_user") or "root").strip()
+            self.session_intaked_bdfs.clear()
+            self._cold_cycle_needs_reintake = True
+            self.invalidate_plan()
+            self.set_output(
+                f"REMOTE BENCH MANUAL COLD CYCLE ({bh})",
+                "\n".join([
+                    f"Target is REMOTE BENCH {bh} (power={power_mode or 'manual'}).",
+                    "DO NOT power off THIS controller machine!",
+                    "",
+                    f"To complete an S5/AC cold power cycle on remote bench {bh} so newly burned fuses latch:",
+                    f"  1. Power off ONLY remote bench {bh} (e.g. `ssh {bu}@{bh} sudo poweroff`,",
+                    "     or use the bench's physical power button, PSU switch, or out-of-band IPMI).",
+                    "  2. Wait >= 45s (for full AC discharge, switch off the bench PSU or unplug AC).",
+                    f"  3. Boot remote bench {bh} back into driverless mode.",
+                    "  4. Back here in CiMP, run Stage 1 [I] Intake (after RIR or VBIOS flash)",
+                    "     or Stage 4 [V] VerifyCold (after OTP burn).",
+                ]),
+            )
+            self.log(f"Manual cold cycle required on REMOTE bench {bh} (do NOT power off this controller).", "yellow")
+            return 0
         self.set_output(
             "LOCAL COLD POWER CYCLE INSTRUCTIONS",
             "\n".join([
@@ -1695,7 +1864,7 @@ class TenGBUIState:
                 "  2. Power off the machine completely (`sudo poweroff`) and wait >= 45s.",
                 "     (For full AC discharge, switch off PSU / unplug AC or IPMI chassis power cycle.)",
                 "  3. Boot back into driverless mode and run `./cimp start` again.",
-                "  4. Run Stage 2 [I] Re-Intake (after RIR) or Stage 4 [V] VerifyCold (after OTP burn).",
+                "  4. Run Stage 1 [I] Intake (after RIR or VBIOS flash) or Stage 4 [V] VerifyCold (after OTP burn).",
             ]),
         )
         self.log("Local host: follow S5/AC cold power-off instructions shown in panel.", "yellow")
@@ -1809,7 +1978,7 @@ class TenGBUIState:
         )
         self.refresh_state()
         if rc == 0:
-            self.log("A100 VBIOS flashed: perform a full S5/AC cold power cycle before InfoROM IMG update.", "green")
+            self.log("A100 VBIOS flashed: perform an S5/AC cold power cycle, run Stage 1 [I] Intake, then Stage 5 [I]/[K] InfoROM (EEN OFF).", "green")
         else:
             self.log(f"A100 VBIOS flash failed/refused (rc={rc}).", "red")
         return rc
@@ -1828,22 +1997,45 @@ class TenGBUIState:
         args = ["a100", "inforom", "--bdf", bdf, "--match-img-ids"]
         if self.inforom_enable_ecc:
             args.append("--enable-ecc")
+            banner_txt = f"Provision A100 InfoROM on {bdf} (EEN=ON, --enable-ecc)"
+        elif self.inforom_disable_ecc:
+            args.append("--disable-ecc")
+            banner_txt = (
+                f"WARNING: ECC is ON now, this will turn it OFF!\n"
+                f"Provision A100 InfoROM on {bdf} (--disable-ecc; type `DISABLE ECC {bdf}` to confirm)"
+            )
         else:
             args.append("--no-ecc")
+            banner_txt = f"Provision A100 InfoROM on {bdf} (Pass-1 IMG sync, --no-ecc; refuses if ECC is currently ON)"
         if not execute:
             rc, out, err_s = self.run_captured("cimp_10g", args)
-            self.set_output("INFOROM PROVISIONING DRY-RUN", (out + ("\n" + err_s if err_s else "")).strip())
-            self.log("InfoROM dry-run OK." if rc == 0 else f"InfoROM dry-run REFUSED (rc={rc}).", "green" if rc == 0 else "red")
+            combined_dry = (out + ("\n" + err_s if err_s else "")).strip()
+            self.set_output("INFOROM PROVISIONING DRY-RUN", combined_dry)
+            if rc == 0 and "ECC is ON now, this will turn it OFF" in combined_dry:
+                self.log("InfoROM dry-run WARNING: ECC is ON now, this will turn it OFF ([E] -> DISABLE to confirm).", "yellow")
+            else:
+                self.log("InfoROM dry-run OK." if rc == 0 else f"InfoROM dry-run REFUSED (rc={rc}).", "green" if rc == 0 else "red")
             return rc
+        prev_ifr = (row.get("ws") or {}).get("last_inforom") or {}
+        prev_ifr_tok = str(prev_ifr.get("run_id") or prev_ifr.get("utc") or "")
         rc = self.run_interactive(
             scr,
             "cimp_10g",
             args + ["--execute"],
-            banner=f"Provision A100 InfoROM on {bdf} (EEN={'ON' if self.inforom_enable_ecc else 'OFF'})",
+            banner=banner_txt,
         )
         self.refresh_state()
         if rc == 0:
-            self.log("InfoROM updated: perform a full S5/AC cold power cycle so changes take effect.", "green")
+            new_row = self.selected_row() or {}
+            new_ifr = (new_row.get("ws") or {}).get("last_inforom") or {}
+            new_ifr_tok = str(new_ifr.get("run_id") or new_ifr.get("utc") or "")
+            if new_ifr_tok and new_ifr_tok != prev_ifr_tok:
+                if new_ifr.get("flashed"):
+                    self.log("InfoROM updated (flashed): perform a full S5/AC cold power cycle so changes take effect.", "green")
+                else:
+                    self.log("InfoROM already up to date (no write needed).", "cyan")
+            else:
+                self.log("InfoROM command finished (check terminal output; if flashed=True, perform an S5/AC cold power cycle).", "green")
         else:
             self.log(f"InfoROM provisioning failed/refused (rc={rc}).", "red")
         return rc
@@ -1855,10 +2047,27 @@ class TenGBUIState:
             return 1
         bdf = normalize_bdf(row["bdf"])
         timeout_s = 600
+        auto_ecc_notice = ""
         if subcmd == "qualify":
             # Do NOT pass --snapshot with DSOV=0 intake (cimp_diag._load_snapshot rejects DSOV=0);
             # qualify automatically validates SM count against the card's cold-verify record.
             args = ["qualify", "--bdf", bdf]
+            ws_q = row.get("ws") or {}
+            can_auto_allow_ecc_dis = (
+                bool(row.get("ecid"))
+                and not row.get("ambiguous")
+                and not row.get("offline")
+                and bool(ws_q.get("verified_ecc_locked_11"))
+                and not ws_q.get("partial_hold")
+                and not ws_q.get("burn_in_progress")
+                and not ws_q.get("pending_cold_verify")
+                and not ws_q.get("volatile_probe_taint")
+                and not self.host_taint
+            )
+            if can_auto_allow_ecc_dis:
+                args.append("--allow-ecc-disabled")
+                why_ecc = str(ws_q.get("verified_ecc_locked_reason") or "verified (1,1) ECC-locked die")
+                auto_ecc_notice = f"[AUTO-ECC] Passed --allow-ecc-disabled ({why_ecc})."
             min_gen = self.eff.get("diag_min_pcie_gen")
             min_w = self.eff.get("diag_min_pcie_width")
             settle = self.eff.get("diag_idle_settle_s")
@@ -1887,9 +2096,13 @@ class TenGBUIState:
             self.log(f"Unknown diag command {subcmd!r}", "red")
             return 1
         rc, out, err_s = self.run_captured("cimp_diag", args, timeout=timeout_s)
-        self.set_output(f"DIAG: {subcmd.upper()} ({bdf})", (out + ("\n" + err_s if err_s else "")).strip())
+        combined_diag = (out + ("\n" + err_s if err_s else "")).strip()
+        if auto_ecc_notice:
+            combined_diag = auto_ecc_notice + ("\n" + combined_diag if combined_diag else "")
+        self.set_output(f"DIAG: {subcmd.upper()} ({bdf})", combined_diag)
         self.refresh_state()
-        self.log(f"Diag {subcmd} PASSED." if rc == 0 else f"Diag {subcmd} FAILED/REFUSED (rc={rc}).", "green" if rc == 0 else "red")
+        ecc_tail = " (--allow-ecc-disabled: verified ECC-locked die)" if auto_ecc_notice else ""
+        self.log(f"Diag {subcmd} PASSED{ecc_tail}." if rc == 0 else f"Diag {subcmd} FAILED/REFUSED (rc={rc}){ecc_tail}.", "green" if rc == 0 else "red")
         return rc
 
 
@@ -2140,32 +2353,46 @@ def _next_guidance(st: TenGBUIState) -> tuple[str, str]:
     if row.get("ambiguous"):
         return f"{row.get('ambiguous_note') or 'Slot identity ambiguous'}; press [I] Driverless Intake first.", "yellow"
     ws = row.get("ws") or {}
-    if ws.get("pending_cold_verify"):
+    pend = ws.get("pending_cold_verify")
+    if pend:
+        if isinstance(pend, dict) and pend.get("kind") == "rir":
+            return "RIR COLD CYCLE OWED: perform S5/AC cold cycle ([C]) then Stage 1 [I] Intake (or Stage 2 [I]) so DSOV=0 latches.", "yellow"
         return "COLD VERIFY OWED: perform S5/AC cold cycle ([C]) then Stage 4 [V] VerifyCold before flashing.", "yellow"
+    stale_after_flash = _is_intake_stale_after_vbios_flash(ws)
     if st.stage == 1:
         if not row.get("ecid"):
             return "Press [I] Driverless Intake (or [P] LivePeek if nvidia is loaded) to dump 512+8 fuse rows.", "cyan"
+        if stale_after_flash:
+            return "VBIOS FLASHED: after cold cycle, press [I] Intake before Stage 5 [I]/[K] InfoROM and Stage 3 [2] Pass 2.", "yellow"
         if st._is_cached_row(row):
             return "CACHED record (unverified this session): press [I] Intake (or Stage 4 [V] VerifyCold after a cold cycle).", "yellow"
         if row.get("dsov") == 1 and row.get("device_id") == 0x2082:
             return "DSOV=1 (locked): press [Enter] for Stage 2 Software RIR Unlock (NO Pico required).", "green"
+        if row.get("stage") == "PASS1_VERIFIED_NEEDS_FLASH":
+            return "Pass 1 verified: press [5] for Stage 5 HPE A100-PCIE-40GB VBIOS Flash.", "green"
         return "DSOV=0 (open): press [Enter] to skip RIR and go straight to Stage 3 TPC & Plan.", "green"
     if st.stage == 2:
         if st._is_cached_row(row):
             return "CACHED record (unverified this session): press [I] Intake (or Stage 4 [V] VerifyCold after a cold cycle).", "yellow"
         if row.get("dsov") == 0:
             return "DSOV=0 already unlocked! Press [Enter] for Stage 3: TPC Matrix & Strict-Order Plan.", "green"
-        return "Run [D] DryRun, then [B] BurnRIR (software RIR, NO Pico), then [C] ColdCycle + [I] ReIntake.", "cyan"
+        return "Run [D] DryRun, then [B] BurnRIR (software RIR, NO Pico), then [C] ColdCycle + Stage 1 [I] Intake.", "cyan"
     if st.stage == 3:
+        if stale_after_flash:
+            return "STALE INTAKE after VBIOS flash: press Stage 1 [I] Intake on the cold boot before building [2] Pass 2.", "yellow"
         if st.active_plan and st.active_plan.get("ecid") == row.get("ecid"):
             return "Plan verified & matches toggles! Press [Enter] for Stage 4: Dry-Run & Burn OTP.", "green"
+        if st.opt_disable_only:
+            return "Disable-Only ON: press [1] to build a --disable-only split plan (or [X] to turn off).", "cyan"
         return "Optionally edit [M] 8x8 TPC Matrix, then build [1] Pass 1 (FF+DEVID) or [2] Pass 2 (Cols).", "cyan"
     if st.stage == 4:
         return "Run [D] DryRun first, then [B] BurnOTP (interactive TTY confirm), [C] ColdCycle, [V] VerifyCold.", "cyan"
     if st.stage == 5:
+        if stale_after_flash:
+            return "VBIOS flashed: cold-cycle ([C]), run Stage 1 [I] Intake, then [I]/[K] InfoROM (EEN OFF) before Pass 2.", "yellow"
         if not st.rom_path:
             return "Press [R] to set HPE A100-PCIE-40GB ROM path (92.00.90.00.08), then [P] Preflight.", "yellow"
-        return "Run [P] Preflight + [G] Bridge, then [D] DryFlash -> [F] Flash -> cold boot -> [I]/[K] InfoROM.", "cyan"
+        return "Run [P] Preflight + [G] Bridge, then [D] DryFlash -> [F] Flash -> [C] ColdCycle -> Stage 1 [I] Intake -> [I]/[K] InfoROM.", "cyan"
     return "Run [U] Full Qualification (or [S] SMCheck / [V] VRAMStress / [B] Blackbox) with nvidia loaded.", "cyan"
 
 
@@ -2292,9 +2519,14 @@ def _draw_10g_ui(scr, st: TenGBUIState, col: dict[str, int]) -> None:
             y += 1
             _safe_add(scr, y, 4, f"[E] Media (NVDEC/JPG):    {'ON' if st.opt_media else 'OFF'}", 0, lw - 2)
             y += 1
-            _safe_add(scr, y, 4, f"[X] Disable-Only split:   {'ON' if st.opt_disable_only else 'OFF'}", 0, lw - 2)
+            _safe_add(scr, y, 4, f"[X] Disable-Only split:   {'ON (key [1] builds --disable-only)' if st.opt_disable_only else 'OFF'}", 0, lw - 2)
             y += 2
-            _safe_add(scr, y, 2, "Build: [1] Pass 1 (FF + DEVID=0x20F1, 0 cols)  [2] Pass 2 (Cols)", col["green"], lw)
+            build_lbl = (
+                "Build: [1] Disable-Only Plan (--disable-only, 0 cols)  [2] Pass 2 (Cols)"
+                if st.opt_disable_only
+                else "Build: [1] Pass 1 (FF + DEVID=0x20F1, 0 cols)  [2] Pass 2 (Cols)"
+            )
+            _safe_add(scr, y, 2, build_lbl, col["green"], lw)
             y += 1
 
     elif st.stage == 4:
@@ -2306,7 +2538,8 @@ def _draw_10g_ui(scr, st: TenGBUIState, col: dict[str, int]) -> None:
             y += 1
             ap = st.active_plan
             if ap and ap.get("ecid") == row.get("ecid"):
-                _safe_add(scr, y, 2, f"Plan:    Pass {ap['pass_num']} ({ap['ff_count']} FF, {ap['col_pending']} col) sha={ap.get('sha256', '')[:12]}", col["green"], lw)
+                p_lbl = "Disable-Only" if (ap.get("disable_only") or ap.get("plan_kind") == "disable_only") else f"Pass {ap['pass_num']}"
+                _safe_add(scr, y, 2, f"Plan:    {p_lbl} ({ap['ff_count']} FF, {ap['col_pending']} col) sha={ap.get('sha256', '')[:12]}", col["green"], lw)
             else:
                 _safe_add(scr, y, 2, "Plan:    (none armed - build in Stage 3)", col["yellow"], lw)
             y += 1
@@ -2336,9 +2569,24 @@ def _draw_10g_ui(scr, st: TenGBUIState, col: dict[str, int]) -> None:
         if row:
             _safe_add(scr, y, 2, f"Card:    {row['bdf']}  PCI={row['device_hex']} ({row['sku_name']})", col["title"], lw)
             y += 1
-            _safe_add(scr, y, 2, f"ROM:     {st.rom_path or '(unset - press [R] to set 92.00.90.00.08 ROM)'}", col["green"] if st.rom_path else col["yellow"], lw)
+            rom_disp = f"{st.rom_path} (auto)" if (st.rom_path and st._rom_auto_discovered) else (st.rom_path or "(unset - press [R] to set 92.00.90.00.08 ROM)")
+            _safe_add(scr, y, 2, f"ROM:     {rom_disp}", col["green"] if st.rom_path else col["yellow"], lw)
             y += 1
-            _safe_add(scr, y, 2, f"InfoROM: EEN={'ON (Pass 2, --enable-ecc)' if st.inforom_enable_ecc else 'OFF (Pass 1, --no-ecc)'} ([E] toggle)", 0, lw)
+            ws5 = row.get("ws") or {}
+            card_een_on = ((ws5.get("last_inforom") or {}).get("een_enabled_after") is True)
+            if st.inforom_enable_ecc:
+                ifr_line = "InfoROM: EEN=ON (Pass 2, --enable-ecc) ([E] cycle)"
+                ifr_col = 0
+            elif st.inforom_disable_ecc:
+                ifr_line = "InfoROM: DISABLE (--disable-ecc) - ECC is ON now, this will turn it OFF ([E] cycle)"
+                ifr_col = col["red"]
+            elif card_een_on:
+                ifr_line = "InfoROM: OFF (--no-ecc; ECC is ON now, [K] refuses unless [E] ON or DISABLE)"
+                ifr_col = col["yellow"]
+            else:
+                ifr_line = "InfoROM: EEN=OFF (Pass 1 IMG sync, --no-ecc) ([E] cycle)"
+                ifr_col = 0
+            _safe_add(scr, y, 2, ifr_line, ifr_col, lw)
             y += 2
             _safe_add(scr, y, 2, "1. [P] Preflight (PCIR, MMIO64, bridge, nvflashk BDF)", 0, lw)
             y += 1
@@ -2643,12 +2891,12 @@ def _curses_10g_loop(scr, st: TenGBUIState, real_scr: bool) -> Any:
                     ok_r, val = _validate_rom_path(ans)
                     if ok_r:
                         st.rom_path = val
+                        st._rom_auto_discovered = False
                         st.log(f"ROM set: {val}", "green")
                     else:
                         st.log(f"Invalid ROM path: {val}", "red")
             elif ch in (ord("e"), ord("E")):
-                st.inforom_enable_ecc = not st.inforom_enable_ecc
-                st.log(f"InfoROM EEN={'ON (Pass 2, --enable-ecc)' if st.inforom_enable_ecc else 'OFF (Pass 1, --no-ecc)'}.", "cyan")
+                st.cycle_inforom_ecc_mode()
             elif ch in (ord("p"), ord("P")):
                 st.action_a100_preflight()
             elif ch in (ord("g"), ord("G")):

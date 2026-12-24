@@ -4084,5 +4084,611 @@ class TestSeq23F1F2(unittest.TestCase):
                 self.assertFalse(st._card_label_is_fallback)
                 self.assertEqual(st.plan_path, str(plan_p.resolve()))
 
+
+class _FakeTtyStdin(io.StringIO):
+    def isatty(self) -> bool:
+        return True
+
+
+def _make_valid_pcir_rom(path: Path, devid: int = 0x20F1, ver: bytes = b"92.00.90.00.08") -> None:
+    buf = bytearray(0x40000)
+    buf[0:2] = b"\x55\xAA"
+    buf[0x18:0x1A] = (0x40).to_bytes(2, "little")
+    buf[0x40:0x44] = b"PCIR"
+    buf[0x44:0x46] = (0x10DE).to_bytes(2, "little")
+    buf[0x46:0x48] = devid.to_bytes(2, "little")
+    buf[0x50:0x52] = (0x0100).to_bytes(2, "little")
+    buf[0x54:0x55] = b"\x80"
+    buf[0x100 : 0x100 + len(ver) + 2] = ver + b"\x00\x00"
+    path.write_bytes(bytes(buf))
+
+
+class TestTenGbTuiWorkflowAndE2E(unittest.TestCase):
+    """TUI-driven simulator E2E runs (clean + ECC-locked dies) and 10 GB TUI dead-end regressions."""
+
+    def setUp(self) -> None:
+        self._td = tempfile.TemporaryDirectory()
+        self.root = Path(self._td.name)
+        _HW_GUARD.isolate_unittest_env(self, self.root)
+        from ten_gb import bar0 as B10
+        p_sys = mock.patch.object(B10, "_PCI_SYSFS_DEVICES_ROOT", str(self.root / "empty_sysfs"))
+        p_gs = mock.patch.object(ST, "_TEST_GLOBAL_STATE_OVERRIDE", self.root / "_global_state")
+        p_lk = mock.patch.object(B10, "_TEST_LOCK_PATH_OVERRIDE", self.root / "lock" / "vfi-burn.lock")
+        for pm in (p_sys, p_gs, p_lk):
+            pm.start()
+            self.addCleanup(pm.stop)
+
+    def tearDown(self) -> None:
+        self._td.cleanup()
+
+    def _sync_sim_host_files(self, sim: SimMachine, sysfs_dir: Path, mods_file: Path) -> None:
+        import shutil as _sh
+        if sysfs_dir.exists():
+            _sh.rmtree(sysfs_dir)
+        sysfs_dir.mkdir(parents=True, exist_ok=True)
+        for bdf, c in sorted(sim.cards.items()):
+            d = sysfs_dir / bdf
+            d.mkdir(parents=True, exist_ok=True)
+            (d / "vendor").write_text("0x10de\n", encoding="ascii")
+            (d / "device").write_text(f"0x{int(c['pci_device']):04x}\n", encoding="ascii")
+            (d / "subsystem_vendor").write_text("0x10de\n", encoding="ascii")
+            (d / "subsystem_device").write_text(f"0x{int(c['subsys_device']):04x}\n", encoding="ascii")
+        if sim.host.get("driverless"):
+            mods_file.write_text("ext4 100 0 - Live 0x0\n", encoding="ascii")
+        else:
+            mods_file.write_text("nvidia 100 0 - Live 0x0\next4 100 0 - Live 0x0\n", encoding="ascii")
+
+    def _make_inproc_tui_runner(self, *, tty_queue: list[str], seen_cmds: list[list[str]]):
+        import cimp_10g as c10_mod
+        from ten_gb import burn as BU10
+
+        def _runner(argv, **kw):
+            cmd = list(argv)
+            seen_cmds.append(cmd)
+            script = Path(cmd[2]).name if len(cmd) >= 3 else ""
+            sub_args = cmd[3:] if len(cmd) >= 3 else []
+            out_buf = io.StringIO()
+            err_buf = io.StringIO()
+            reply = tty_queue.pop(0) if tty_queue else ""
+            fake_in = _FakeTtyStdin(reply + ("\n" if reply and not reply.endswith("\n") else ""))
+            rc = 1
+            with mock.patch.object(sys, "stdin", fake_in), \
+                 mock.patch.object(BU10.time, "sleep", lambda _s: None), \
+                 contextlib.redirect_stdout(out_buf), \
+                 contextlib.redirect_stderr(err_buf):
+                try:
+                    if script == "cimp_10g.py":
+                        rc = int(c10_mod.main(sub_args) or 0)
+                    elif script == "cimp_diag.py":
+                        rc = int(cimp_diag.main(sub_args) or 0)
+                    else:
+                        raise AssertionError(f"Unexpected tool script in E2E runner: {cmd}")
+                except SystemExit as exc:
+                    rc = int(exc.code) if isinstance(exc.code, int) else (0 if exc.code is None else 1)
+                except Exception as exc:
+                    err_buf.write(f"{type(exc).__name__}: {exc}\n")
+                    rc = 1
+            return subprocess.CompletedProcess(cmd, rc, stdout=out_buf.getvalue(), stderr=err_buf.getvalue())
+
+        return _runner
+
+    def _run_tui_docs_e2e(self, *, ecc_locked: bool) -> None:
+        tag = "ecc_locked" if ecc_locked else "clean"
+        cfg_dir = self.root / f"cfg_{tag}"
+        ten_gb_dir = cfg_dir / "ten-gb"
+        ten_gb_dir.mkdir(parents=True)
+        rom_path = ten_gb_dir / "92.00.90.00.08.rom"
+        _make_valid_pcir_rom(rom_path, 0x20F1)
+
+        ws = FleetWorkspace.open(ten_gb_dir)
+        SimMachine.init(ws, preset="clean", card_count=1, start_driverless=True)
+        sysfs_dir = self.root / f"sysfs_{tag}"
+        mods_file = self.root / f"modules_{tag}"
+        tty_queue: list[str] = []
+        seen_cmds: list[list[str]] = []
+        runner = self._make_inproc_tui_runner(tty_queue=tty_queue, seen_cmds=seen_cmds)
+
+        with mock.patch.dict(os.environ, {"CIMP_CONFIG_DIR": str(cfg_dir)}, clear=False), \
+             sim_session(ws) as sim:
+            bdf = sorted(sim.cards)[0]
+            if ecc_locked:
+                # Plant (1,1) b29 ECC lock on rows 6/7 + N/A remapped rows (real ECC-locked die behavior)
+                c_obj = sim.get_card(bdf)
+                for r_idx in (6, 7):
+                    c_obj["rows_512"][r_idx] = int(c_obj["rows_512"][r_idx]) | (1 << 28) | (1 << 29)
+                c_obj["faults"]["vram_fault"] = "remapped_na"
+                sim.save()
+                sim.reboot(cold=True)
+
+            self._sync_sim_host_files(sim, sysfs_dir, mods_file)
+            st = ui10.TenGBUIState(
+                eff={"diag_min_pcie_gen": 1, "diag_min_pcie_width": 1},
+                state_dir=str(ws.root),
+                target_mode="local",
+                sysfs_root=sysfs_dir,
+                modules_path=mods_file,
+                runner=runner,
+            )
+            self.assertTrue(st.refresh_state())
+            # R20-7: ROM auto-discovered from ~/.config/cimp/ten-gb/
+            self.assertEqual(st.rom_path, str(rom_path.resolve()))
+            self.assertTrue(st._rom_auto_discovered)
+
+            # Stage 1 [I]: Initial driverless intake
+            st.stage = 1
+            self.assertEqual(st.action_intake(), 0)
+            row = st.selected_row()
+            assert row is not None
+            ecid = row["ecid"]
+            self.assertEqual(row["dsov"], 1)
+            self.assertEqual(row["ws"]["verified_ecc_locked_11"], ecc_locked)
+
+            # Stage 2: [O] open-plm -> [D] RIR dry-run -> [B] RIR burn
+            st.stage = 2
+            tty_queue.append("OPENPLM")
+            self.assertEqual(st.action_rir_open_plm(None), 0)
+            self.assertEqual(st.action_rir_burn(None, execute=False), 0)
+            tty_queue.append(f"BURN RIR {bdf}")
+            self.assertEqual(st.action_rir_burn(None, execute=True), 0)
+
+            # R20-2: While RIR gate is pending, NEXT guidance says Stage 1 [I] (never Stage 4 [V]), and [V] refuses cleanly
+            nxt_rir, _ = ui10._next_guidance(st)
+            self.assertIn("Stage 1 [I]", nxt_rir)
+            self.assertNotIn("Stage 4 [V]", nxt_rir)
+            self.assertEqual(st.action_verify_cold(), 1)
+            self.assertIn("RIR", st.status_msg)
+            self.assertIn("Stage 1 [I]", st.status_msg)
+
+            # Cold cycle + Stage 1 [I] Intake (as documented) clears RIR gate and latches DSOV=0
+            sim.reboot(cold=True)
+            self._sync_sim_host_files(sim, sysfs_dir, mods_file)
+            st.refresh_state()
+            st.stage = 1
+            self.assertEqual(st.action_intake(), 0)
+            row = st.selected_row()
+            assert row is not None
+            self.assertEqual(row["dsov"], 0)
+            self.assertIsNone(row["ws"]["pending_cold_verify"])
+
+            # Stage 3 [1]: Pass 1 plan -> Stage 4 [D] dry-run -> [B] burn
+            st.stage = 3
+            self.assertEqual(st.action_plan(1), 0)
+            self.assertIsNotNone(st.active_plan)
+            st.stage = 4
+            self.assertEqual(st.action_burn(None, execute=False), 0)
+            tty_queue.append(f"BURN 10G {ecid}")
+            self.assertEqual(st.action_burn(None, execute=True), 0)
+
+            # Cold cycle -> Stage 4 [V] VerifyCold (R20-8: stage becomes PASS1_VERIFIED_NEEDS_FLASH)
+            sim.reboot(cold=True)
+            self._sync_sim_host_files(sim, sysfs_dir, mods_file)
+            st.refresh_state()
+            self.assertEqual(st.action_verify_cold(), 0)
+            self.assertEqual(ws.load_card(ecid)["stage"], "PASS1_VERIFIED_NEEDS_FLASH")
+
+            # Stage 5: [P] Preflight -> [D] DryFlash -> [F] Flash
+            st.stage = 5
+            self.assertEqual(st.action_a100_preflight(), 0)
+            self.assertEqual(st.action_a100_flash(None, execute=False), 0)
+            tty_queue.append(f"FLASH A100-40G {bdf}")
+            self.assertEqual(st.action_a100_flash(None, execute=True), 0)
+            self.assertIn("Stage 1 [I] Intake", st.status_msg)
+
+            # R20-6: Same-boot InfoROM [K] MUST refuse before cold cycle
+            tty_queue.append(f"INFOROM {bdf}")
+            self.assertNotEqual(st.action_a100_inforom(None, execute=True), 0)
+
+            # Cold cycle onto A100 VBIOS -> R20-1 NEXT guidance warns to run Stage 1 [I] Intake before Pass 2
+            sim.reboot(cold=True)
+            self._sync_sim_host_files(sim, sysfs_dir, mods_file)
+            st.refresh_state()
+            st.stage = 3
+            nxt_stale, _ = ui10._next_guidance(st)
+            self.assertIn("STALE INTAKE", nxt_stale)
+            self.assertIn("Stage 1 [I]", nxt_stale)
+
+            # Stage 1 [I] fresh intake on booted A100 VBIOS (0x20F1, subsys 0x145F, GFW 0x3FF)
+            st.stage = 1
+            self.assertEqual(st.action_intake(), 0)
+
+            # Stage 5 [I]/[K]: InfoROM EEN OFF (IMG sync) after cold cycle
+            st.stage = 5
+            st.inforom_enable_ecc = False
+            self.assertEqual(st.action_a100_inforom(None, execute=False), 0)
+            tty_queue.append(f"INFOROM {bdf}")
+            self.assertEqual(st.action_a100_inforom(None, execute=True), 0)
+            self.assertIn("InfoROM updated (flashed)", st.status_msg)
+
+            # Pass 2: Stage 3 [2] -> Stage 4 [D] -> [B] -> cold cycle -> [V]
+            st.stage = 3
+            self.assertEqual(st.action_plan(2), 0)
+            if ecc_locked:
+                # ECC-locked die skips ecc + row_remap and plans fp64 only (2 bits)
+                self.assertEqual(st.active_plan["col_pending"], 2)
+            else:
+                self.assertEqual(st.active_plan["col_pending"], 6)
+            st.stage = 4
+            self.assertEqual(st.action_burn(None, execute=False), 0)
+            tty_queue.append(f"BURN 10G {ecid}")
+            self.assertEqual(st.action_burn(None, execute=True), 0)
+
+            sim.reboot(cold=True)
+            self._sync_sim_host_files(sim, sysfs_dir, mods_file)
+            st.refresh_state()
+            self.assertEqual(st.action_verify_cold(), 0)
+
+            # Stage 5 Pass-2 InfoROM: clean die enables EEN ON and cold-cycles; ECC-locked die skips EEN ON
+            st.stage = 5
+            if not ecc_locked:
+                st.inforom_enable_ecc = True
+                self.assertEqual(st.action_a100_inforom(None, execute=False), 0)
+                tty_queue.append(f"INFOROM {bdf}")
+                self.assertEqual(st.action_a100_inforom(None, execute=True), 0)
+                self.assertIn("InfoROM updated (flashed)", st.status_msg)
+                sim.reboot(cold=True)
+                self._sync_sim_host_files(sim, sysfs_dir, mods_file)
+
+            # Load nvidia driver -> Stage 6 [U] Qualify
+            sim.host["driverless"] = False
+            sim.host["loaded_gpu_modules"] = ["nvidia"]
+            sim.save()
+            self._sync_sim_host_files(sim, sysfs_dir, mods_file)
+            st.refresh_state()
+            st.stage = 6
+            seen_cmds.clear()
+            rc_q = st.action_diag("qualify")
+            self.assertEqual(rc_q, 0, f"Qualify failed for {tag}: {st.status_msg}\n" + "\n".join(st.output_lines))
+            diag_cmd = next(c for c in seen_cmds if "cimp_diag.py" in " ".join(c))
+            if ecc_locked:
+                self.assertIn("--allow-ecc-disabled", diag_cmd)
+                self.assertIn("[AUTO-ECC]", "\n".join(st.output_lines))
+            else:
+                self.assertNotIn("--allow-ecc-disabled", diag_cmd)
+
+            # R20-8: Card reaches QUALIFIED_READY with qualified_pass=True
+            rec_final = ws.load_card(ecid)
+            self.assertTrue(rec_final["qualified_pass"])
+            self.assertEqual(rec_final["stage"], "QUALIFIED_READY")
+
+    def test_tui_e2e_docs_flow_clean_die(self) -> None:
+        self._run_tui_docs_e2e(ecc_locked=False)
+
+    def test_tui_e2e_docs_flow_ecc_locked_die(self) -> None:
+        self._run_tui_docs_e2e(ecc_locked=True)
+
+    def test_stage3_disable_only_toggle_builds_and_arms_plan(self) -> None:
+        ws = FleetWorkspace.open(self.root / "ws_disonly")
+        SimMachine.init(ws, preset="clean", card_count=1, start_driverless=True)
+        sysfs_dir = self.root / "sysfs_dis"
+        mods_file = self.root / "mods_dis"
+        tty_queue: list[str] = []
+        seen_cmds: list[list[str]] = []
+        runner = self._make_inproc_tui_runner(tty_queue=tty_queue, seen_cmds=seen_cmds)
+
+        with sim_session(ws) as sim:
+            bdf = sorted(sim.cards)[0]
+            # Unlock DSOV=0 so we can plan
+            c_obj = sim.get_card(bdf)
+            c_obj["latched_regs"][f"0x{0x021244:06X}"] = 0
+            sim.save()
+            self._sync_sim_host_files(sim, sysfs_dir, mods_file)
+
+            snap = IN.intake_card_driverless(bdf, ws)
+            ecid = snap["ecid"]
+            # Exclude an active GPC so --disable-only produces a real disable-only plan
+            ws.set_manual_exclusions(ecid, exclude_gpcs=[0])
+
+            st = ui10.TenGBUIState(
+                state_dir=str(ws.root),
+                target_mode="local",
+                sysfs_root=sysfs_dir,
+                modules_path=mods_file,
+                runner=runner,
+            )
+            st.refresh_state()
+            st.stage = 3
+            st.toggle_plan_option("opt_disable_only", "Disable-Only")
+            st.opt_nvlink = True
+            st.opt_mig = True
+            st.opt_media = True
+            st.opt_48g = True
+            self.assertEqual(st.action_plan(1), 0, "\n".join(st.output_lines))
+            plan_cmd = seen_cmds[-1]
+            self.assertIn("--disable-only", plan_cmd)
+            self.assertNotIn("--pass", plan_cmd)
+            self.assertNotIn("--48g", plan_cmd)
+            self.assertNotIn("--nvlink", plan_cmd)
+            self.assertNotIn("--mig", plan_cmd)
+            self.assertNotIn("--nvdec", plan_cmd)
+            self.assertIn("DISABLE-ONLY", st.output_title)
+            self.assertIsNotNone(st.active_plan)
+            self.assertTrue(st.active_plan["disable_only"])
+            self.assertEqual(st.active_plan["plan_kind"], "disable_only")
+            self.assertIn("Disable-Only", st.status_msg)
+
+            # Verify Stage 4 draw shows "Disable-Only", not "Pass 1"
+            st.stage = 4
+            scr = _FakeScreen(32, 120)
+            import collections as _coll
+            col = _coll.defaultdict(int)
+            ui10._draw_10g_ui(scr, st, col)
+            rendered = scr.full_text()
+            self.assertIn("Plan:    Disable-Only", rendered)
+            self.assertNotIn("Plan:    Pass 1", rendered)
+
+    def test_stage6_auto_allow_ecc_disabled_fails_closed(self) -> None:
+        sysfs_dir = _make_fake_sysfs(self.root / "sysfs_ecc", [("0000:01:00.0", "0x10de", "0x20f1")])
+        mods_file = self.root / "mods_ecc"
+        mods_file.write_text("nvidia 100 0 - Live 0x0\n", encoding="ascii")
+
+        def _ecid_words(lot0: int) -> tuple[str, dict[str, str]]:
+            w = {"vendor": 1, "fab": 2, "lot0": lot0, "lot1": 0, "wafer": 3, "x": 4, "y": 5}
+            from ten_gb.bar0 import decode_ecid
+            h, _ = decode_ecid(w)
+            return h, {k: f"0x{v:08X}" for k, v in w.items()}
+
+        def _run_case(name: str, *, ecid: str, snap_payload: dict | None, card_flag: bool, hold: bool = False) -> list[str]:
+            ws = FleetWorkspace.open(self.root / f"ws_{name}")
+            rec = ws.load_card(ecid)
+            rec["ecid"] = ecid
+            rec["last_bdf"] = "0000:01:00.0"
+            rec["sku_id"] = 0x20F1
+            rec["dsov"] = 0
+            rec["ecc_locked_11"] = card_flag
+            if snap_payload is not None:
+                sp = ws.card_dir(ecid) / "intake.json"
+                sp.parent.mkdir(parents=True, exist_ok=True)
+                sp.write_text(json.dumps(snap_payload), encoding="utf-8")
+                rec["latest_intake"] = str(sp)
+            ws.save_card(ecid, rec)
+            if hold:
+                ST.set_global_partial_hold(ecid, {"kind": "ff"})
+            seen: list[list[str]] = []
+            st = ui10.TenGBUIState(
+                state_dir=str(ws.root),
+                target_mode="local",
+                sysfs_root=sysfs_dir,
+                modules_path=mods_file,
+                runner=lambda cmd, **kw: (seen.append(list(cmd)), subprocess.CompletedProcess(cmd, 0, "OK\n", ""))[1],
+            )
+            st.refresh_state()
+            self.assertEqual(st.action_diag("qualify"), 0)
+            if hold:
+                ST.clear_global_partial_hold(ecid)
+            return seen[-1]
+
+        def _rows(r6: int, r7: int, die8: int = 0x12345678) -> list[str]:
+            arr = ["0x00000000"] * 512
+            arr[6] = f"0x{r6:08X}"
+            arr[7] = f"0x{r7:08X}"
+            arr[8] = f"0x{die8:08X}"
+            return arr
+
+        # 1. Valid verified (1,1) ECC lock -> passes --allow-ecc-disabled
+        e_ok, w_ok = _ecid_words(0x101)
+        cmd_ok = _run_case("ok", ecid=e_ok, snap_payload={"mode": "driverless", "ecid": e_ok, "ecid_words": w_ok, "rows_512": _rows(1 << 29, 0)}, card_flag=True)
+        self.assertIn("--allow-ecc-disabled", cmd_ok)
+
+        # 2. Forged card.json ecc_locked_11=True with NO intake rows -> REFUSES auto flag
+        e_ns, _ = _ecid_words(0x102)
+        cmd_no_snap = _run_case("nosnap", ecid=e_ns, snap_payload=None, card_flag=True)
+        self.assertNotIn("--allow-ecc-disabled", cmd_no_snap)
+
+        # 3. Clean die (b29=0) even if card_flag=True -> REFUSES auto flag
+        e_cl, w_cl = _ecid_words(0x103)
+        cmd_clean = _run_case("clean", ecid=e_cl, snap_payload={"mode": "driverless", "ecid": e_cl, "ecid_words": w_cl, "rows_512": _rows(0, 0)}, card_flag=True)
+        self.assertNotIn("--allow-ecc-disabled", cmd_clean)
+
+        # 4. Corrupt 0xFFFFFFFF row 6 -> REFUSES auto flag
+        e_ff, w_ff = _ecid_words(0x104)
+        cmd_ff = _run_case("ff", ecid=e_ff, snap_payload={"mode": "driverless", "ecid": e_ff, "ecid_words": w_ff, "rows_512": _rows(0xFFFFFFFF, 0)}, card_flag=True)
+        self.assertNotIn("--allow-ecc-disabled", cmd_ff)
+
+        # 5. Mismatched ECID words inside intake -> REFUSES auto flag
+        e_mm, _ = _ecid_words(0x105)
+        _, w_other = _ecid_words(0x999)
+        cmd_ecid = _run_case("mism", ecid=e_mm, snap_payload={"mode": "driverless", "ecid": e_mm, "ecid_words": w_other, "rows_512": _rows(1 << 29, 0)}, card_flag=True)
+        self.assertNotIn("--allow-ecc-disabled", cmd_ecid)
+
+        # 6. Non-driverless (live_peek) intake -> REFUSES auto flag
+        e_lp, w_lp = _ecid_words(0x106)
+        cmd_lp = _run_case("livepeek", ecid=e_lp, snap_payload={"mode": "gpcprobe_live", "ecid": e_lp, "ecid_words": w_lp, "rows_512": _rows(1 << 29, 0)}, card_flag=True)
+        self.assertNotIn("--allow-ecc-disabled", cmd_lp)
+
+        # 7. Active hold -> REFUSES auto flag
+        e_hd, w_hd = _ecid_words(0x107)
+        cmd_hold = _run_case("hold", ecid=e_hd, snap_payload={"mode": "driverless", "ecid": e_hd, "ecid_words": w_hd, "rows_512": _rows(1 << 29, 0)}, card_flag=True, hold=True)
+        self.assertNotIn("--allow-ecc-disabled", cmd_hold)
+
+    def test_remote_bench_manual_power_cold_cycle_names_bench_host(self) -> None:
+        st = ui10.TenGBUIState(
+            eff={"bench_host": "192.0.2.77", "bench_user": "benchop", "power": "manual"},
+            target_mode="bench",
+        )
+        st.last_refresh_ok = True
+        st.global_blockers = []
+        st.rows = []
+        st.session_intaked_bdfs.add("0000:01:00.0")
+        rc = st.action_cold_cycle(None)
+        self.assertEqual(rc, 0)
+        body = "\n".join(st.output_lines)
+        self.assertIn("192.0.2.77", st.output_title)
+        self.assertIn("DO NOT power off THIS controller machine", body)
+        self.assertIn("ssh benchop@192.0.2.77 sudo poweroff", body)
+        self.assertNotIn("Running locally", body)
+        self.assertTrue(st._cold_cycle_needs_reintake)
+        self.assertEqual(st.session_intaked_bdfs, set())
+
+    def test_stage4_verify_cold_prefers_gate_details_plan_path(self) -> None:
+        ws = FleetWorkspace.open(self.root / "ws_vpath")
+        ecid = "ECID-VPATH"
+        rec = ws.load_card(ecid)
+        rec["ecid"] = ecid
+        rec["last_bdf"] = "0000:01:00.0"
+        rec["sku_id"] = 0x20F1
+        rec["dsov"] = 0
+        other_plan = self.root / "other_newer_plan.json"
+        other_plan.write_text(json.dumps({"pass_kind": "pass2_columns", "ff": {"records": []}, "column": {"pending_count": 0}}), encoding="utf-8")
+        rec["latest_plan"] = str(other_plan)
+        ws.save_card(ecid, rec)
+
+        gate_plan = str(self.root / "exact_burned_plan.json")
+        ST.set_pending_cold_verify(
+            ecid,
+            {
+                "kind": "ff_and_column",
+                "boot_id": "prior-boot",
+                "details": {"plan_path": gate_plan, "bdf": "0000:01:00.0"},
+            },
+        )
+        sysfs_dir = _make_fake_sysfs(self.root / "sysfs_vp", [("0000:01:00.0", "0x10de", "0x20f1")])
+        mods_file = self.root / "mods_vp"
+        mods_file.write_text("ext4 100 0 - Live 0x0\n", encoding="ascii")
+        seen: list[list[str]] = []
+        st = ui10.TenGBUIState(
+            state_dir=str(ws.root),
+            target_mode="local",
+            sysfs_root=sysfs_dir,
+            modules_path=mods_file,
+            runner=lambda cmd, **kw: (seen.append(list(cmd)), subprocess.CompletedProcess(cmd, 0, "PASS\n", ""))[1],
+        )
+        st.refresh_state()
+        st.active_plan = {"ecid": ecid, "path": str(other_plan)}
+        self.assertEqual(st.action_verify_cold(), 0)
+        v_cmd = seen[-1]
+        self.assertEqual(v_cmd[v_cmd.index("--plan") + 1], gate_plan)
+
+    def test_tui_inforom_honest_status_and_help_and_recovery_doc_accuracy(self) -> None:
+        # R20-9: TUI distinguishes flashed=False (already up to date) vs flashed=True
+        ws = FleetWorkspace.open(self.root / "ws_if_msg")
+        ecid = "ECID-IFMSG"
+        rec = ws.load_card(ecid)
+        rec["ecid"] = ecid
+        rec["last_bdf"] = "0000:01:00.0"
+        rec["sku_id"] = 0x20F1
+        rec["dsov"] = 0
+        ws.save_card(ecid, rec)
+        sysfs_dir = _make_fake_sysfs(self.root / "sysfs_ifm", [("0000:01:00.0", "0x10de", "0x20f1")])
+        mods_file = self.root / "mods_ifm"
+        mods_file.write_text("ext4 100 0 - Live 0x0\n", encoding="ascii")
+
+        def _noop_runner(cmd, **kw):
+            r = ws.load_card(ecid)
+            r["last_inforom"] = {"utc": "2026-12-23T00:00:01Z", "flashed": False, "changed": False, "verified": True}
+            ws.save_card(ecid, r)
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+
+        st = ui10.TenGBUIState(
+            state_dir=str(ws.root),
+            target_mode="local",
+            sysfs_root=sysfs_dir,
+            modules_path=mods_file,
+            runner=_noop_runner,
+        )
+        st.refresh_state()
+        self.assertEqual(st.action_a100_inforom(None, execute=True), 0)
+        self.assertIn("already up to date", st.status_msg.lower())
+        self.assertNotIn("InfoROM updated", st.status_msg)
+
+        # R20-12: DryFlash help text accurate (no false NV_PROM backup check claim) and RECOVERY.md multi-GPU text accurate
+        dry_help = dict(ui10.HELP_10G[5])["[D] DryFlash"]
+        self.assertNotIn("NV_PROM backup check", dry_help)
+        self.assertIn("no ROM write", dry_help)
+
+        rec_md = (REPO / "docs" / "walkthrough" / "RECOVERY.md").read_text(encoding="utf-8")
+        self.assertIn("resolves the adapter index automatically from `--bdf`", rec_md)
+        self.assertNotIn("or `--index <N>` for `a100 inforom`", rec_md)
+
+    def test_stage5_finished_card_default_k_keeps_ecc_on_and_explicit_disable_clears_it(self) -> None:
+        ws = FleetWorkspace.open(self.root / "ws_r21_ecc")
+        SimMachine.init(ws, preset="clean", card_count=1, start_driverless=True)
+        sysfs_dir = self.root / "sysfs_r21"
+        mods_file = self.root / "mods_r21"
+        tty_queue: list[str] = []
+        seen_cmds: list[list[str]] = []
+        runner = self._make_inproc_tui_runner(tty_queue=tty_queue, seen_cmds=seen_cmds)
+        rom_path = self.root / "92.00.90.00.08.rom"
+        _make_valid_pcir_rom(rom_path, 0x20F1)
+
+        with sim_session(ws) as sim:
+            bdf = sorted(sim.cards)[0]
+            # Fast-forward to a finished A100 40GB card with ECC fused ON and InfoROM EEN ON
+            from ten_gb import burn as BU10, ff_plan as FP10, rir as RIR10
+            IN.intake_card_driverless(bdf, ws)
+            RIR10.execute_rir_open(bdf, ws, yes_burn=True, auto_open_plm=True)
+            sim.reboot(cold=True)
+            s1 = IN.intake_card_driverless(bdf, ws)
+            p1 = BU10.create_combined_plan(s1, ws, ff_opts=FP10.FFPlanOptions(rebrand="a100-40g", also_burn_devidb=True))
+            with mock.patch.object(BU10.time, "sleep", lambda _s: None):
+                BU10.execute_combined_burn(bdf, Path(p1["plan_path"]), ws, yes_burn=True)
+            sim.reboot(cold=True)
+            BU10.verify_cold_boot(bdf, Path(p1["plan_path"]), ws)
+            AV.flash_a100_vbios(bdf, "a100-40g", rom_path, ws, yes_flash=True, interactive_tty=False)
+            sim.reboot(cold=True)
+            s2 = IN.intake_card_driverless(bdf, ws)
+            # First Pass-1 IMG sync (EEN not ON) works with default [K] and standard INFOROM confirmation
+            self._sync_sim_host_files(sim, sysfs_dir, mods_file)
+            st_p1 = ui10.TenGBUIState(
+                state_dir=str(ws.root), target_mode="local", sysfs_root=sysfs_dir, modules_path=mods_file, runner=runner,
+            )
+            st_p1.refresh_state()
+            tty_queue.append(f"INFOROM {bdf}")
+            self.assertEqual(st_p1.action_a100_inforom(None, execute=True), 0)
+
+            p2 = BU10.create_combined_plan(
+                s2, ws, ff_opts=FP10.FFPlanOptions(include_shaders=False, include_pcie=False, include_smspeed=False),
+            )
+            with mock.patch.object(BU10.time, "sleep", lambda _s: None):
+                BU10.execute_combined_burn(bdf, Path(p2["plan_path"]), ws, yes_burn=True)
+            sim.reboot(cold=True)
+            BU10.verify_cold_boot(bdf, Path(p2["plan_path"]), ws)
+            IF.provision_inforom(bdf, ws.root / "backups" / "ifr_on", enable_ecc=True, dry_run=False, match_adapter_ids=True, ws=ws)
+            sim.reboot(cold=True)
+            self.assertTrue(sim._card_ecc_enabled_live(sim.get_card(bdf)))
+
+            # Restart TUI fresh (default inforom_enable_ecc=False, inforom_disable_ecc=False)
+            self._sync_sim_host_files(sim, sysfs_dir, mods_file)
+            st = ui10.TenGBUIState(
+                state_dir=str(ws.root), target_mode="local", sysfs_root=sysfs_dir, modules_path=mods_file, runner=runner,
+            )
+            st.refresh_state()
+            st.stage = 5
+
+            # Stage 5 screen warns that card EEN is ON now
+            import collections as _coll
+            scr = _FakeScreen(32, 120)
+            ui10._draw_10g_ui(scr, st, _coll.defaultdict(int))
+            self.assertIn("ECC is ON now", scr.full_text())
+
+            # Stage 5 [I] dry-run explicitly warns "ECC is ON now, this will turn it OFF"
+            self.assertEqual(st.action_a100_inforom(None, execute=False), 0)
+            self.assertIn("ECC is ON now, this will turn it OFF", "\n".join(st.output_lines))
+            self.assertIn("ECC is ON now, this will turn it OFF", st.status_msg)
+
+            # Default Stage 5 [K] (--no-ecc) MUST REFUSE and keep ECC ON!
+            tty_queue.append(f"INFOROM {bdf}")
+            self.assertNotEqual(st.action_a100_inforom(None, execute=True), 0)
+            sim.reboot(cold=True)
+            self.assertTrue(sim._card_ecc_enabled_live(sim.get_card(bdf)))
+
+            # Explicit cycle [E]: OFF -> ON -> DISABLE (--disable-ecc)
+            self.assertEqual(st.cycle_inforom_ecc_mode(), "enable")
+            self.assertEqual(st.cycle_inforom_ecc_mode(), "disable")
+            scr2 = _FakeScreen(32, 120)
+            ui10._draw_10g_ui(scr2, st, _coll.defaultdict(int))
+            self.assertIn("ECC is ON now, this will turn it OFF", scr2.full_text())
+
+            # Typing ordinary INFOROM <BDF> is refused for --disable-ecc; ECC stays ON
+            tty_queue.append(f"INFOROM {bdf}")
+            self.assertNotEqual(st.action_a100_inforom(None, execute=True), 0)
+            self.assertTrue(sim._card_ecc_enabled_live(sim.get_card(bdf)))
+
+            # Typing explicit `DISABLE ECC <BDF>` clears EEN OFF
+            tty_queue.append(f"DISABLE ECC {bdf}")
+            self.assertEqual(st.action_a100_inforom(None, execute=True), 0)
+            self.assertIn("InfoROM updated (flashed)", st.status_msg)
+            sim.reboot(cold=True)
+            self.assertFalse(sim._card_ecc_enabled_live(sim.get_card(bdf)))
+
 if __name__ == "__main__":
     unittest.main()

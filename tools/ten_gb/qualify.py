@@ -891,12 +891,13 @@ def classify_vram_health(
         reasons.append(f"fatal_xids={non_remap_xids}")
     if not dmesg_available:
         reasons.append("dmesg_unavailable")
+    ecc_mode_low = str(ecc_mode or "").strip().lower()
+    ecc_disabled_allowed = (ecc_mode_low == "disabled") and bool(allow_ecc_disabled)
     if not remapped_available:
         reasons.append("remapped_rows_query_failed")
-    elif not remapped_card_present:
+    elif not remapped_card_present and not ecc_disabled_allowed:
         reasons.append("remapped_rows_missing_or_na")
 
-    ecc_mode_low = str(ecc_mode or "").strip().lower()
     if ecc_mode_low in ("", "n/a", "[n/a]", "[not supported]", "not supported"):
         if expect_ecc:
             reasons.append("ecc_mode_unreadable")
@@ -2608,11 +2609,31 @@ def qualify_fleet(
         aer_ok = bool(rep["aer"].get("aer_readable")) and not bool(rep["aer"].get("has_uncorrectable_aer", False))
         spec_ok = bool(rep["card_spec_check"]["passed"])
         rep["passed"] = sm_ok and vram_ok and leak_ok and aer_ok and spec_ok and cold_verify_ok
-        if ecid_verified_live and ecid and t_uuid and ecid in ecid_to_rec:
+        can_persist_qual = bool(
+            ecid
+            and ecid in ecid_to_rec
+            and (
+                ecid_verified_live
+                or (len(bdf_to_ecids.get(bdf) or []) == 1 and pending_cv_gate is None)
+            )
+        )
+        if can_persist_qual:
             try:
                 _u_rec = ws.load_card(ecid)
-                if _u_rec.get("last_gpu_uuid") != t_uuid:
+                _changed = False
+                if ecid_verified_live and t_uuid and _u_rec.get("last_gpu_uuid") != t_uuid:
                     _u_rec["last_gpu_uuid"] = t_uuid
+                    _changed = True
+                if not skip_vram:
+                    _u_rec["last_qualify_utc"] = utc_now()
+                    _u_rec["last_qualify_passed"] = bool(rep["passed"])
+                    if rep["passed"]:
+                        _u_rec["qualified_pass"] = True
+                        _u_rec["stage"] = "QUALIFIED_READY"
+                    else:
+                        _u_rec["qualified_pass"] = False
+                    _changed = True
+                if _changed:
                     ws.save_card(ecid, _u_rec)
             except Exception:
                 pass

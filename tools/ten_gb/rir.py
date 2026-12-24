@@ -55,7 +55,9 @@ def _run_quiet(cmd: list[str], *, env: dict[str, str] | None = None) -> subproce
 
 
 def _discover_deb(pattern: str) -> Path | None:
-    cimp_cfg = Path(os.environ.get("CIMP_CONFIG_DIR") or (Path.home() / ".config" / "cimp"))
+    from .state import _cimp_config_dir
+
+    cimp_cfg = _cimp_config_dir()
     for d in (
         cimp_cfg / "ten-gb" / "debs",
         cimp_cfg / "debs",

@@ -602,7 +602,7 @@ def _cmd_clear_hold(a) -> int:
 def _cmd_a100(a) -> int:
     ws = _ws(a.state_dir)
     if a.a100_cmd == "preflight":
-        res = a100_preflight(a.bdf, a.profile, Path(a.rom), nvflashk=a.nvflashk)
+        res = a100_preflight(a.bdf, a.profile, Path(a.rom), nvflashk=a.nvflashk, ws=ws)
         if a.json:
             print(json.dumps(res, indent=2))
         else:
@@ -657,35 +657,70 @@ def _cmd_a100(a) -> int:
         return 0 if res.get("status") in ("flashed_needs_cold_boot", "flashed", "dry_run_ok") else 1
 
     if a.a100_cmd == "inforom":
+        ecc_flags_set = sum(bool(x) for x in (a.enable_ecc, a.no_ecc, a.disable_ecc))
+        if ecc_flags_set > 1:
+            raise SystemExit("REFUSED: specify at most one of --enable-ecc, --no-ecc, or --disable-ecc")
+        norm_if_bdf = normalize_bdf(a.bdf)
         if a.execute:
-            _confirm_tty(
-                f"INFOROM {normalize_bdf(a.bdf)}",
-                f"About to update InfoROM (IMG / EEN derived from live fuse ECC) on {normalize_bdf(a.bdf)}.",
-                non_interactive_ok=a.non_interactive_confirm,
-            )
-        if a.no_ecc:
+            if a.disable_ecc:
+                _confirm_tty(
+                    f"DISABLE ECC {norm_if_bdf}",
+                    f"WARNING: ECC is ON now or requested OFF; this will turn InfoROM ECC (EEN) OFF on {norm_if_bdf}.",
+                    non_interactive_ok=a.non_interactive_confirm,
+                )
+            elif a.no_ecc:
+                _confirm_tty(
+                    f"INFOROM {norm_if_bdf}",
+                    f"About to sync InfoROM with EEN kept OFF (--no-ecc; refuses if EEN is already ON) on {norm_if_bdf}.",
+                    non_interactive_ok=a.non_interactive_confirm,
+                )
+            elif a.enable_ecc:
+                _confirm_tty(
+                    f"INFOROM {norm_if_bdf}",
+                    f"About to update InfoROM with EEN=ON (--enable-ecc) on {norm_if_bdf}.",
+                    non_interactive_ok=a.non_interactive_confirm,
+                )
+            else:
+                _confirm_tty(
+                    f"INFOROM {norm_if_bdf}",
+                    f"About to update InfoROM (IMG / EEN derived from live OTP fuse ECC; refuses clearing active EEN without --disable-ecc) on {norm_if_bdf}.",
+                    non_interactive_ok=a.non_interactive_confirm,
+                )
+        if a.disable_ecc:
             ecc_arg: bool | None = False
+            allow_dis_ecc = True
+        elif a.no_ecc:
+            ecc_arg = False
+            allow_dis_ecc = False
         elif a.enable_ecc:
             ecc_arg = True
+            allow_dis_ecc = False
         else:
             ecc_arg = None  # Derive strictly from live fuse OPT_ECC_EN and b29 lock state!
+            allow_dis_ecc = False
         res = provision_inforom(
             a.bdf,
             ws.root / "backups" / "inforom",
             nvflash=a.nvflash,
             enable_ecc=ecc_arg,
+            allow_disable_ecc=allow_dis_ecc,
             match_adapter_ids=a.match_img_ids,
             dry_run=not a.execute,
             index=a.index,
+            ws=ws,
             on_progress=(None if a.json else (lambda m: print(f"[inforom] {m}", file=sys.stderr))),
         )
         if a.json:
             print(json.dumps(res, indent=2))
         else:
+            note_no_write = " (already up to date; no write needed)" if (not res.get("dry_run") and not res.get("flashed") and res.get("verified")) else ""
             print(
                 f"InfoROM {a.bdf}: flashed={res.get('flashed')} verified={res.get('verified')} "
-                f"enable_ecc={res.get('enable_ecc')} added={res.get('added')} img_updated={res.get('img_pci_ids_updated')}"
+                f"enable_ecc={res.get('enable_ecc')} een_after={res.get('een_enabled_after')} "
+                f"added={res.get('added')} img_updated={res.get('img_pci_ids_updated')}{note_no_write}"
             )
+            for w in res.get("warnings") or []:
+                print(f"  WARN: {w}")
         return 0 if (res.get("verified") or res.get("dry_run")) else 1
 
     raise SystemExit(f"Unknown 10g a100 subcommand: {a.a100_cmd}")
@@ -811,8 +846,9 @@ def build_parser() -> argparse.ArgumentParser:
     pai = pa.add_parser("inforom", help="InfoROM IMG + fuse-derived EEN/ECC update (BDF-verified, Booter 0x57 guarded)")
     pai.add_argument("--bdf", required=True, help="target GPU PCI BDF")
     pai.add_argument("--nvflash", default="nvflash", help="path or binary name for nvflash")
-    pai.add_argument("--enable-ecc", action="store_true", help="explicitly request EEN=ON (refused unless live OPT_ECC_EN==1 and GFW==0x3FF)")
-    pai.add_argument("--no-ecc", action="store_true", help="keep EEN=OFF (use for Pass-1 IMG update before Pass-2 ECC columns)")
+    pai.add_argument("--enable-ecc", action="store_true", help="explicitly request EEN=ON (Pass 2; refused unless live OTP ECC is active and GFW==0x3FF)")
+    pai.add_argument("--no-ecc", action="store_true", help="keep EEN=OFF for Pass-1 IMG sync (refuses if InfoROM EEN is already ON; use --disable-ecc to turn active ECC OFF)")
+    pai.add_argument("--disable-ecc", action="store_true", help="explicitly clear InfoROM EEN from ON to OFF (requires typed DISABLE ECC <BDF> confirmation)")
     pai.add_argument("--match-img-ids", action="store_true", help="update InfoROM IMG PCI IDs to match live A100 adapter")
     pai.add_argument("--index", type=int, default=None, help="optional nvflash adapter index (cross-checked against BDF)")
     pai.add_argument("--execute", action="store_true", help="actually write patched InfoROM (default: dry-run)")

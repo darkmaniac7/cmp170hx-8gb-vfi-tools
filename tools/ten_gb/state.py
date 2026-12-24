@@ -348,10 +348,20 @@ class FleetWorkspace:
             record_cleared_cold_verify(ecid_human, g_gate)
         if ws_gate is not None and not ws_corrupt:
             record_cleared_cold_verify(ecid_human, ws_gate)
-        prev_kind = (ws_gate or g_gate or {}).get("kind")
+        prev_gate = ws_gate or g_gate or {}
+        prev_kind = prev_gate.get("kind")
+        prev_det = prev_gate.get("details") if isinstance(prev_gate.get("details"), dict) else {}
+        prev_pass_kind = str(prev_det.get("pass_kind") or "")
+        prev_dis_only = bool(prev_det.get("disable_only")) or prev_pass_kind == "disable_only"
+        prev_skip_col = bool(prev_det.get("skip_column")) or bool((summary or {}).get("column_skipped_by_burn_gate"))
         rec["pending_cold_verify"] = None
         if prev_kind == "ff_and_column":
-            rec["stage"] = "BURNED_NEEDS_QUALIFY"
+            if prev_pass_kind == "pass1_a100_40g_ff":
+                rec["stage"] = "PASS1_VERIFIED_NEEDS_FLASH"
+            elif prev_dis_only or prev_skip_col:
+                rec["stage"] = "GATE_OPEN_READY_TO_PLAN"
+            else:
+                rec["stage"] = "BURNED_NEEDS_QUALIFY"
             rec["needs_remediation_burn"] = False
             rec["qualified_pass"] = None
         elif prev_kind == "rir":
@@ -514,8 +524,29 @@ TOOL_ALIASES: dict[str, tuple[str, ...]] = {
 }
 
 
+def _cimp_config_dir() -> Path:
+    env_cfg = os.environ.get("CIMP_CONFIG_DIR")
+    if env_cfg:
+        return Path(env_cfg)
+    xdg = os.environ.get("XDG_CONFIG_HOME")
+    if xdg:
+        return Path(xdg) / "cimp"
+    return Path.home() / ".config" / "cimp"
+
+
+def _dedup_paths(paths: list[Path]) -> list[Path]:
+    out: list[Path] = []
+    seen: set[str] = set()
+    for p in paths:
+        key = str(p)
+        if key not in seen:
+            seen.add(key)
+            out.append(p)
+    return out
+
+
 def find_tool_binary(name_or_path: str, ws: FleetWorkspace | None = None) -> str | None:
-    """Locate an external flasher binary (nvflash, nvflashk-k4, etc.) across CiMP kit and standard paths."""
+    """Locate an external flasher binary (nvflash, nvflashk-k4, etc.) across CiMP kit, ten-gb, and standard paths."""
     import shutil as _shutil
 
     if "/" in name_or_path:
@@ -523,16 +554,22 @@ def find_tool_binary(name_or_path: str, ws: FleetWorkspace | None = None) -> str
         return str(p.resolve()) if p.is_file() and os.access(p, os.X_OK) else None
 
     names = TOOL_ALIASES.get(name_or_path, (name_or_path,))
-    cimp_kit = Path(os.environ.get("CIMP_CONFIG_DIR") or (Path.home() / ".config" / "cimp")) / "a100-kit"
-    search_dirs: list[Path] = [cimp_kit]
+    cimp_cfg = _cimp_config_dir()
+    search_dirs: list[Path] = [cimp_cfg / "a100-kit"]
     if ws is not None:
         search_dirs.extend([ws.root / "bin", ws.root])
+    env_ws = os.environ.get("CIMP_10G_WORKSPACE")
+    if env_ws:
+        ew = Path(env_ws)
+        search_dirs.extend([ew / "bin", ew])
     search_dirs.extend([
+        cimp_cfg / "ten-gb" / "bin",
+        cimp_cfg / "ten-gb",
         Path("/usr/local/bin"),
         Path("/opt/cmpctl/bin"),
         Path("/var/lib/cmpctl/bin"),
     ])
-    for d in search_dirs:
+    for d in _dedup_paths(search_dirs):
         if not d.is_dir():
             continue
         for n in names:
@@ -544,6 +581,55 @@ def find_tool_binary(name_or_path: str, ws: FleetWorkspace | None = None) -> str
         if hit:
             return hit
     return None
+
+
+def find_a100_40g_rom(ws: FleetWorkspace | None = None) -> str:
+    """Auto-discover a validated A100-PCIE-40GB (0x20F1) VBIOS ROM from standard CiMP directories."""
+    from .a100_vbios import inspect_vbios_rom
+
+    cimp_cfg = _cimp_config_dir()
+    search_dirs: list[Path] = [cimp_cfg / "a100-kit"]
+    if ws is not None:
+        search_dirs.extend([ws.root / "roms", ws.root / "bin", ws.root])
+    env_ws = os.environ.get("CIMP_10G_WORKSPACE")
+    if env_ws:
+        ew = Path(env_ws)
+        search_dirs.extend([ew / "roms", ew / "bin", ew])
+    search_dirs.extend([
+        cimp_cfg / "ten-gb" / "roms",
+        cimp_cfg / "ten-gb" / "bin",
+        cimp_cfg / "ten-gb",
+    ])
+
+    def _rom_sort_key(p: Path) -> tuple[int, str]:
+        nl = p.name.lower()
+        if "92.00.90.00.08" in nl or "9200900008" in nl:
+            return (0, nl)
+        if "20f1" in nl or "a100" in nl:
+            return (1, nl)
+        return (2, nl)
+
+    for d in _dedup_paths(search_dirs):
+        if not d.is_dir():
+            continue
+        try:
+            entries = sorted(
+                (p for p in d.iterdir() if p.name.lower().endswith(".rom") and not p.is_symlink() and p.is_file()),
+                key=_rom_sort_key,
+            )
+        except OSError:
+            continue
+        for cand in entries:
+            try:
+                st = cand.stat()
+                if st.st_size < 0x10000 or st.st_size > 4 * 1024 * 1024:
+                    continue
+                info = inspect_vbios_rom(cand)
+            except Exception:
+                continue
+            if info.get("primary_device_id") == 0x20F1 and not info.get("forbidden"):
+                return str(cand.resolve())
+    return ""
 
 
 HOST_GLOBAL_STATE_DIR = Path("/var/lib/cimp")
@@ -678,6 +764,10 @@ def _global_pass1_dir() -> Path:
     return _ensure_secure_dir(_global_state_root() / "pass1_receipts")
 
 
+def _global_vbios_flash_dir() -> Path:
+    return _ensure_secure_dir(_global_state_root() / "vbios_flash")
+
+
 def global_hold_path(ecid_human: str) -> Path:
     return _global_state_root() / "holds" / f"hold_{safe_ecid_slug(ecid_human)}.json"
 
@@ -688,6 +778,33 @@ def global_journal_path(ecid_human: str) -> Path:
 
 def pass1_receipt_path(ecid_human: str) -> Path:
     return _global_state_root() / "pass1_receipts" / f"pass1_{safe_ecid_slug(ecid_human)}.json"
+
+
+def vbios_flash_boot_path(ecid_human: str) -> Path:
+    return _global_state_root() / "vbios_flash" / f"vbios_flash_{safe_ecid_slug(ecid_human)}.json"
+
+
+def record_vbios_flash_boot(ecid_human: str, info: dict[str, Any]) -> Path:
+    """Persist host-global record of the boot_id when VBIOS was flashed for this ECID."""
+    _global_vbios_flash_dir()
+    p = vbios_flash_boot_path(ecid_human)
+    hb = host_binding()
+    payload = {
+        "schema": "cimp-10g-vbios-flash-boot-v1",
+        "utc": utc_now(),
+        "ecid": ecid_human,
+        "boot_id": hb["boot_id"],
+        "machine_id": hb["machine_id"],
+        **info,
+    }
+    atomic_write_json(p, payload, mode=0o600)
+    return p
+
+
+def get_vbios_flash_boot(ecid_human: str) -> dict[str, Any] | None:
+    """Read host-global VBIOS flash boot record (fails closed on symlink/corrupt/unreadable)."""
+    found, data = _read_secure_json(vbios_flash_boot_path(ecid_human), strict_mode=True)
+    return data if found else None
 
 
 def set_global_partial_hold(ecid_human: str, details: dict) -> Path:

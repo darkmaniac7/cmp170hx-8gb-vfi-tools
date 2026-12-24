@@ -25,7 +25,7 @@ import zlib
 from . import constants as C
 from .bar0 import HardwareError, PartialBurnError, normalize_bdf, rir_two_layout_safe
 from .ff_plan import encode_ff, get_field, replay_ff
-from .inforom import parse_ifr, patch_ifr
+from .inforom import een_is_enabled, parse_ifr, patch_ifr
 from .intake import popcount
 from .state import FleetWorkspace, atomic_write_json, sha256_bytes, utc_now
 
@@ -754,8 +754,10 @@ class SimMachine:
         objs = parse_ifr(ifr)
         if b"EEN" not in objs:
             return False
-        first_word = struct.unpack_from("<I", objs[b"EEN"], 8)[0]
-        return bool(bin(first_word).count("1") & 1)
+        try:
+            return een_is_enabled(objs[b"EEN"])
+        except ValueError:
+            return False
 
     def _card_active_sm_count(self, c: dict[str, Any]) -> int:
         regs = c["latched_regs"]
@@ -884,7 +886,16 @@ class SimMachine:
         target_ids = target_pci_ids if target_pci_ids is not None else (
             (dev, C.NVIDIA_VENDOR_ID, subdev, C.NVIDIA_VENDOR_ID) if match_adapter_ids else None
         )
-        patched, added, img_upd = patch_ifr(before, enable_ecc=enable_ecc, match_pci_ids=target_ids)
+        before_objs = parse_ifr(before)
+        een_before = een_is_enabled(before_objs[b"EEN"]) if b"EEN" in before_objs else None
+        patched, added, img_upd = patch_ifr(
+            before,
+            enable_ecc=enable_ecc,
+            disable_ecc=(not enable_ecc),
+            match_pci_ids=target_ids,
+        )
+        after_objs = parse_ifr(patched)
+        een_after = een_is_enabled(after_objs[b"EEN"]) if b"EEN" in after_objs else None
 
         bdir = backup_parent / f"sim-inforom-{c['bdf'].replace(':', '_')}-{utc_now().replace(':', '').replace('-', '')}"
         bdir.mkdir(parents=True, exist_ok=True)
@@ -897,6 +908,9 @@ class SimMachine:
             "subsys": f"0x10DE:0x{subdev:04X}",
             "added": added,
             "enable_ecc": enable_ecc,
+            "een_enabled_before": een_before,
+            "een_enabled_after": een_after,
+            "een_changed": een_before != een_after,
             "img_pci_ids_updated": img_upd,
             "dry_run": dry_run,
             "changed": patched != before,
@@ -959,12 +973,20 @@ class SimMachine:
         out: dict[str, dict[str, str]] = {}
         for bdf, c in sorted(self.cards.items()):
             vf = c["faults"].get("vram_fault")
-            out[bdf] = {
-                "correctable": "1" if vf == "xid63_remap_pending" else "0",
-                "uncorrectable": "1" if vf == "xid64_remap_failure" else "0",
-                "pending": "Yes" if vf == "xid63_remap_pending" else "No",
-                "failure": "Yes" if vf == "xid64_remap_failure" else "No",
-            }
+            if vf == "remapped_na":
+                out[bdf] = {
+                    "correctable": "[N/A]",
+                    "uncorrectable": "[N/A]",
+                    "pending": "[N/A]",
+                    "failure": "[N/A]",
+                }
+            else:
+                out[bdf] = {
+                    "correctable": "1" if vf == "xid63_remap_pending" else "0",
+                    "uncorrectable": "1" if vf == "xid64_remap_failure" else "0",
+                    "pending": "Yes" if vf == "xid63_remap_pending" else "No",
+                    "failure": "Yes" if vf == "xid64_remap_failure" else "No",
+                }
         return out
 
     def sim_vram_stress(self, bdf: str, fraction: float, passes: int) -> tuple[dict[str, Any], list[dict[str, Any]]]:

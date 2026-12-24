@@ -4969,8 +4969,9 @@ any subsequent intake or burn).
 #### Stage 2: Software RIR DSOV Unlock (`[O]`, `[D]`, `[B]`)
 
 Strictly allow-lists stock `0x2082`. Press `[O]` (`OPENPLM`) to load/unload `gpu_unlock.ko`, `[D]` to inspect the
-row-0 RIR dry-run plan, and `[B]` (`BURN RIR <BDF>`) to write proven row-0 `0x00950015`. Perform a full cold power
-cycle afterwards so `DSOV=0` latches.
+row-0 RIR dry-run plan, and `[B]` (`BURN RIR <BDF>`) to write proven row-0 `0x00950015`. Perform a full S5/AC cold power
+cycle (`[C]`) afterwards so `DSOV=0` latches, then press Stage 1 `[I]` Intake (or Stage 2 `[I]` Re-Intake) to confirm
+`DSOV=0` and clear the pending RIR gate.
 
 ![10 GB Stage 2 Software RIR Unlock](img/11-unified-10g-diag/11-unified-10g-02-rir-unlock.png)
 
@@ -4994,13 +4995,16 @@ a host-global Pass-1 receipt under `/var/lib/cimp/pass1_receipts/`.
 
 #### Stage 5: HPE A100-PCIE-40GB VBIOS Flash & InfoROM (`[R]`, `[P]`, `[G]`, `[W]`, `[F]`, `[L]`, `[E]`, `[I]`, `[K]`)
 
-After Pass-1 cold verify, press `[R]` if you need to set the ROM path, `[P]` (preflight), `[G]` (bridge inspect),
+After Pass-1 cold verify, CiMP auto-discovers a validated `0x20F1` ROM from `~/.config/cimp/a100-kit` or
+`~/.config/cimp/ten-gb/` (press `[R]` if your ROM lives elsewhere). Run `[P]` (preflight), `[G]` (bridge inspect),
 `[W]` (`REPAIR`, upstream bridge clamp if required), `[F]` (`FLASH A100-40G <BDF>` - backs up stock ROM via BAR0
-`NV_PROM`, resolves the `nvflashk --list` adapter by BDF, and flashes signed HPE `92.00.90.00.08`), `[L]` (`RESTORE`),
-`[I]` (InfoROM dry-run), and `[K]` (`INFOROM <BDF>`, `EEN OFF`). Cold-cycle onto live A100 VBIOS (`subsys=0x145F`,
-`GFW=0x3FF`), run Pass 2 (Stage 3 `[2]` -> Stage 4 `[B]` -> `[C]` -> `[V]`), then return to Stage 5, press `[E]` to
-toggle InfoROM `EEN ON`, `[I]` to dry-run, and `[K]` (`INFOROM <BDF>`) to write `EEN ON` once OTP rows `6`/`7` bit 28
-confirm ECC.
+`NV_PROM`, resolves the `nvflashk --list` adapter by BDF, and flashes signed HPE `92.00.90.00.08`), and `[L]` (`RESTORE`).
+Next, perform a full S5/AC cold cycle (`[C]`) onto the live A100 VBIOS (`subsys=0x145F`, `GFW=0x3FF`), run **Stage 1 `[I]`
+Intake** so the saved snapshot reflects the booted A100 VBIOS, and run Stage 5 `[I]` (InfoROM dry-run) -> `[K]`
+(`INFOROM <BDF>`, `EEN OFF`; same-boot InfoROM writes right after VBIOS flash are refused). Then run Pass 2 (Stage 3 `[2]`
+-> Stage 4 `[D]`/`[B]` -> `[C]` -> `[V]`). On ECC-capable dies, return to Stage 5, press `[E]` to toggle InfoROM `EEN ON`,
+`[I]` to dry-run, and `[K]` (`INFOROM <BDF>`) once OTP rows `6`/`7` bit 28 confirm ECC, then cold-cycle (`[C]`) before
+Stage 6 (`(1,1)` ECC-locked dies skip `EEN ON`).
 
 ![10 GB Stage 5 A100-PCIE-40GB VBIOS Flash and InfoROM](img/11-unified-10g-diag/11-unified-10g-05-a100-flash.png)
 
@@ -5009,7 +5013,9 @@ confirm ECC.
 Boot with stock `nvidia-open` loaded and press `[U]` (`./cimp diag qualify`; also `[S]` SMCheck, `[V]` VRAMStress,
 `[B]` Blackbox; `[Q]` quits) to verify UUID-pinned SM/BF16 health (`sm_health_check`), 94% VRAM + Copy Engine stress
 (`vram_stress`), fixed per-model idle leakage limits (with optional `--idle-settle`), PCIe link speed/width and AER,
-post-stress DRAM/SRAM ECC and Row Remapper state, and zero new per-BDF `dmesg` Xids. You can also run
+post-stress DRAM/SRAM ECC and Row Remapper state, and zero new per-BDF `dmesg` Xids. On verified `(1,1)` ECC-locked dies,
+Stage 6 `[U]` automatically passes `--allow-ecc-disabled` (with an on-screen notice), while keeping strict ECC enforcement
+on ECC-capable cards. A passing full qualification updates the card stage to `QUALIFIED_READY`. You can also run
 `./cimp a100 verify-live --local --bdf <BDF>` directly from the CLI.
 
 ![10 GB Stage 6 Post-Conversion Qualification](img/11-unified-10g-diag/11-unified-10g-06-verify-diag.png)

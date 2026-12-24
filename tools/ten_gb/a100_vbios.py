@@ -40,6 +40,7 @@ from .state import (
     get_global_partial_hold,
     get_pending_cold_verify,
     host_binding,
+    record_vbios_flash_boot,
     sha256_bytes,
     utc_now,
 )
@@ -665,6 +666,7 @@ def a100_preflight(
     *,
     nvflashk: str = "nvflashk",
     card_count: int | None = None,
+    ws: FleetWorkspace | None = None,
     _locked: bool = False,
 ) -> dict[str, Any]:
     """Fail-closed preflight before flashing an A100 40GB (0x20F1) or 80GB (0x20B5) VBIOS."""
@@ -675,6 +677,7 @@ def a100_preflight(
             rom_path,
             nvflashk=nvflashk,
             card_count=card_count,
+            ws=ws,
         )
 
 
@@ -685,6 +688,7 @@ def _a100_preflight_locked(
     *,
     nvflashk: str = "nvflashk",
     card_count: int | None = None,
+    ws: FleetWorkspace | None = None,
 ) -> dict[str, Any]:
     if target_profile not in A100_TARGETS:
         raise ValueError(f"Unknown A100 target {target_profile!r} (valid: {', '.join(A100_TARGETS)})")
@@ -742,9 +746,9 @@ def _a100_preflight_locked(
     if sim is not None and nvflashk == "nvflashk":
         exe = "/usr/local/bin/nvflashk (sim)"
     else:
-        exe = find_tool_binary(nvflashk)
+        exe = find_tool_binary(nvflashk, ws=ws)
     if not exe:
-        issues.append(f"Cross-flasher not found: {nvflashk!r} (place nvflashk in PATH, /usr/local/bin, or ~/.config/cimp/a100-kit or /usr/local/bin)")
+        issues.append(f"Cross-flasher not found: {nvflashk!r} (place nvflashk in PATH, /usr/local/bin, ~/.config/cimp/a100-kit, or ~/.config/cimp/ten-gb)")
 
     return {
         "bdf": bdf,
@@ -768,7 +772,7 @@ def _a100_preflight_locked(
     }
 
 
-def list_nvflash_adapters(nvflashk: str = "nvflashk") -> dict[str, Any]:
+def list_nvflash_adapters(nvflashk: str = "nvflashk", *, ws: FleetWorkspace | None = None) -> dict[str, Any]:
     """Run read-only `nvflashk --auto --noconfirm --list` and map BDF -> adapter index and PCI device ID."""
     from .sim import active_sim
 
@@ -789,7 +793,7 @@ def list_nvflash_adapters(nvflashk: str = "nvflashk") -> dict[str, Any]:
             )
         return {"ok": True, "lines": lines, "bdf_to_index": bdf_to_idx, "bdf_to_devid": bdf_to_devid}
 
-    exe = find_tool_binary(nvflashk)
+    exe = find_tool_binary(nvflashk, ws=ws)
     if not exe:
         return {"ok": False, "lines": [f"nvflashk not found: {nvflashk}"], "bdf_to_index": {}, "bdf_to_devid": {}}
     proc = subprocess.run(
@@ -848,10 +852,11 @@ def resolve_adapter_index_for_bdf(
     *,
     requested_index: int | None = None,
     expected_devids: tuple[int, ...] | None = None,
+    ws: FleetWorkspace | None = None,
 ) -> tuple[int, int | None, dict[str, Any]]:
     """Fail-closed BDF -> nvflash adapter index lookup (refuses missing, duplicate, index mismatch, or missing/wrong device ID)."""
     norm = normalize_bdf(bdf)
-    nv_list = list_nvflash_adapters(exe)
+    nv_list = list_nvflash_adapters(exe, ws=ws)
     if not nv_list.get("ok"):
         raise RuntimeError(
             f"REFUSED: {exe} --list failed; cannot verify adapter index for {norm} "
@@ -983,7 +988,7 @@ def _flash_a100_vbios_locked(
         _enforce_ecid_flash_gates(sim_ecid)
 
     _prog(f"{bdf}: Running A100 VBIOS preflight (PCIR, MMIO64, PCIe bridge, driverless)...")
-    pf = a100_preflight(bdf, target_profile, rom_path, nvflashk=nvflashk, _locked=True)
+    pf = a100_preflight(bdf, target_profile, rom_path, nvflashk=nvflashk, ws=ws, _locked=True)
     if not pf["ready"]:
         raise RuntimeError("A100 VBIOS preflight failed: " + "; ".join(pf["issues"]))
     if yes_flash and not allow_devid_mismatch and pf.get("live_devid") and pf["live_devid"] != pf["expected_devid"]:
@@ -1013,6 +1018,7 @@ def _flash_a100_vbios_locked(
         bdf,
         requested_index=adapter_index,
         expected_devids=exp_devs,
+        ws=ws,
     )
     idx_args = [f"--index={resolved_idx}"]
     flash_cmd = [exe, *idx_args, "-6", "--reallocateglob", "--mergeinforom", str(Path(rom_path).resolve())]
@@ -1048,6 +1054,18 @@ def _flash_a100_vbios_locked(
 
     def _record_card_flash(res_obj: dict[str, Any]) -> None:
         rec = ws.find_card_by_bdf(normalize_bdf(bdf))
+        flash_ecid = str(res_obj.get("ecid") or (rec.get("ecid") if rec else "") or "").strip()
+        if flash_ecid:
+            record_vbios_flash_boot(
+                flash_ecid,
+                {
+                    "bdf": norm_bdf,
+                    "boot_id": res_obj["boot_id"],
+                    "target_profile": target_profile,
+                    "rom_name": rom_path.name,
+                    "rom_sha256": res_obj["rom_sha256"],
+                },
+            )
         if rec and rec.get("ecid"):
             spec_t = A100_TARGETS[target_profile]
             rec["sku_id"] = int(spec_t["expected_rom_devid"])
@@ -1073,6 +1091,7 @@ def _flash_a100_vbios_locked(
         _prog(f"{bdf}: Backing up stock VBIOS via BAR0 NV_PROM mmap -> stock_backup.rom (zero Falcon touch)...")
         stock_bytes = sim.build_prom_image(bdf)[:0xFF000]
         stock_rom.write_bytes(stock_bytes)
+        result["ecid"] = sim_ecid
         result["simulated"] = True
         result["stock_rom_sha256"] = sha256_bytes(stock_bytes)
         _prog(f"{bdf}: Running single-op nvflashk -6 --reallocateglob --mergeinforom {rom_path.name}...")

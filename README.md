@@ -103,8 +103,8 @@ CiMP automates the complete software conversion path for **both** CMP 170HX vari
   4. **In-TUI VBIOS, InfoROM & hardware verification:** Cold-cycle in Stage 7 (`[C]`), press **`[F]`** when `10de:20b5` recovery mode is detected to flash the signed A100 VBIOS and sync/patch InfoROM (`IMG` PCI device ID `0x20C2 -> 0x20B5`; live BAR0 auto-detection sets `EEN=ON` when hardware ECC fuses are active and keeps `EEN=OFF` on `(1,1)` ECC-locked or non-ECC cards so A100 VBIOS still flashes cleanly without GSP Booter `0x57`), cold-cycle (`[C]`) and verify (`[V]`), then validate NVDEC/NVJPG/OFA + HBM2e ECC (`./cimp media test` / Stage 7 `[T]`), 80 GiB HBM (`./cimp mem run`, with live streaming output, clean `Ctrl+C` restore, and native A100 Hardware Row Remapper `Xid 63` self-healing), and SM/BF16/leakage/AER qualification (`./cimp diag qualify` / Stage 7 `[D]`; Stage 7 `[T]` and `[D]` automatically pass `--allow-ecc-disabled` with an on-screen notice when verified fuses show a non-ECC or `(1,1)`-locked card, while keeping strict ECC enforcement on ECC-capable cards; from CLI pass `--allow-ecc-disabled` to `cimp a100 verify-live`, `cimp media test`, or `cimp diag qualify`). Note: once `col_ecc` and `col_row_remap` are burned, complete `a100_devid` (`0x20B5`) plus signed A100 VBIOS and InfoROM patching BEFORE loading `nvidia.ko` for Media/ECC tests; after any `--temp-driver` test run, cold-cycle (`[7]` -> `[C]`) before taking another cold snapshot or hunt (`bootrun.sh` and Stage 1 `[R]` enforce the `RECONFIG_OVERRIDE` cold-cycle guard automatically).
 - **10 GB (`10de:2082`) -> Native NVIDIA A100 40GB PCIe (`10de:20f1`, HPE `92.00.90.00.08`, 40/48 GiB HBM2e, 64 GiB BAR1, HW ECC + FP64 + opt-in `--mig` / `--nvdec` / `--nvjpg-ofa`, no Pico):**
   1. **Driverless intake & binning:** `./cimp start` (or `./cimp 10g intake --bdf <BDF>`) dumps 512+8 rows, decodes RIR slots, checks `(1,1)` ECC lock status, and bins 40 vs 48 GiB capacity.
-  2. **Software RIR DSOV unlock:** Open BAR0 PLMs (`gpu_unlock.ko`) and write proven row-0 `0x00950015`, then cold-cycle so `DSOV=0` latches permanently.
-  3. **Strict two-pass burn & VBIOS cross-flash:** Pass 1 burns FF records (with optional 8x8 TPC matrix exclusions) and `DEVID=0x20F1` dead last (zero columns) -> cold-verify -> flash signed HPE `92.00.90.00.08` ROM + InfoROM `IMG` (`EEN OFF`) -> cold boot onto A100 VBIOS (`subsys=0x145F`, `GFW=0x3FF`) -> Pass 2 burns guarded single-bit columns (`ecc`, `row_remap`, `fp64`) -> cold-verify -> enable InfoROM `EEN ON` -> qualify with `./cimp a100 verify-live` and `./cimp diag qualify`. Full details in [`docs/TEN_GB.md`](docs/TEN_GB.md).
+  2. **Software RIR DSOV unlock:** Open BAR0 PLMs (`gpu_unlock.ko`) and write proven row-0 `0x00950015`, cold-cycle so `DSOV=0` latches permanently, then run a fresh intake (`Stage 1 [I]` / `./cimp 10g intake`) to clear the RIR gate.
+  3. **Strict two-pass burn & VBIOS cross-flash:** Pass 1 burns FF records (with optional 8x8 TPC matrix exclusions) and `DEVID=0x20F1` dead last (zero columns) -> cold-cycle + `verify-cold` -> flash signed HPE `92.00.90.00.08` ROM -> cold-cycle onto A100 VBIOS (`subsys=0x145F`, `GFW=0x3FF`) -> fresh intake -> InfoROM `IMG` (`EEN OFF`) -> Pass 2 burns guarded single-bit columns (`ecc`, `row_remap`, `fp64`) -> cold-cycle + `verify-cold` -> enable InfoROM `EEN ON` (on ECC-capable dies) -> cold-cycle -> qualify with `./cimp a100 verify-live` and `./cimp diag qualify`. Full details in [`docs/TEN_GB.md`](docs/TEN_GB.md).
 
 **How it is meant to be used:** an LLM coding agent with a shell on your controller machine runs the whole thing.
 It plans each phase, power-cycles the bench, shoots, reads the logs, picks the next phase and stops when a goldilocks
@@ -285,10 +285,22 @@ For a guided single-screen flow, run `./cimp start` (auto-detects 8 GB vs 10 GB;
 # --- 10 GB (10de:2082, Software RIR, no Pico) ---
 ./cimp 10g intake --bdf 0000:01:00.0                 # driverless 512+8-row dump, RIR decode, 40/48 GiB binning
 ./cimp 10g rir open-plm --bdf 0000:01:00.0 --execute # open BAR0 PLMs via gpu_unlock.ko (0x2082 only)
-./cimp 10g rir burn --bdf 0000:01:00.0 --yes-burn    # burn proven row-0 0x00950015 RIR DSOV record, then cold-cycle
+./cimp 10g rir burn --bdf 0000:01:00.0 --yes-burn    # burn proven row-0 0x00950015 RIR DSOV record
+# Full S5/AC cold power cycle so DSOV=0 latches, then refresh intake (clears RIR gate):
+./cimp 10g intake --bdf 0000:01:00.0
 ./cimp 10g plan --ecid <ECID> --pass 1               # build Pass-1 strict-order FF + 0x20F1 plan (zero columns)
 ./cimp 10g burn --bdf 0000:01:00.0 --plan <plan.json> --yes-burn
+# Full S5/AC cold power cycle, then cold-verify Pass 1 and flash signed HPE A100-PCIE-40GB VBIOS:
 ./cimp 10g verify-cold --bdf 0000:01:00.0 --plan <plan.json>
+./cimp 10g a100 flash --bdf 0000:01:00.0 --rom 92.00.90.00.08.rom --execute
+# Full S5/AC cold power cycle onto A100 VBIOS (subsys=0x145F, GFW=0x3FF), refresh intake, sync InfoROM (EEN OFF):
+./cimp 10g intake --bdf 0000:01:00.0
+./cimp 10g a100 inforom --bdf 0000:01:00.0 --match-img-ids --no-ecc --execute
+# Pass 2 guarded columns -> cold-cycle -> verify-cold -> InfoROM EEN ON (ECC-capable dies) -> cold-cycle:
+./cimp 10g plan --ecid <ECID> --pass 2
+./cimp 10g burn --bdf 0000:01:00.0 --plan <pass2.json> --yes-burn
+./cimp 10g verify-cold --bdf 0000:01:00.0 --plan <pass2.json>
+./cimp 10g a100 inforom --bdf 0000:01:00.0 --execute
 
 # --- Post-conversion qualification (both 8 GB A100-80GB and 10 GB A100-40GB) ---
 ./cimp a100 verify-live --local --bdf 0000:01:00.0   # nvidia-smi, BAR1, ECC, and ~90% VRAM sweep
