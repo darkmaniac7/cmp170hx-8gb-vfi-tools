@@ -1519,12 +1519,15 @@ def main() -> int:
             dsov = regs.get("DSOV")
             gfw_v = regs.get("GFW")
             if dsov == 0:
+                crc = regs.get("CRC")
+                plm = regs.get("PLM")
+                stall_gold = (crc == 0x55 and plm == 0xFFFFFFFF)
                 if not is_cond:
-                    crc = regs.get("CRC")
-                    outcome = AS.classify_regs(dsov, crc, regs.get("PLM"))
+                    outcome = AS.classify_regs(dsov, crc, plm)
                     planner.record(rshot, outcome, crc_byte=crc, trace_summary=t_sum, is_first=False, gfw=gfw_v)
                     adapt_line(fired, rshot, planner, outcome, trough_mv=t_tr, base_mv=t_bs, temp_raw=boot_temp_raw)
-                print(">>> STALL DSOV0 HELD at step %d shot %d (%s)" % (step_idx, fired, out), flush=True)
+                stall_cls = "crc55_full_mask" if stall_gold else "partial"
+                print(">>> STALL DSOV0 HELD [%s] at step %d shot %d (%s)" % (stall_cls, step_idx, fired, out), flush=True)
                 _save_state()
                 return 15
             if not STALL_THROUGH:

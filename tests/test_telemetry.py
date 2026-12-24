@@ -543,7 +543,7 @@ class TestB124TelemetryClassification(unittest.TestCase):
         worker_modes = {"trough", "turbo", "fast3d", "slow", "overlap", "static", "unknown"}
         worker_results = {
             "goldilocks_held", "poison_tip", "tipped", "stall_stop", "stopped",
-            "exhausted", "temp_gate_timeout", "preflight_failed", "empty", "unknown",
+            "exhausted", "temp_gate_timeout", "preflight_failed", "partial_hold", "empty", "unknown",
         }
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
@@ -621,6 +621,171 @@ class TestB124TelemetryClassification(unittest.TestCase):
             self.assertIn(p_co["outcome"]["result"], worker_results)
             ok_co, issues_co = ct.verify_payload_clean(p_co)
             self.assertTrue(ok_co, issues_co)
+
+
+class TestB127PartialAndStallHoldTelemetry(unittest.TestCase):
+    """Telemetry parsing for PARTIAL HELD, STALL DSOV0 HELD (both runners + legacy), MISTIMED, and 422 rollback."""
+
+    WORKER_RESULTS = {
+        "goldilocks_held", "poison_tip", "tipped", "stall_stop", "stopped",
+        "exhausted", "temp_gate_timeout", "preflight_failed", "partial_hold",
+        "empty", "unknown",
+    }
+
+    def _run_payload(self, log_text: str, *, mode_json: dict | None = None) -> dict:
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            if mode_json is not None:
+                (d / "plan.json").write_text(json.dumps(mode_json), encoding="utf-8")
+            (d / "boot-01.out").write_text(log_text, encoding="utf-8")
+            p = ct.build_hunt_telemetry_payload(d, install_id="a" * 16)
+            ok, issues = ct.verify_payload_clean(p)
+            self.assertTrue(ok, issues)
+            self.assertIn(p["outcome"]["result"], self.WORKER_RESULTS)
+            for b in p["boots"]:
+                self.assertIn(b["terminal"], self.WORKER_RESULTS)
+            return p
+
+    def test_bisect_and_adaptive_partial_and_stall_dsov0_classification(self):
+        # 1. bisect_shots.py >>> PARTIAL HELD (exit 13) -> partial_hold
+        p1 = self._run_payload(
+            "pico: ok fw=lab-psr1-push3\n"
+            "SHOT step=0 v=381 td=60 np=1 pw=198 vr=750 fast=0 kind=partial crc=0x57 dsov=0\n"
+            ">>> PARTIAL HELD (card); no sense or next shot\n"
+        )
+        self.assertEqual(p1["boots"][0]["terminal"], "partial_hold")
+        self.assertEqual(p1["outcome"]["result"], "partial_hold")
+
+        # 2. bisect_shots.py >>> STALL DSOV0 HELD non-goldilocks (exit 15) -> partial_hold
+        p2 = self._run_payload(
+            "pico: ok fw=lab-psr1-push3\n"
+            "SHOT step=0 v=381 td=60 np=1 pw=198 vr=750 fast=0 kind=partial stall=1 crc=0x57 dsov=0\n"
+            ">>> STALL DSOV0 HELD (card): DSOV 0 while GFW is stalled; no sense, no next shot, no g/r/j; review it\n"
+        )
+        self.assertEqual(p2["boots"][0]["terminal"], "partial_hold")
+        self.assertEqual(p2["outcome"]["result"], "partial_hold")
+
+        # 3. bisect_shots.py >>> STALL DSOV0 HELD goldilocks signature (exit 15) -> goldilocks_held
+        p3 = self._run_payload(
+            "pico: ok fw=lab-psr1-push3\n"
+            "SHOT step=0 v=356 td=50 np=1 pw=170 vr=750 fast=1 kind=goldilocks stall=1 crc=0x55 dsov=0\n"
+            ">>> STALL DSOV0 HELD (card): a goldilocks signature (DSOV 0, CRC 0x55, full mask) while GFW is stalled; review it\n"
+        )
+        self.assertEqual(p3["boots"][0]["terminal"], "goldilocks_held")
+        self.assertEqual(p3["outcome"]["result"], "goldilocks_held")
+
+        # 4. adaptive_shots.py (new format) >>> STALL DSOV0 HELD [partial] -> partial_hold
+        p4 = self._run_payload(
+            "pico: ok fw=lab-psr1-push3\n"
+            "SHOT n=1 step=0 v=381 td=60 np=1 pw=198 vr=750 fast=0 kind=partial stall=1 crc=0x57 dsov=0\n"
+            "ADAPT n=1 regime=slow_edge phase=slow_cliff outcome=partial\n"
+            ">>> STALL DSOV0 HELD [partial] at step 0 shot 1 (dsov0 stall (DSOV=0x00000000 CRC=0x00000057 PLM=0xffffffff))\n"
+        )
+        self.assertEqual(p4["boots"][0]["terminal"], "partial_hold")
+        self.assertEqual(p4["outcome"]["result"], "partial_hold")
+
+        # 5. adaptive_shots.py (new format) >>> STALL DSOV0 HELD [crc55_full_mask] -> goldilocks_held
+        p5 = self._run_payload(
+            "pico: ok fw=lab-psr1-push3\n"
+            "SHOT n=1 step=0 v=381 td=60 np=1 pw=198 vr=750 fast=0 kind=partial stall=1 crc=0x55 dsov=0\n"
+            "ADAPT n=1 regime=slow_edge phase=slow_cliff outcome=goldilocks\n"
+            ">>> STALL DSOV0 HELD [crc55_full_mask] at step 0 shot 1 (dsov0 stall (DSOV=0x00000000 CRC=0x00000055 PLM=0xffffffff))\n"
+        )
+        self.assertEqual(p5["boots"][0]["terminal"], "goldilocks_held")
+        self.assertEqual(p5["outcome"]["result"], "goldilocks_held")
+
+        # 6. adaptive_shots.py >>> PARTIAL HELD (PARTIAL_CONTINUE=0, exit 13) -> partial_hold
+        p6 = self._run_payload(
+            "pico: ok fw=lab-psr1-push3\n"
+            "SHOT n=1 step=0 v=381 td=60 np=1 pw=198 vr=750 fast=0 kind=partial crc=0x57 dsov=0\n"
+            ">>> PARTIAL HELD at step 0 shot 1: dsov0 crc=0x57 priv=0xffffffff\n"
+        )
+        self.assertEqual(p6["boots"][0]["terminal"], "partial_hold")
+        self.assertEqual(p6["outcome"]["result"], "partial_hold")
+
+        # 7. Legacy adaptive_shots.py log (no [partial]/[goldilocks signature] tag): fallback via CRC+PLM on line
+        p7a = self._run_payload(
+            "pico: ok fw=lab-psr1-push3\n"
+            "SHOT n=1 step=0 v=381 td=60 np=1 pw=198 vr=750 fast=0 kind=partial stall=1 crc=0x55 dsov=0\n"
+            ">>> STALL DSOV0 HELD at step 0 shot 1 (dsov0 stall (DSOV=0x00000000 CRC=0x00000055 PLM=0xffffffff))\n"
+        )
+        self.assertEqual(p7a["boots"][0]["terminal"], "goldilocks_held")
+        self.assertEqual(p7a["outcome"]["result"], "goldilocks_held")
+
+        p7b = self._run_payload(
+            "pico: ok fw=lab-psr1-push3\n"
+            "SHOT n=1 step=0 v=381 td=60 np=1 pw=198 vr=750 fast=0 kind=partial stall=1 crc=0x57 dsov=0\n"
+            ">>> STALL DSOV0 HELD at step 0 shot 1 (dsov0 stall (DSOV=0x00000000 CRC=0x00000057 PLM=0xffffffff))\n"
+        )
+        self.assertEqual(p7b["boots"][0]["terminal"], "partial_hold")
+        self.assertEqual(p7b["outcome"]["result"], "partial_hold")
+
+        # Legacy adaptive_shots.py log with CRC=0x55 but partial PLM mask (0xfffffffe) MUST be partial_hold
+        p7c = self._run_payload(
+            "pico: ok fw=lab-psr1-push3\n"
+            "SHOT n=1 step=0 v=381 td=60 np=1 pw=198 vr=750 fast=0 kind=partial stall=1 crc=0x55 dsov=0\n"
+            ">>> STALL DSOV0 HELD at step 0 shot 1 (dsov0 stall (DSOV=0x00000000 CRC=0x00000055 PLM=0xfffffffe))\n"
+        )
+        self.assertEqual(p7c["boots"][0]["terminal"], "partial_hold")
+        self.assertEqual(p7c["outcome"]["result"], "partial_hold")
+
+        # 8. Legacy adaptive_shots.py log without CRC/PLM on HELD line: fallback to last parsed shot outcome/kind
+        p8 = self._run_payload(
+            "pico: ok fw=lab-psr1-push3\n"
+            "SHOT n=1 step=0 v=381 td=60 np=1 pw=198 vr=750 fast=0 kind=partial stall=1\n"
+            "ADAPT n=1 regime=slow_edge phase=slow_cliff outcome=goldilocks\n"
+            ">>> STALL DSOV0 HELD at step 0 shot 1 (dsov0 stall)\n"
+        )
+        self.assertEqual(p8["boots"][0]["terminal"], "goldilocks_held")
+        self.assertEqual(p8["outcome"]["result"], "goldilocks_held")
+
+    def test_mistimed_stall_dsov0_held_stays_unknown(self):
+        # adaptive_shots.py:1372 MISTIMED unqualified hold must remain "unknown" even if CRC=0x55 + PLM=0xffffffff
+        p = self._run_payload(
+            "pico: ok fw=lab-psr1-push3\n"
+            "SHOT n=1 step=0 v=381 td=60 np=1 pw=198 vr=750 fast=0 kind=dsov0_mistimed stall=1 crc=0x55 dsov=0\n"
+            ">>> STALL DSOV0 HELD (MISTIMED; unqualified hold, operator review required) at step 0 shot 1 "
+            "(dsov0 stall (DSOV=0x00000000 CRC=0x00000055 PLM=0xffffffff; MISTIMED: edge_drift))\n"
+            "MISTIMED at shot 1: dsov0 stall\n"
+        )
+        self.assertEqual(p["boots"][0]["terminal"], "unknown")
+        self.assertEqual(p["outcome"]["result"], "unknown")
+
+    def test_client_http_422_rollback_resilience_single_attempt_no_raise(self):
+        # If the Worker is ever rolled back and rejects partial_hold with HTTP 422, client must not retry or raise.
+        import urllib.error
+        import urllib.request
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            (d / "boot-01.out").write_text(
+                "pico: ok fw=lab-psr1-push3\n"
+                "SHOT step=0 v=381 td=60 np=1 pw=198 vr=750 fast=0 kind=partial crc=0x57 dsov=0\n"
+                ">>> PARTIAL HELD (card); no sense or next shot\n",
+                encoding="utf-8",
+            )
+            calls = []
+            def _raise_422(req, timeout=5.0):
+                calls.append(req.full_url)
+                raise urllib.error.HTTPError(req.full_url, 422, "Unprocessable Entity", {}, None)
+
+            fake_cimp = mock.MagicMock()
+            fake_cimp.load_config.return_value = {
+                "telemetry_consent": "enabled",
+                "telemetry_install_id": "e" * 16,
+                "telemetry_endpoint": "https://cmp.wiki/api/cimp-telemetry",
+            }
+            with mock.patch.dict(os.environ, {}, clear=False),                  mock.patch.object(urllib.request, "urlopen", side_effect=_raise_422):
+                os.environ.pop("DO_NOT_TRACK", None)
+                os.environ.pop("CIMP_TELEMETRY", None)
+                res = ct.submit_hunt_telemetry(d, fake_cimp, force=True, quiet_skip=True)
+            self.assertFalse(res["ok"])
+            self.assertEqual(res["status_code"], 422)
+            self.assertEqual(len(calls), 1, "must make exactly 1 HTTP POST attempt on 422 (no retry loop)")
+            status = json.loads((d / "telemetry-status.json").read_text(encoding="utf-8"))
+            self.assertFalse(status["sent"])
+            self.assertEqual(status["status_code"], 422)
 
 if __name__ == "__main__":
     unittest.main()

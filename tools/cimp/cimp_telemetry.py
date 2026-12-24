@@ -54,6 +54,8 @@ _HEX_BYTES_RE = re.compile(r"^[0-9a-fA-F]{2,8}$")
 
 _ADAPT_LINE_RE = re.compile(r"^\s*ADAPT\s+(.*)$")
 _SHOT_LINE_RE = re.compile(r"^\s*SHOT\s+(.*)$")
+_STALL_CRC_RE = re.compile(r"\bCRC=0x([0-9a-fA-F]+)\b", re.IGNORECASE)
+_STALL_PLM_RE = re.compile(r"\b(?:PLM|priv)=0x([0-9a-fA-F]+)\b", re.IGNORECASE)
 _TIMING_LINE_RE = re.compile(r"^\s*TIMING\s+(n=\d+.*)$")
 _TIMING_SUM_RE = re.compile(r"^\s*TIMING SUMMARY\s+(.*)$")
 _START_TEMP_RE = re.compile(r"^\s*START\s+temp_raw=(\d+)\b")
@@ -474,6 +476,31 @@ def _parse_boot_file(boot_path: Path, boot_index: int) -> tuple[dict, list[dict]
 
         if ">>> GOLDILOCKS HELD" in ln or "HOLD SEEN" in ln:
             terminal = "goldilocks_held"
+        elif ">>> PARTIAL HELD" in ln and terminal == "unknown":
+            terminal = "partial_hold"
+        elif ">>> STALL DSOV0 HELD" in ln and terminal == "unknown":
+            # Mistimed DSOV=0 stall holds stay unqualified ("unknown").
+            if "(MISTIMED" not in ln and "MISTIMED;" not in ln:
+                low_ln = ln.lower()
+                if "[crc55_full_mask]" in low_ln or "goldilocks signature" in low_ln:
+                    terminal = "goldilocks_held"
+                elif "[partial]" in low_ln or ": dsov 0 while gfw is stalled" in low_ln:
+                    terminal = "partial_hold"
+                else:
+                    # Legacy adaptive_shots.py log without explicit [crc55_full_mask]/[partial] tag:
+                    # fall back to CRC+PLM on the line, then to the last parsed shot record.
+                    m_crc = _STALL_CRC_RE.search(ln)
+                    m_plm = _STALL_PLM_RE.search(ln)
+                    if m_crc and m_plm:
+                        crc_v = int(m_crc.group(1), 16)
+                        plm_v = int(m_plm.group(1), 16)
+                        terminal = "goldilocks_held" if (crc_v == 0x55 and plm_v == 0xFFFFFFFF) else "partial_hold"
+                    elif step_order:
+                        last_sh = shot_by_step[step_order[-1]]
+                        if last_sh.get("kind") == "goldilocks" or last_sh.get("outcome") == "goldilocks":
+                            terminal = "goldilocks_held"
+                        elif last_sh.get("kind") == "partial" or last_sh.get("outcome") == "partial":
+                            terminal = "partial_hold"
         elif ln.startswith("TIPPED ") and terminal == "unknown":
             terminal = "poison_tip" if "poison" in ln.lower() else "tipped"
         elif ln.startswith("STOP: unresolved GFW stall") and terminal == "unknown":

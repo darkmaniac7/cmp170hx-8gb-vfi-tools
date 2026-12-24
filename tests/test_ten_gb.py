@@ -1025,6 +1025,114 @@ class TestLiveInfoRomBridgeAndCli(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     cimp_a100._guard_live_20f1_inforom(bdf, enable_ecc=True, device_id=0x20B5, subsys_device=0x1585)
 
+
+    def test_live_path_inforom_een_on_refuses_no_ecc_and_allows_disable_ecc(self) -> None:
+        """Live (non-sim) InfoROM path with active EEN=ON: --no-ecc --execute refuses with 0 --flashinforom calls
+        (while --save backup runs), and --disable-ecc executes exactly 1 --flashinforom write turning EEN OFF."""
+        bdf = "0000:02:00.0"
+        base_ifr = self._build_minimal_ifr(0x20F1, 0x145F)
+        een_on_ifr, _added, _img_u = IF.patch_ifr(base_ifr, enable_ecc=True, disable_ecc=False)
+        self.assertTrue(IF.een_is_enabled(IF.parse_ifr(een_on_ifr)[b"EEN"]))
+
+        ifr_live = self.root / "live_card.ifr"
+        ifr_live.write_bytes(een_on_ifr)
+        nv_log = self.root / "nvflash_calls.log"
+        nv_log.write_text("", encoding="utf-8")
+
+        fake_nv = self.root / "fake_nvflash_live_een"
+        fake_nv.write_text(
+            f"""#!/bin/sh
+echo "$@" >> "{nv_log}"
+prev=""
+for a in "$@"; do
+  if [ "$a" = "--list" ]; then
+    echo "<0> Other GPU (10DE,2684,10DE,16F1) S:00,B:01,D:00,F:00"
+    echo "<1> GA100 (10DE,20F1,10DE,145F) S:00,B:02,D:00,F:00"
+    exit 0
+  fi
+  if [ "$prev" = "--save" ]; then
+    cp "{ifr_live}" "$a"
+    exit 0
+  fi
+  if [ "$prev" = "--flashinforom" ]; then
+    cp "$a" "{ifr_live}"
+    exit 0
+  fi
+  prev="$a"
+done
+exit 0
+""",
+            encoding="utf-8",
+        )
+        fake_nv.chmod(0o755)
+
+        sysfs = self.root / "sysfs_een_live" / bdf
+        sysfs.mkdir(parents=True)
+        (sysfs / "vendor").write_text("0x10de\n")
+        (sysfs / "device").write_text("0x20f1\n")
+        (sysfs / "subsystem_vendor").write_text("0x10de\n")
+        (sysfs / "subsystem_device").write_text("0x145f\n")
+
+        hw = FakeHardwareController(devida=0x20F1, devidb=0x20F1)
+        hw.rows[6] |= (1 << 28)
+        hw.rows[7] |= (1 << 28)
+        hw.regs[C.OPT_REGS["opt_ecc_en"]] = 1
+        hw.regs[C.REG_GFW_BOOT] = 0x000003FF
+
+        ws = ST.FleetWorkspace.open(self.root / "ws_live_een")
+
+        def _nv_lines() -> list[str]:
+            return [ln for ln in nv_log.read_text(encoding="utf-8").splitlines() if ln.strip()]
+
+        import ten_gb.sim as _tgsim
+        with mock.patch.object(IF, "_PCI_SYSFS_DEVICES_ROOT", str(self.root / "sysfs_een_live")), \
+             mock.patch.object(IF, "require_driverless", lambda *a, **k: None), \
+             mock.patch.object(IF, "FuseBank", hw.make_bank_cls()), \
+             mock.patch.object(_tgsim, "active_sim", lambda: None), \
+             mock.patch.object(cimp_10g.sys.stdin, "isatty", return_value=True):
+            # 1. Direct live provision_inforom(--no-ecc, execute): refuses before any --flashinforom write
+            with self.assertRaises(RuntimeError) as ctx:
+                IF.provision_inforom(
+                    bdf,
+                    self.root / "bk_live_refuse",
+                    nvflash=str(fake_nv),
+                    enable_ecc=False,
+                    allow_disable_ecc=False,
+                    dry_run=False,
+                    ws=ws,
+                )
+            self.assertIn("ECC is ON now, this will turn it OFF", str(ctx.exception))
+            lines_ref = _nv_lines()
+            self.assertGreaterEqual(sum(1 for ln in lines_ref if "--save" in ln), 1, "expected --save backup read")
+            self.assertEqual(sum(1 for ln in lines_ref if "--flashinforom" in ln), 0, "must NOT call --flashinforom")
+            self.assertTrue(IF.een_is_enabled(IF.parse_ifr(ifr_live.read_bytes())[b"EEN"]))
+
+            # 2. Live CLI `a100 inforom --no-ecc --execute`: also refuses with 0 --flashinforom calls
+            nv_log.write_text("", encoding="utf-8")
+            with mock.patch("builtins.input", return_value=f"INFOROM {bdf}"):
+                rc_ref = cimp_10g.main([
+                    "--state-dir", str(ws.root), "a100", "inforom",
+                    "--bdf", bdf, "--nvflash", str(fake_nv), "--no-ecc", "--execute",
+                ])
+            self.assertNotEqual(rc_ref, 0)
+            lines_cli_ref = _nv_lines()
+            self.assertGreaterEqual(sum(1 for ln in lines_cli_ref if "--save" in ln), 1)
+            self.assertEqual(sum(1 for ln in lines_cli_ref if "--flashinforom" in ln), 0)
+            self.assertTrue(IF.een_is_enabled(IF.parse_ifr(ifr_live.read_bytes())[b"EEN"]))
+
+            # 3. Positive case via CLI `--disable-ecc --execute`: writes exactly once and verifies EEN=OFF
+            nv_log.write_text("", encoding="utf-8")
+            with mock.patch("builtins.input", return_value=f"DISABLE ECC {bdf}"):
+                rc_ok = cimp_10g.main([
+                    "--state-dir", str(ws.root), "a100", "inforom",
+                    "--bdf", bdf, "--nvflash", str(fake_nv), "--disable-ecc", "--execute",
+                ])
+            self.assertEqual(rc_ok, 0)
+            lines_ok = _nv_lines()
+            self.assertEqual(sum(1 for ln in lines_ok if "--flashinforom" in ln), 1, "expected exactly 1 --flashinforom write")
+            self.assertEqual(sum(1 for ln in lines_ok if "--save" in ln), 2, "expected pre-backup and post-write readback --save")
+            self.assertFalse(IF.een_is_enabled(IF.parse_ifr(ifr_live.read_bytes())[b"EEN"]))
+
     def test_nvflashk_list_parser_real_and_non_interactive_tty_guard(self) -> None:
         # Test REAL list_nvflash_adapters + resolve_adapter_index_for_bdf (unmocked parser!)
         fake_bin = self.root / "fake_nvlist"

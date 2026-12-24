@@ -2123,8 +2123,8 @@ class TestExternalTelemetryHunterFixes(unittest.TestCase):
                 self.assertLessEqual(hit_idx, 10)
                 self.assertLessEqual(boots, 5)
 
-        # Persistent sent0 across td=62,60,64 must sweep through td=58 and td=66 before giving up on v=375
-        for target_td in (58, 66):
+        # Persistent sent0 across core tds must sweep through td=58 and td=53 (final slot) before giving up on v=375
+        for target_td in (58, 53):
             with self.subTest(target_td=target_td):
                 pl = TH.TroughPlanner(min_v=338, max_v=406, allow_overlap=True, has_trace=False, rng=random.Random(13))
                 pl.slow_queue = [(375, 3), (369, 3)]
@@ -2567,12 +2567,18 @@ class TestTelemetryDrivenFixes20261211(unittest.TestCase):
     """Regression tests for 2-stall slow_cliff escalation, td=56/53 sweep, and short-dip overlap."""
 
     def test_slow_cliff_escalates_after_two_consecutive_stall01_boots(self):
-        # Reproduce 2-boot stall_01 loop (394 stall -> save/reload -> 388 stall -> escalate to overlap_sweep)
+        # Untraced slow_cliff starts at 388; 388+381 stall_01 holds back the 2-stall shortcut until 375 is probed,
+        # while 2 consecutive stall_01 boots (CRC=0x77 on #2) once 375 is reached (381 -> 375) escalate immediately.
         pl = TH.TroughPlanner(min_v=338, max_v=406, allow_overlap=True, has_trace=False, rng=random.Random(51))
         self.assertEqual(pl.phase, "slow_cliff")
+        # 388 clean unders advance to 381 (no stall cliff at 388)
+        for _ in range(2):
+            s = pl.next_shot()
+            self.assertEqual(s.v_dip_mv, 388)
+            pl.record(s, "under", crc_byte=0x55, gfw=0x3FF)
         sh1 = pl.next_shot()
-        self.assertEqual(sh1.v_dip_mv, 394)
-        pl.record(sh1, "lost", crc_byte=0x75, gfw=0x301)  # stall_01 #1
+        self.assertEqual(sh1.v_dip_mv, 381)
+        pl.record(sh1, "lost", crc_byte=0x75, gfw=0x301)  # stall_01 #1 at 381
         self.assertEqual(pl.phase, "slow_cliff")
         self.assertEqual(pl.slow_stall01_streak, 1)
 
@@ -2580,15 +2586,17 @@ class TestTelemetryDrivenFixes20261211(unittest.TestCase):
         pl = TH.TroughPlanner.from_dict(pl.to_dict(), min_v=338, max_v=406, has_trace=False)
         self.assertEqual(pl.slow_stall01_streak, 1)
         sh2 = pl.next_shot()
-        self.assertEqual(sh2.v_dip_mv, 388)
-        pl.record(sh2, "lost", crc_byte=0x77, gfw=0x301)  # stall_01 #2 -> immediate overlap escalation
+        self.assertEqual(sh2.v_dip_mv, 375)
+        pl.record(sh2, "lost", crc_byte=0x77, gfw=0x301)  # stall_01 #2 at 375 -> immediate overlap escalation
         self.assertEqual(pl.phase, "overlap_sweep")
         self.assertEqual(pl.slow_stall01_streak, 0)
         self.assertIn("slow_stall01_streak", pl.last_reason)
         self.assertTrue(pl.overlap_queue)
 
-        # With allow_overlap=False, 2 consecutive stall_01 hits escalate cleanly to fast_fallback
+        # With allow_overlap=False, 2 consecutive stall_01 hits at 381 -> 375 escalate cleanly to fast_fallback
         pl_no = TH.TroughPlanner(min_v=338, max_v=406, allow_overlap=False, has_trace=False, rng=random.Random(52))
+        for _ in range(2):
+            pl_no.record(pl_no.next_shot(), "under", crc_byte=0x55, gfw=0x3FF)
         pl_no.record(pl_no.next_shot(), "lost", crc_byte=0x75, gfw=0x301)
         pl_no.record(pl_no.next_shot(), "lost", crc_byte=0x77, gfw=0x301)
         self.assertEqual(pl_no.phase, "fast_fallback")
@@ -2617,14 +2625,15 @@ class TestTelemetryDrivenFixes20261211(unittest.TestCase):
         self.assertEqual(pl_leg.slow_stall01_streak, 0)
 
     def test_slow_edge_td_sweep_includes_56_and_53_after_core_triplet(self):
-        self.assertEqual(TH.SLOW_EDGE_TDS[:5], (60, 58, 62, 56, 53))
+        self.assertEqual(TH.SLOW_EDGE_TDS, (60, 58, 56, 59, 61, 57, 53))
+        self.assertEqual(len(TH.SLOW_EDGE_TDS), 7)
         pl = TH.TroughPlanner(min_v=338, max_v=406, allow_overlap=True, has_trace=False, rng=random.Random(54))
         pl.slow_outcomes[375] = []
         seen_tds = []
-        for _ in range(5):
+        for _ in range(7):
             seen_tds.append(pl._slow_td_for(375))
             pl.slow_outcomes[375].append("sent0")
-        self.assertEqual(seen_tds, [60, 58, 62, 56, 53])
+        self.assertEqual(seen_tds, [60, 58, 56, 59, 61, 57, 53])
 
     def test_overlap_short_dip_probes_dispatch_correct_td_and_band_aware_boost(self):
         pl = TH.TroughPlanner(min_v=338, max_v=406, allow_overlap=True, has_trace=False, rng=random.Random(55))
@@ -2837,8 +2846,9 @@ class TestB124AdaptiveTelemetryTuning(unittest.TestCase):
                 first_post_slow_phase = sh.phase
                 break
             pl.record(sh, "under", crc_byte=0x55, is_first=False, gfw=0x3FF)
-        # At min_v=338, lowest PMBus VID >= 338 is 55*6.25 = 344 mV (previously stopped at 356)
-        for want_v in (394, 388, 381, 375, 369, 362, 356, 350, 344):
+        # At min_v=338, untraced ladder starts at 388 (394 dropped: 0/221 holds) down to 344 mV
+        self.assertNotIn(394, slow_vs, "untraced slow_cliff should not spend round-1 shots at 394 mV")
+        for want_v in (388, 381, 375, 369, 362, 356, 350, 344):
             self.assertIn(want_v, slow_vs, f"untraced slow_cliff must probe {want_v} mV (got {sorted(set(slow_vs))})")
         # At min_v=337, VID 54*6.25 = 338 mV is also probed
         pl337 = TH.TroughPlanner(min_v=337, max_v=406, allow_overlap=True, has_trace=False, rng=random.Random(11))
@@ -2883,7 +2893,7 @@ class TestB124AdaptiveTelemetryTuning(unittest.TestCase):
                     saw_fast_single = True
                 elif sh.regime == "slow_edge" and sh.delay_us == 0 and sh.pw_us == TH.SLOW_SHORT_PW_US:
                     saw_slow_short = True
-                elif sh.regime == "slow_edge" and sh.delay_us == 117 and sh.pw_us == TH.SLOW_MID_PW_US:
+                elif sh.regime == "slow_edge" and sh.delay_us == TH.SLOW_MID_DELAY_US and sh.pw_us == TH.SLOW_MID_PW_US:
                     saw_slow_mid = True
                 pl.record(sh, "under", crc_byte=0x55, is_first=False, gfw=0x3FF)
                 if saw_fast_single and saw_slow_short and saw_slow_mid:
@@ -2923,17 +2933,19 @@ class TestB124AdaptiveTelemetryTuning(unittest.TestCase):
                     min_v=338, max_v=406,
                 )
                 self.assertEqual(errs, [], f"invalid bounds on {sh}: {errs}")
-                if sh.regime == "slow_edge" and sh.delay_us == 0:
+                if sh.regime == "slow_edge" and sh.delay_us == TH.SLOW_SHORT_DELAY_US:
                     self.assertFalse(sh.allow_overlap)
                     self.assertEqual(sh.fast, 0)
                     self.assertEqual(sh.pw_us, TH.SLOW_SHORT_PW_US)
                     self.assertEqual(sh.td_us, TH.SLOW_SHORT_TD_US)
+                    self.assertEqual(sh.v_restore_mv, TH.SLOW_SHORT_VR_MV)
                     seen_short += 1
                 elif sh.regime == "slow_edge" and sh.pw_us == TH.SLOW_MID_PW_US:
                     self.assertFalse(sh.allow_overlap)
                     self.assertEqual(sh.fast, 0)
-                    self.assertEqual(sh.delay_us, 117)
+                    self.assertEqual(sh.delay_us, TH.SLOW_MID_DELAY_US)
                     self.assertEqual(sh.td_us, TH.SLOW_MID_TD_US)
+                    self.assertEqual(sh.v_restore_mv, TH.SLOW_MID_VR_MV)
                     seen_mid += 1
                 pl.record(sh, "under", crc_byte=0x55, is_first=False, gfw=0x3FF)
                 steps += 1
@@ -2999,6 +3011,432 @@ class TestB124AdaptiveTelemetryTuning(unittest.TestCase):
                 if step == 35 and seed < 40:
                     snap = pl.to_dict()
                     pl = TH.TroughPlanner.from_dict(snap, min_v=min_v, max_v=406, has_trace=has_tr)
+
+
+class TestB127TelemetryHunterRefinements(unittest.TestCase):
+    """Telemetry-backed b127 slow_cliff, SLOW_EDGE_TDS, and slow_short/slow_mid regressions & replays."""
+
+    def test_rebound_under_after_388_stall_probes_375_with_two_distinct_tds_before_escalating(self):
+        # Exact sequence: 388 stall -> 381 under (td=60), 381 under (td=58) -> 375 under (td=60), 375 under (td=58) -> escalate
+        pl = TH.TroughPlanner(min_v=338, max_v=406, allow_overlap=True, has_trace=False, rng=random.Random(101))
+        s0 = pl.next_shot()
+        self.assertEqual((s0.v_dip_mv, s0.td_us), (388, 60))
+        pl.record(s0, "lost", crc_byte=0x77, gfw=0x301)
+        self.assertEqual(pl.cliff_kind, "stall")
+        self.assertEqual(pl.phase, "slow_cliff")
+
+        # Save/reload across cold boot preserves cliff_kind and slow_tds_tried
+        pl = TH.TroughPlanner.from_dict(pl.to_dict(), min_v=338, max_v=406, has_trace=False)
+        self.assertEqual(pl.cliff_kind, "stall")
+
+        s1 = pl.next_shot()
+        self.assertEqual((s1.v_dip_mv, s1.td_us), (381, 60))
+        pl.record(s1, "under", crc_byte=0x55, gfw=0x3FF)
+        self.assertEqual(pl.phase, "slow_cliff")
+
+        s2 = pl.next_shot()
+        self.assertEqual((s2.v_dip_mv, s2.td_us), (381, 58))
+        pl.record(s2, "under", crc_byte=0x55, gfw=0x3FF)
+        self.assertEqual(pl.phase, "slow_cliff", "must NOT escalate at 381 before 375 is probed")
+
+        s3 = pl.next_shot()
+        self.assertEqual((s3.v_dip_mv, s3.td_us), (375, 60))
+        pl.record(s3, "under", crc_byte=0x55, gfw=0x3FF)
+        self.assertEqual(pl.phase, "slow_cliff", "first under at 375 must NOT escalate before second td (58)")
+
+        # Round-trip between td=60 and td=58 at 375
+        pl = TH.TroughPlanner.from_dict(pl.to_dict(), min_v=338, max_v=406, has_trace=False)
+        self.assertEqual(pl.slow_tds_tried.get(375), [60])
+
+        s4 = pl.next_shot()
+        self.assertEqual((s4.v_dip_mv, s4.td_us), (375, 58))
+        pl.record(s4, "under", crc_byte=0x55, gfw=0x3FF)
+        self.assertEqual(pl.phase, "overlap_sweep", "second distinct td under at 375 must escalate")
+        self.assertIn("rebound_under", pl.last_reason)
+
+    def test_unified_375_exemption_covers_lost_below_cliff_and_stall01_and_excludes_non_stall_and_legacy(self):
+        # 1. lost_below_cliff at 381 after 388 stall keeps switch-cell and probes 375 next
+        pl_l = TH.TroughPlanner(min_v=338, max_v=406, allow_overlap=True, has_trace=False, rng=random.Random(102))
+        s0 = pl_l.next_shot()
+        self.assertEqual(s0.v_dip_mv, 388)
+        pl_l.record(s0, "lost", crc_byte=0x77, gfw=0x301)
+        s1 = pl_l.next_shot()
+        self.assertEqual(s1.v_dip_mv, 381)
+        pl_l.record(s1, "lost", crc_byte=None, gfw=0x3FF)
+        self.assertEqual(pl_l.phase, "slow_cliff")
+        self.assertIn("switch_cell", pl_l.last_reason)
+        s2 = pl_l.next_shot()
+        self.assertEqual((s2.v_dip_mv, s2.td_us), (375, 60))
+        # A lost at 375 itself marks 375 probed and escalates cleanly
+        pl_l.record(s2, "lost", crc_byte=None, gfw=0x3FF)
+        self.assertEqual(pl_l.phase, "overlap_sweep")
+        self.assertIn("lost_below_cliff", pl_l.last_reason)
+
+        # 2. stall_01 CRC=0x77 at 381 after 388 stall_01 holds back once so 375 is probed, then escalates at 375
+        pl_s = TH.TroughPlanner(min_v=338, max_v=406, allow_overlap=True, has_trace=False, rng=random.Random(103))
+        sh0 = pl_s.next_shot()
+        self.assertEqual(sh0.v_dip_mv, 388)
+        pl_s.record(sh0, "lost", crc_byte=0x75, gfw=0x301)
+        sh1 = pl_s.next_shot()
+        self.assertEqual(sh1.v_dip_mv, 381)
+        pl_s.record(sh1, "lost", crc_byte=0x77, gfw=0x301)
+        self.assertEqual(pl_s.phase, "slow_cliff", "388+381 stall_01 must hold back until 375 is probed")
+        sh2 = pl_s.next_shot()
+        self.assertEqual((sh2.v_dip_mv, sh2.td_us), (375, 60))
+        pl_s.record(sh2, "lost", crc_byte=0x77, gfw=0x301)
+        self.assertEqual(pl_s.phase, "overlap_sweep")
+
+        # 3. Non-stall cliff (partial or poison at 388) does NOT get stall-only 375 exemption
+        for non_stall in ("partial", "poison"):
+            with self.subTest(non_stall=non_stall):
+                pl_ns = TH.TroughPlanner(min_v=338, max_v=406, allow_overlap=True, has_trace=False, rng=random.Random(104))
+                pl_ns.slow_queue = [(388, 2), (381, 4), (375, 4)]
+                s_a = pl_ns.next_shot()
+                pl_ns.record(s_a, non_stall, crc_byte=0x55, gfw=0x3FF)
+                self.assertEqual(pl_ns.cliff_kind, non_stall)
+                # Force 381 under, under -> must escalate immediately without stall-only exemption
+                pl_ns.slow_queue = [(381, 4), (375, 4)]
+                pl_ns.record(pl_ns.next_shot(), "under", crc_byte=0x55, gfw=0x3FF)
+                pl_ns.record(pl_ns.next_shot(), "under", crc_byte=0x55, gfw=0x3FF)
+                self.assertEqual(pl_ns.phase, "overlap_sweep")
+
+        # 4. Legacy saved state without cliff_kind behaves identically to pre-b127 (no exemption)
+        pl_new = TH.TroughPlanner(min_v=338, max_v=406, allow_overlap=True, has_trace=False, rng=random.Random(105))
+        pl_new.record(pl_new.next_shot(), "lost", crc_byte=0x77, gfw=0x301)  # 388 stall
+        legacy_d = pl_new.to_dict()
+        legacy_d.pop("cliff_kind", None)
+        legacy_d.pop("slow_tds_tried", None)
+        pl_leg = TH.TroughPlanner.from_dict(legacy_d, min_v=338, max_v=406, has_trace=False)
+        self.assertEqual(pl_leg.cliff_kind, "legacy")
+        # Two unders at 381 escalate immediately on legacy state
+        pl_leg.record(pl_leg.next_shot(), "under", crc_byte=0x55, gfw=0x3FF)
+        pl_leg.record(pl_leg.next_shot(), "under", crc_byte=0x55, gfw=0x3FF)
+        self.assertEqual(pl_leg.phase, "overlap_sweep")
+
+    def test_crc55_stall_at_388_marks_stall_cliff_and_all_stall_cards_stay_bounded(self):
+        # 1d: CRC=0x55 stall_warm at 388 marks cliff_kind="stall", probes 388 twice, then still probes 375 across 2 tds
+        pl = TH.TroughPlanner(min_v=338, max_v=406, allow_overlap=True, has_trace=False, rng=random.Random(106))
+        s0 = pl.next_shot()
+        self.assertEqual((s0.v_dip_mv, s0.td_us), (388, 60))
+        pl.record(s0, "under", crc_byte=0x55, gfw=0x309)
+        self.assertTrue(pl.cliff_seen)
+        self.assertEqual(pl.cliff_v, 388)
+        self.assertEqual(pl.cliff_kind, "stall")
+        s1 = pl.next_shot()
+        self.assertEqual((s1.v_dip_mv, s1.td_us), (388, 58))
+        pl.record(s1, "under", crc_byte=0x55, gfw=0x309)
+        # 381 unders -> still reaches 375 (60, 58) before escalating
+        fired_after = []
+        for _ in range(6):
+            if pl.phase != "slow_cliff":
+                break
+            sh = pl.next_shot()
+            fired_after.append((sh.v_dip_mv, sh.td_us))
+            pl.record(sh, "under", crc_byte=0x55, gfw=0x3FF)
+        self.assertEqual(fired_after, [(381, 60), (381, 58), (375, 60), (375, 58)])
+        self.assertEqual(pl.phase, "overlap_sweep")
+
+        # Bounded escalation when EVERY voltage stalls (stall_01 0x77, stall_01 0x57, and stall_warm 0x55)
+        for label, crc, gfw, max_shots in (
+            ("stall01_77", 0x77, 0x301, 4),
+            ("stall01_57", 0x57, 0x301, 4),
+            ("stall_warm_55", 0x55, 0x309, 20),
+        ):
+            with self.subTest(label=label):
+                pb = TH.TroughPlanner(min_v=338, max_v=406, allow_overlap=True, has_trace=False, rng=random.Random(107))
+                n = 0
+                while pb.phase == "slow_cliff" and n < 28:
+                    sh = pb.next_shot()
+                    pb.record(sh, "under", crc_byte=crc, gfw=gfw)
+                    n += 1
+                self.assertNotEqual(pb.phase, "slow_cliff", f"{label} failed to escalate within slow budget")
+                self.assertLessEqual(n, max_shots, f"{label} took {n} slow shots (limit {max_shots})")
+
+    def test_slow_edge_tds_order_and_td62_calibration_preserved(self):
+        self.assertEqual(TH.SLOW_EDGE_TDS, (60, 58, 56, 59, 61, 57, 53))
+        self.assertEqual(len(TH.SLOW_EDGE_TDS), 7)
+        # Traced calibration shot remains td=62
+        pl_cal = TH.TroughPlanner(min_v=338, max_v=406, allow_overlap=True, has_trace=True, rng=random.Random(108))
+        sh_cal = pl_cal.next_shot()
+        self.assertEqual(sh_cal.phase, "calibrate")
+        self.assertEqual(sh_cal.td_us, 62)
+
+    def test_slow_short_and_slow_mid_cliff_shift_bands_and_fired_waveforms(self):
+        # Single shift (-19 mV, capped <= 356 mV, clamped to [effective_min_v, cliff]) for traced & untraced
+        cases = [
+            # (label, min_v, max_v, d_card, cliff_v, expected_vs)
+            ("untraced_no_cliff", 338, 406, None, None, [356, 350, 344]),
+            ("untraced_cliff_388", 338, 406, None, 388, [356, 350, 344]),
+            ("untraced_cliff_375", 338, 406, None, 375, [356, 350, 344]),
+            ("untraced_cliff_369", 338, 406, None, 369, [350, 344]),
+            ("untraced_cliff_356", 338, 406, None, 356, [344]),
+            ("untraced_cliff_344", 338, 406, None, 344, [344]),
+            ("untraced_cliff_at_eff_min_331", 331, 406, None, 331, [331]),
+            ("narrow_min_375_no_cliff", 375, 406, None, None, [375]),
+            ("narrow_min_375_cliff_388", 375, 406, None, 388, [375]),
+            ("narrow_min_375_cliff_375", 375, 406, None, 375, [375]),
+            ("traced_d48_v0_375", 338, 406, -48.0, None, [356, 350, 344]),
+            ("traced_d35_v0_362", 338, 406, -35.0, None, [344]),
+            ("traced_d25_v0_350", 338, 406, -25.0, None, [344]),
+        ]
+        for label, lo, hi, dc, cv, want_vs in cases:
+            with self.subTest(label=label):
+                pl = TH.TroughPlanner(min_v=lo, max_v=hi, allow_overlap=True, has_trace=(dc is not None), rng=random.Random(109))
+                if dc is not None:
+                    pl.d_card_mv = dc
+                if cv is not None:
+                    pl.cliff_seen = True
+                    pl.cliff_v = cv
+                    pl.cliff_kind = "stall"
+                pl._enter_fallback("test_" + label)
+                short_vs = [v for reg, v, _ in pl.fallback_queue if reg == "slow_short"]
+                mid_vs = [v for reg, v, _ in pl.fallback_queue if reg == "slow_mid"]
+                self.assertEqual(short_vs, want_vs, f"{label}: got {short_vs}, want {want_vs}")
+                self.assertEqual(mid_vs, want_vs, f"{label}: got {mid_vs}, want {want_vs}")
+                self.assertTrue(short_vs, f"{label}: band must never be empty")
+                self.assertEqual(len(short_vs), len(set(short_vs)), f"{label}: duplicate voltages in {short_vs}")
+                for v in short_vs:
+                    self.assertGreaterEqual(v, pl.effective_min_v)
+                    if cv is not None:
+                        self.assertLessEqual(v, cv)
+                # Confirm 2 reps per voltage and position at end of fallback_queue
+                for reg, _v, reps in pl.fallback_queue:
+                    if reg in ("slow_short", "slow_mid"):
+                        self.assertEqual(reps, 2)
+                n_tail = len(short_vs) + len(mid_vs)
+                tail_regs = [reg for reg, _, _ in pl.fallback_queue[-n_tail:]]
+                self.assertEqual(tail_regs, ["slow_short"] * len(short_vs) + ["slow_mid"] * len(mid_vs))
+
+                # Fire every shot through next_shot() and verify actual emitted parameters + validate_attempt_bounds
+                fired_short = []
+                fired_mid = []
+                for _ in range(120):
+                    if not pl.fallback_queue:
+                        break
+                    sh = pl.next_shot()
+                    errs = AS.validate_attempt_bounds(
+                        v_dip_mv=sh.v_dip_mv, td_us=sh.td_us, v_restore_mv=sh.v_restore_mv,
+                        t_restore_us=-20, pulses=sh.pulses, pw_us=sh.pw_us, gap_us=sh.gap_us,
+                        delay_us=sh.delay_us, tv_us=sh.tv_us, fast=sh.fast,
+                        min_v=pl.effective_min_v, max_v=pl.max_v,
+                    )
+                    self.assertEqual(errs, [], f"{label}: invalid bounds on {sh}: {errs}")
+                    self.assertGreaterEqual(sh.v_dip_mv, pl.effective_min_v)
+                    if sh.regime == "slow_edge" and sh.pw_us == 82:
+                        fired_short.append((sh.v_dip_mv, sh.td_us, sh.pw_us, sh.v_restore_mv, sh.delay_us, sh.fast, sh.allow_overlap))
+                    elif sh.regime == "slow_edge" and sh.pw_us == 120:
+                        fired_mid.append((sh.v_dip_mv, sh.td_us, sh.pw_us, sh.v_restore_mv, sh.delay_us, sh.fast, sh.allow_overlap))
+                    pl.record(sh, "under", crc_byte=0x55, gfw=0x3FF)
+                self.assertEqual(len(fired_short), 2 * len(want_vs))
+                self.assertEqual(len(fired_mid), 2 * len(want_vs))
+                for tup in fired_short:
+                    self.assertEqual(tup[1:], (-58, 82, 780, 0, 0, False))
+                for tup in fired_mid:
+                    self.assertEqual(tup[1:], (-60, 120, 710, 110, 0, False))
+
+    def test_replays_of_recorded_telemetry_runs_before_and_after(self):
+        # Replay A (run 627 archetype: 388 stall_01 CRC=0x77, card holds at 381 td=60).
+        # Previously 394 stall (0x75) + 388 stall (0x77) escalated to overlap before 381.
+        pl_a = TH.TroughPlanner(min_v=338, max_v=406, allow_overlap=True, has_trace=False, rng=random.Random(201))
+        seq_a = []
+        for _ in range(6):
+            sh = pl_a.next_shot()
+            seq_a.append((sh.phase, sh.regime, sh.v_dip_mv, sh.td_us, sh.pw_us))
+            if sh.v_dip_mv == 388:
+                pl_a.record(sh, "lost", crc_byte=0x77, gfw=0x301)
+            elif sh.v_dip_mv == 381 and sh.td_us == 60:
+                pl_a.record(sh, "goldilocks", crc_byte=0x55, gfw=0x3FF)
+                break
+            else:
+                pl_a.record(sh, "under", crc_byte=0x55, gfw=0x3FF)
+        self.assertEqual(seq_a, [
+            ("slow_cliff", "slow_edge", 388, 60, 198),
+            ("slow_cliff", "slow_edge", 381, 60, 198),
+        ])
+
+        # Replay B (runs 545/560/563/574 archetype: 388 clean unders, card holds at 381 td=58).
+        # Previously 394 stall + 2x 388 under tripped rebound_under and skipped 381.
+        pl_b = TH.TroughPlanner(min_v=338, max_v=406, allow_overlap=True, has_trace=False, rng=random.Random(202))
+        seq_b = []
+        for _ in range(8):
+            sh = pl_b.next_shot()
+            seq_b.append((sh.phase, sh.regime, sh.v_dip_mv, sh.td_us, sh.pw_us))
+            if sh.v_dip_mv == 381 and sh.td_us == 58:
+                pl_b.record(sh, "goldilocks", crc_byte=0x55, gfw=0x3FF)
+                break
+            pl_b.record(sh, "under", crc_byte=0x55, gfw=0x3FF)
+        self.assertEqual(seq_b, [
+            ("slow_cliff", "slow_edge", 388, 60, 198),
+            ("slow_cliff", "slow_edge", 388, 58, 198),
+            ("slow_cliff", "slow_edge", 381, 60, 198),
+            ("slow_cliff", "slow_edge", 381, 58, 198),
+        ])
+
+        # Replay C (runs 482/621/637 archetype: odd td 59/61/57 hit under sent0 dwell without touching td=62/64/66)
+        for odd_td in (59, 61, 57):
+            with self.subTest(odd_td=odd_td):
+                pl_c = TH.TroughPlanner(min_v=338, max_v=406, allow_overlap=True, has_trace=False, rng=random.Random(203))
+                pl_c.slow_queue = [(375, 3), (369, 3)]
+                tds_seen = []
+                for _ in range(8):
+                    sh = pl_c.next_shot()
+                    self.assertEqual(sh.v_dip_mv, 375)
+                    tds_seen.append(sh.td_us)
+                    if sh.td_us == odd_td:
+                        pl_c.record(sh, "goldilocks", crc_byte=0x55, gfw=0x3FF)
+                        break
+                    pl_c.record(sh, "sent0", crc_byte=0x55, sent0=True, gfw=0x3FF)
+                self.assertEqual(tds_seen[-1], odd_td)
+                self.assertNotIn(62, tds_seen)
+                self.assertNotIn(64, tds_seen)
+                self.assertNotIn(66, tds_seen)
+
+        # Replay D (runs 461/540/614 archetype: 388 stall cliff -> overlap cold -> fallback reaches slow_short(82,780,0)
+        # and slow_mid(120,710,110) at 356/350/344, NOT stuck at 388/381/375)
+        pl_d = TH.TroughPlanner(min_v=338, max_v=406, allow_overlap=True, has_trace=False, rng=random.Random(204))
+        short_hits = []
+        mid_hits = []
+        for _ in range(140):
+            sh = pl_d.next_shot()
+            if sh.phase == "slow_cliff" and sh.v_dip_mv == 388:
+                pl_d.record(sh, "lost", crc_byte=0x77, gfw=0x301)
+                continue
+            if sh.regime == "slow_edge" and sh.pw_us == 82:
+                short_hits.append((sh.v_dip_mv, sh.v_restore_mv, sh.delay_us))
+            elif sh.regime == "slow_edge" and sh.pw_us == 120:
+                mid_hits.append((sh.v_dip_mv, sh.v_restore_mv, sh.delay_us))
+            pl_d.record(sh, "under", crc_byte=0x55, gfw=0x3FF)
+            if len(short_hits) >= 6 and len(mid_hits) >= 6:
+                break
+        self.assertEqual(short_hits[:6], [(356, 780, 0), (356, 780, 0), (350, 780, 0), (350, 780, 0), (344, 780, 0), (344, 780, 0)])
+        self.assertEqual(mid_hits[:6], [(356, 710, 110), (356, 710, 110), (350, 710, 110), (350, 710, 110), (344, 710, 110), (344, 710, 110)])
+
+    def test_b127_randomized_bounds_and_floor_sweep(self):
+        # 150 randomized multi-outcome runs across diverse min_v/max_v, traced/untraced, overlap on/off
+        for seed in range(150):
+            rng = random.Random(7000 + seed)
+            min_v = rng.choice((331, 338, 350, 362, 375, 381))
+            max_v = rng.choice((388, 400, 406, 425))
+            if max_v < min_v:
+                max_v = min_v
+            allow_ov = bool(seed % 3 != 0)
+            has_tr = bool(seed % 4 == 0)
+            pl = TH.TroughPlanner(min_v=min_v, max_v=max_v, allow_overlap=allow_ov, has_trace=has_tr, rng=rng)
+            for step in range(90):
+                sh = pl.next_shot()
+                self.assertGreaterEqual(sh.v_dip_mv, pl.effective_min_v)
+                self.assertLessEqual(sh.v_dip_mv, pl.max_v)
+                errs = AS.validate_attempt_bounds(
+                    v_dip_mv=sh.v_dip_mv, td_us=sh.td_us, v_restore_mv=sh.v_restore_mv,
+                    t_restore_us=-20, pulses=sh.pulses, pw_us=sh.pw_us, gap_us=sh.gap_us,
+                    delay_us=sh.delay_us, tv_us=sh.tv_us, fast=sh.fast,
+                    min_v=pl.effective_min_v, max_v=pl.max_v,
+                )
+                self.assertEqual(errs, [], f"seed={seed} step={step} invalid shot {sh}: {errs}")
+                out = rng.choice(["under", "under", "lost", "poison", "partial", "stall_01", "stall_warm", "sent0"])
+                crc = rng.choice([0x55, 0x57, 0x75, 0x77]) if out in ("stall_01", "stall_warm") else 0x55
+                gfw = 0x301 if out == "stall_01" else (0x309 if out == "stall_warm" else 0x3FF)
+                tr_s = {"n": 6000, "base_mv": 755, "trough_mv": sh.v_dip_mv - 45} if has_tr else None
+                pl.record(sh, out, crc_byte=crc, trace_summary=tr_s, is_first=False, sent0=(out == "sent0"), gfw=gfw)
+                if step in (12, 40) and seed < 60:
+                    pl = TH.TroughPlanner.from_dict(pl.to_dict(), min_v=min_v, max_v=max_v, has_trace=has_tr)
+
+    def test_stall_dsov0_runner_labels_and_adaptive_loop_no_burn_tool(self):
+        # 1. Execute real adaptive_shots.main() across all three stall DSOV=0 frames:
+        #    full mask (CRC=0x55, PLM=0xffffffff), bad CRC (0x57, 0xffffffff), and partial mask (0x55, 0xfffffffe).
+        from pathlib import Path
+        sys.path.insert(0, os.path.join(ROOT, "tools", "cimp"))
+        import cimp_telemetry as ct
+
+        cases = [
+            ("crc55_full", 0x55, 0xFFFFFFFF, "[crc55_full_mask]", "goldilocks_held"),
+            ("crc57_full", 0x57, 0xFFFFFFFF, "[partial]", "partial_hold"),
+            ("crc55_partial_mask", 0x55, 0xFFFFFFFE, "[partial]", "partial_hold"),
+        ]
+        captured_full_line = ""
+        for label, crc_v, plm_v, want_tag, want_tel in cases:
+            with self.subTest(label=label):
+                with tempfile.TemporaryDirectory() as td:
+                    code = (
+                        "import json, os, sys\n"
+                        "root_d, td_d, crc_i, plm_i = sys.argv[1], sys.argv[2], int(sys.argv[3], 0), int(sys.argv[4], 0)\n"
+                        "sys.path.insert(0, os.path.join(root_d, 'tests', 'fake'))\n"
+                        "sys.path.insert(0, os.path.join(root_d, 'tools'))\n"
+                        "sys.path.insert(0, os.path.join(root_d, 'tools', 'hunter'))\n"
+                        "sys.path.insert(0, os.path.join(root_d, 'tools', 'runner'))\n"
+                        "os.environ.update({"
+                        "'VFI_BDF': '0000:05:00.0', 'VFI_PORT': '/dev/null', 'FLOOR': '338', 'SHOTCAP': '10', "
+                        "'FAKE_SHOTS': 'u,S,g', 'FAKE_LOG': os.path.join(td_d, 'ev'), "
+                        "'FAKE_V': 'clk=400 MHz  nvvdd=0.7180 V  sample_ns=240.0  last reset: power-on  fw=lab-psr1-push3', "
+                        "'VFI_PICO_LOCK': os.path.join(td_d, 'pico.lock'), "
+                        "'ADAPT_STATE': os.path.join(td_d, 'state.json'), "
+                        "'ADAPT_WIN': os.path.join(td_d, 'win.json'), "
+                        "'CIMP_BOOT_BUDGET_PATH': os.path.join(td_d, 'budget.json'), "
+                        "'GFW_WAIT': '0.1', 'SHOOT_THROUGH_STALLS': '1'"
+                        "})\n"
+                        "sys.argv = ['adaptive_shots.py', 'card a6', json.dumps({'mode': 'trough', 'min_v': 338, 'max_v': 406, 'budget': 10})]\n"
+                        "import adaptive_shots as A\n"
+                        "def _fake_stall_read(_bar):\n"
+                        "    sregs = {'FUSECTRL': 0xe0040000, 'GFW': 0x00000001, 'DSOV': 0, 'CRC': crc_i, 'PLM': plm_i}\n"
+                        "    stxt = f'FUSECTRL=0xe0040000 GFW=0x00000001 DSOV=0x00000000 CRC=0x{crc_i:08x} PLM=0x{plm_i:08x}'\n"
+                        "    return 'dsov0', sregs, stxt\n"
+                        "A.stall_read = _fake_stall_read\n"
+                        "sys.exit(A.main())\n"
+                    )
+                    p = subprocess.run(
+                        [sys.executable, "-I", "-c", code, ROOT, td, hex(crc_v), hex(plm_v)],
+                        capture_output=True, text=True, timeout=20,
+                    )
+                    self.assertEqual(p.returncode, 15, p.stdout + p.stderr)
+                    self.assertIn(">>> STALL DSOV0 HELD " + want_tag, p.stdout)
+                    self.assertNotIn("goldilocks signature", p.stdout.lower())
+                    what, _, _ = gh.classify_boot(p.stdout, p.returncode)
+                    self.assertEqual(what, "partial", f"{label}: classify_boot must stay partial, got {what}")
+                    # Verify telemetry maps the actual runner output cleanly
+                    ld = Path(td) / "logs"
+                    ld.mkdir()
+                    (ld / "boot-01.out").write_text("pico: ok fw=lab-psr1-push3\n" + p.stdout, encoding="utf-8")
+                    payload = ct.build_hunt_telemetry_payload(ld, install_id="f" * 16)
+                    self.assertEqual(payload["boots"][0]["terminal"], want_tel)
+                    self.assertEqual(payload["outcome"]["result"], want_tel)
+                    if label == "crc55_full":
+                        held_lines = [ln for ln in p.stdout.splitlines() if ln.startswith(">>> STALL DSOV0 HELD")]
+                        self.assertEqual(len(held_lines), 1)
+                        captured_full_line = held_lines[0]
+
+        # 2. Adaptive loop (goldilocks_hunt.py run in turbo mode) with exit 15 + [crc55_full_mask] line
+        #    MUST stop with "a DSOV-0 frame is held", exit 4, and NEVER tell the user to run a burn tool.
+        self.assertTrue(captured_full_line)
+        with tempfile.TemporaryDirectory() as td_loop:
+            plan_p = os.path.join(td_loop, "turbo.json")
+            p_plan = subprocess.run(
+                [sys.executable, os.path.join(ROOT, "tools", "hunter", "goldilocks_hunt.py"),
+                 "adaptive", "--mode", "turbo", "--min-v", "338", "--max-v", "406", "--out", plan_p],
+                capture_output=True, text=True, timeout=20,
+            )
+            self.assertEqual(p_plan.returncode, 0, p_plan.stdout + p_plan.stderr)
+            fake_br = os.path.join(td_loop, "fake_bootrun.sh")
+            with open(fake_br, "w", encoding="utf-8") as fh:
+                fh.write(
+                    "#!/bin/sh\n"
+                    "cat <<'OUT'\n"
+                    "pico: ok fw=lab-psr1-push3\n"
+                    "SHOT n=1 step=1 v=381 td=60 np=1 pw=198 vr=750 fast=0 kind=partial stall=1 DSOV=0x00000000 CRC=0x00000055 PLM=0xffffffff\n"
+                    f"{captured_full_line}\n"
+                    "OUT\n"
+                    "exit 15\n"
+                )
+            os.chmod(fake_br, 0o755)
+            p_run = subprocess.run(
+                [sys.executable, os.path.join(ROOT, "tools", "hunter", "goldilocks_hunt.py"),
+                 "run", plan_p, "--card", "a6", "--execute", "--bootrun", fake_br,
+                 "--log-dir", os.path.join(td_loop, "logs")],
+                capture_output=True, text=True, timeout=20,
+            )
+            self.assertEqual(p_run.returncode, 4, p_run.stdout + p_run.stderr)
+            self.assertIn("a DSOV-0 frame is held", p_run.stdout)
+            self.assertNotIn("burn tool", p_run.stdout.lower())
+            self.assertNotIn("RUN: stopped: GOLDILOCKS HELD", p_run.stdout)
 
 if __name__ == "__main__":
     unittest.main()

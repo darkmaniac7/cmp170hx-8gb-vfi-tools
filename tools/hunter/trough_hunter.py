@@ -16,9 +16,13 @@ import statistics
 LSB_MV = 6.25
 
 SLOW_TROUGH_TARGETS = (334, 327, 321, 315, 309)
-# 344 mV is deepest at default --min-v 338 (6.25 mV rounding); 338 mV is reachable with --min-v <= 337
-SLOW_UNTRACED_VIDS = (394, 388, 381, 375, 369, 362, 356, 350, 344, 338)
-SLOW_EDGE_TDS = (60, 58, 62, 56, 53, 64, 66)
+# 344 mV is deepest at default --min-v 338 (6.25 mV rounding); 338 mV is reachable with --min-v <= 337.
+# 2026-12-23 export: 394 mV held 0/221 (0/124 trough, 0/97 manual) with 60/221 stalls;
+# 388/381/375 mV held 10/285, 13/225, and 34/457.
+SLOW_UNTRACED_VIDS = (388, 381, 375, 369, 362, 356, 350, 344, 338)
+# 2026-12-23 export (matched 368..388 mV vr=750): td=58/60 held 38/237, td=62 held 1/230 (132/295 stalls),
+# td=64/66 held 0/63; odd td=59/61/57 held 10/28 vs 22/81 on 58/60 in paired tests. 7 entries preserves sent0 dwell cap.
+SLOW_EDGE_TDS = (60, 58, 56, 59, 61, 57, 53)
 OVERLAP_TROUGH_TARGET = 334
 OVERLAP_PW_FAST1 = (137, 139, 135, 141, 133, 143, 130, 147, 157)
 OVERLAP_PW_FAST0 = (137, 130, 133, 141, 147, 157)
@@ -30,10 +34,18 @@ OVERLAP_MAX_BOOSTS_PER_VF = 2
 OVERLAP_MAX_HOT_PER_VF = 12
 OVERLAP_PASS_SHOT_CAP = 24        # Cold/lost-only per-pass overlap cap before yielding to fast_fallback
 OVERLAP_PASS_HOT_CAP = 36         # Extended per-pass overlap cap when active hot signals are present
-SLOW_SHORT_PW_US = 84             # Non-overlapping fast=0 short-pw band (td=-58, delay=0, pw=84; legal push1/2/3)
+# Non-overlapping fast=0 short/mid-pw fallback bands (legal push1/2/3; 2026-12-23 export:
+# pw=82..88 vr=780 delay=0 held 14/90 at 338..362 mV, pw=120..126 vr=710 delay=110 had 3 holds at 350..356 mV, 35 shots in total;
+# short/mid pulses also held 2/20 at 388 mV and 1/5 at 400 mV in manual runs; paired cliffs sit 19..32 mV deeper than pw=198).
+SLOW_SHORT_PW_US = 82
 SLOW_SHORT_TD_US = -58
-SLOW_MID_PW_US = 124              # Non-overlapping fast=0 mid-pw band (td=-60, delay=117, pw=124; legal push1/2/3)
+SLOW_SHORT_VR_MV = 780
+SLOW_SHORT_DELAY_US = 0
+SLOW_MID_PW_US = 120
 SLOW_MID_TD_US = -60
+SLOW_MID_VR_MV = 710
+SLOW_MID_DELAY_US = 110
+SLOW_BAND_SHIFT_MV = 19           # 3 VID steps deeper than pw=198 cliff (capped <= 356 mV, clamped to [effective_min_v, cliff])
 SLOW_STALL01_ESCALATE = 3
 
 
@@ -201,11 +213,13 @@ class TroughPlanner:
         self.slow_queue: list[tuple[int, int]] = []  # [(v_mv, reps_left), ...]
         self.slow_tried: set[int] = set()
         self.slow_outcomes: dict[int, list[str]] = {}
+        self.slow_tds_tried: dict[int, list[int]] = {}
         self.slow_shots = 0
         self.slow_shallow_total = 0
         self.slow_shallow_lost = 0
         self.cliff_seen = False
         self.cliff_v: int | None = None
+        self.cliff_kind: str = ""  # "", "stall", "sent0", "partial", "poison", "over", "warm", or "legacy"
         self.sent0_v: int | None = None
         self.sent0_boosted: set[int] = set()
         self.rebound_under_streak = 0
@@ -308,6 +322,23 @@ class TroughPlanner:
         self.slow_queue = [(v, 3) for v in vids if v not in self.slow_tried]
         if not self.slow_queue:
             self.slow_queue = [(v, 3) for v in vids]
+
+    def _is_375_probed(self) -> bool:
+        # Probed once 375 mV has been tried with >= 2 distinct td values (60 and 58)
+        # or exited via a terminal/drop signal at 375 mV itself.
+        if len(set(self.slow_tds_tried.get(375, ()))) >= 2:
+            return True
+        outs = self.slow_outcomes.get(375, ())
+        return any(x in ("stall_01", "lost", "partial", "poison", "over", "sent0") for x in outs)
+
+    def _must_probe_375_before_escalate(self) -> bool:
+        if self.d_card_mv is not None or self.sent0_v is not None:
+            return False
+        if self.cliff_kind != "stall":
+            return False
+        if not (self.effective_min_v <= 375 <= self.max_v) or self._q(375) != 375:
+            return False
+        return not self._is_375_probed()
 
     def _prepend_overlap_pivots(self, v: int, fast: int, v_up: int, alt_fast: int) -> None:
         pivots: list[tuple[int, int, int, int, int]] = []
@@ -413,11 +444,21 @@ class TroughPlanner:
                 ])
                 for v in deep_vs:
                     q.append(("deep_train", v, 2))
-        # Compact non-overlapping fast=0 short/mid-pw probes (proven at 338-362 mV)
-        if self.d_card_mv is None and not self.cliff_seen:
-            slow_band_vs = _dedup_ints([self._q(356), self._q(350), self._q(344)])
+        # Compact non-overlapping fast=0 short/mid-pw probes: single shift (-19 mV) from known
+        # cliff/trace, capped <= 356 mV, clamped to [effective_min_v, cliff], never empty or duplicated.
+        has_ref = (self.d_card_mv is not None) or (self.sent0_v is not None) or (self.cliff_v is not None)
+        if has_ref:
+            v_cap = min(v0, self.max_v)
+            base = min(self._q(v0 - SLOW_BAND_SHIFT_MV), self._q(356), v_cap)
+            slow_band_vs = [
+                v for v in _dedup_ints([base, self._step_vid(base, -1), self._step_vid(base, -2)])
+                if self.effective_min_v <= v <= v_cap
+            ]
+            if not slow_band_vs:
+                slow_band_vs = [self._q(v_cap)]
         else:
-            slow_band_vs = _dedup_ints([v0, self._step_vid(v0, -1), self._step_vid(v0, -2)])
+            base = self._q(356)
+            slow_band_vs = _dedup_ints([base, self._step_vid(base, -1), self._step_vid(base, -2)])
         for v in slow_band_vs:
             q.append(("slow_short", v, 2))
         for v in slow_band_vs:
@@ -543,6 +584,7 @@ class TroughPlanner:
             self.cycle_round += 1
             self.slow_tried.clear()
             self.slow_outcomes.clear()
+            self.slow_tds_tried.clear()
             self.sent0_boosted.clear()
             self.overlap_seen_cells.clear()
             self.overlap_boosted.clear()
@@ -555,6 +597,7 @@ class TroughPlanner:
             self.fallback_hot_extended.clear()
             self.cliff_seen = False
             self.cliff_v = None
+            self.cliff_kind = ""
             self.sent0_v = None
             self.rebound_under_streak = 0
             self.slow_stall01_streak = 0
@@ -595,13 +638,13 @@ class TroughPlanner:
         if reg == "slow_short":
             return self._make_shot(
                 regime="slow_edge", v_dip_mv=v_fb, td_us=SLOW_SHORT_TD_US, pulses=1, pw_us=SLOW_SHORT_PW_US,
-                v_restore_mv=750, fast=0, delay_us=0, gap_us=150, tv_us=0,
+                v_restore_mv=SLOW_SHORT_VR_MV, fast=0, delay_us=SLOW_SHORT_DELAY_US, gap_us=150, tv_us=0,
                 allow_overlap=False, phase="fast_fallback", reason=self.last_reason,
             )
         if reg == "slow_mid":
             return self._make_shot(
                 regime="slow_edge", v_dip_mv=v_fb, td_us=SLOW_MID_TD_US, pulses=1, pw_us=SLOW_MID_PW_US,
-                v_restore_mv=750, fast=0, delay_us=117, gap_us=150, tv_us=0,
+                v_restore_mv=SLOW_MID_VR_MV, fast=0, delay_us=SLOW_MID_DELAY_US, gap_us=150, tv_us=0,
                 allow_overlap=False, phase="fast_fallback", reason=self.last_reason,
             )
         return self._make_shot(
@@ -726,6 +769,10 @@ class TroughPlanner:
         self.slow_shots += 1
         self.slow_tried.add(v)
         self.slow_outcomes.setdefault(v, []).append(sig)
+        td_val = int(rshot.td_us)
+        tds_v = self.slow_tds_tried.setdefault(v, [])
+        if td_val not in tds_v:
+            tds_v.append(td_val)
 
         # Track shallow PCIe link-retrain drops (NOT deep over-dip!)
         is_shallow = (
@@ -764,6 +811,7 @@ class TroughPlanner:
         if sig == "sent0":
             self.cliff_seen = True
             self.cliff_v = max(self.cliff_v, v) if self.cliff_v is not None else v
+            self.cliff_kind = "sent0"
             self.sent0_v = v
             self.rebound_under_streak = 0
             v_d1 = self._step_vid(v, -1)
@@ -801,10 +849,16 @@ class TroughPlanner:
             if not shallow_crc55_stall:
                 self.cliff_seen = True
                 self.cliff_v = max(self.cliff_v, v) if self.cliff_v is not None else v
+                if not self.cliff_kind:
+                    self.cliff_kind = "stall"
             self.rebound_under_streak = 0
             if sig == "stall_01" and (
                 self.slow_stall01_streak >= SLOW_STALL01_ESCALATE
-                or (self.slow_stall01_streak >= 2 and crc_byte == 0x77)
+                or (
+                    self.slow_stall01_streak >= 2
+                    and crc_byte == 0x77
+                    and not self._must_probe_375_before_escalate()
+                )
             ):
                 self.slow_stall01_streak = 0
                 self.slow_queue = [item for item in self.slow_queue if item[0] != v]
@@ -830,6 +884,19 @@ class TroughPlanner:
         if sig == "under" and self.cliff_seen and self.cliff_v is not None and v < self.cliff_v:
             self.rebound_under_streak += 1
             if self.rebound_under_streak >= 2:
+                if self._must_probe_375_before_escalate():
+                    if v > 375:
+                        self.slow_queue = [item for item in self.slow_queue if item[0] != v]
+                        if not self.slow_queue or self.slow_queue[0][0] != 375:
+                            rest = [item for item in self.slow_queue if item[0] != 375]
+                            self.slow_queue = [(375, 2)] + rest
+                        self.last_reason = "rebound_under@%d_probe_375" % v
+                    else:
+                        if not self.slow_queue or self.slow_queue[0][0] != 375:
+                            rest = [item for item in self.slow_queue if item[0] != 375]
+                            self.slow_queue = [(375, 1)] + rest
+                        self.last_reason = "rebound_under@375_confirm_td"
+                    return
                 self.last_reason = "rebound_under@%d_after_cliff@%d_escalate" % (v, self.cliff_v)
                 if self.allow_overlap:
                     self._build_overlap_queue()
@@ -843,6 +910,8 @@ class TroughPlanner:
         if sig in ("partial", "over", "poison") or (sig == "warm" and crc_byte not in (0x57, 0x77, 0x75)):
             self.cliff_seen = True
             self.cliff_v = max(self.cliff_v, v) if self.cliff_v is not None else v
+            if self.cliff_kind != "sent0":
+                self.cliff_kind = sig
             self.rebound_under_streak = 0
             poisons_here = sum(1 for x in self.slow_outcomes.get(v, []) if x in ("partial", "over", "poison", "warm"))
             if poisons_here >= 2 or sig == "partial":
@@ -863,13 +932,22 @@ class TroughPlanner:
         # 6. Recovered lost -> switch cell (Nov 80% post-lost clustering law)
         if sig == "lost":
             self.slow_queue = [item for item in self.slow_queue if item[0] != v]
-            if self.cliff_seen and self.cliff_v is not None and v < self.cliff_v:
+            if (
+                self.cliff_seen
+                and self.cliff_v is not None
+                and v < self.cliff_v
+                and not self._must_probe_375_before_escalate()
+            ):
                 self.last_reason = "lost_below_cliff@%d_escalate" % v
                 if self.allow_overlap:
                     self._build_overlap_queue()
                 else:
                     self._enter_fallback("lost_below_cliff_fallback")
                 return
+            if self.cliff_seen and v > 375 and self._must_probe_375_before_escalate():
+                if not self.slow_queue or self.slow_queue[0][0] != 375:
+                    rest = [item for item in self.slow_queue if item[0] != 375]
+                    self.slow_queue = [(375, 2)] + rest
             self.last_reason = "lost@%d_switch_cell" % v
             return
 
@@ -1135,11 +1213,13 @@ class TroughPlanner:
             "slow_queue": [list(x) for x in self.slow_queue],
             "slow_tried": sorted(self.slow_tried),
             "slow_outcomes": {str(k): list(v) for k, v in self.slow_outcomes.items()},
+            "slow_tds_tried": {str(k): list(v) for k, v in self.slow_tds_tried.items()},
             "slow_shots": self.slow_shots,
             "slow_shallow_total": self.slow_shallow_total,
             "slow_shallow_lost": self.slow_shallow_lost,
             "cliff_seen": self.cliff_seen,
             "cliff_v": self.cliff_v,
+            "cliff_kind": self.cliff_kind,
             "sent0_v": self.sent0_v,
             "sent0_boosted": sorted(self.sent0_boosted),
             "rebound_under_streak": self.rebound_under_streak,
@@ -1243,6 +1323,15 @@ class TroughPlanner:
             tp.cliff_v = int(d["cliff_v"])
         if isinstance(d.get("sent0_v"), (int, float)) and tp.effective_min_v <= int(d["sent0_v"]) <= tp.max_v:
             tp.sent0_v = int(d["sent0_v"])
+        if "cliff_kind" in d:
+            ck_saved = str(d.get("cliff_kind") or "")
+            if ck_saved in ("", "stall", "sent0", "partial", "poison", "over", "warm", "legacy"):
+                tp.cliff_kind = ck_saved
+            elif tp.cliff_seen:
+                tp.cliff_kind = "legacy"
+        elif tp.cliff_seen:
+            # Older saved state without cliff_kind behaves as before (no stall-only 375 exemption)
+            tp.cliff_kind = "sent0" if tp.sent0_v is not None else "legacy"
         tp.sent0_boosted = {
             int(v) for v in (d.get("sent0_boosted") or [])
             if isinstance(v, (int, float)) and tp.effective_min_v <= int(v) <= tp.max_v
@@ -1265,6 +1354,25 @@ class TroughPlanner:
                 continue
             if tp.effective_min_v <= vk <= tp.max_v and isinstance(vals, list):
                 tp.slow_outcomes[vk] = [str(x) for x in vals]
+
+        raw_std = d.get("slow_tds_tried") if isinstance(d.get("slow_tds_tried"), dict) else {}
+        tp.slow_tds_tried = {}
+        for k, vals in raw_std.items():
+            try:
+                vk = int(k)
+            except (TypeError, ValueError):
+                continue
+            if tp.effective_min_v <= vk <= tp.max_v and isinstance(vals, list):
+                cleaned_tds: list[int] = []
+                for x in vals:
+                    try:
+                        xi = int(x)
+                    except (TypeError, ValueError):
+                        continue
+                    if xi not in cleaned_tds:
+                        cleaned_tds.append(xi)
+                if cleaned_tds:
+                    tp.slow_tds_tried[vk] = cleaned_tds
 
         tp.slow_queue = [
             (int(it[0]), max(1, int(it[1])))

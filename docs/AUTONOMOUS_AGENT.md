@@ -112,12 +112,14 @@ with an analytical VRM trough search:
 - **Warm-up & calibration:** Starts with a shallow warm-up dwell (`--warmup`, skipping cold-boot cycles via
   `NOCYCLE=auto` whenever the bench is clean and idle) and calibrates the card's real undershoot offset (`d_card`) in
   2 shots when the debug firmware and NVVDD ADC trace lead are present, or walks the untraced slow-edge ladder
-  (`SLOW_UNTRACED_VIDS`: `394..338 mV`; note that `344 mV` is the deepest step at default `--min-v 338` due to 6.25 mV
+  (`SLOW_UNTRACED_VIDS`: `388..338 mV`; note that `344 mV` is the deepest step at default `--min-v 338` due to 6.25 mV
   VID rounding, while `338 mV` is reachable when `--min-v <= 337` is explicitly passed) across `SLOW_EDGE_TDS`
-  (`60, 58, 62, 56, 53, 64, 66`).
-- **Overlap escalation & compact probes:** Escalates cleanly into `push3` `overlap_sweep` on `slow_cliff` signals
-  (`2x` CRC `0x77` or `3x` `stall_01`), capped at `24` cold shots (`36` when hot signals are active) per pass before
-  yielding to `fast_fallback` and compact non-overlapping `slow_short` / `slow_mid` probes (`356..344 mV`).
+  (`60, 58, 56, 59, 61, 57, 53`).
+- **Overlap escalation & compact probes:** Escalates into `push3` `overlap_sweep` on `slow_cliff` signals
+  (`2x` CRC `0x77` or `3x` `stall_01`, probing `375 mV` across two `td` values first when untraced with only a
+  stall cliff), capped at `24` cold shots (`36` when hot signals are active) per pass before yielding to
+  `fast_fallback` and compact non-overlapping `slow_short` (`pw=82, vr=780, delay=0`) / `slow_mid`
+  (`pw=120, vr=710, delay=110`) probes shifted `-19 mV` below the known cliff (capped `<= 356 mV`).
 - **Closed-window floor feedback:** If Stage 5/6 reports a non-goldilocks closed window (`rc=4`), `--v-closed` feeds
   that soft floor back into the hunter state so subsequent passes prune shallow dead cells automatically.
 - **Stop rules stay identical:** `trough` mode always runs under `NO_ON_HOLD=1` and stops immediately on any hold,
