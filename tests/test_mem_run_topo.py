@@ -24,10 +24,12 @@ if _tdir_g not in _sys_g.path:
     _sys_g.path.insert(0, _tdir_g)
 import _hw_guard as _HW_GUARD  # noqa: E402
 _HW_GUARD.bootstrap_test_process(__file__)
+import base64
 import hashlib
 import io
 import json
 import lzma
+from pathlib import Path
 import os
 import shutil
 import stat
@@ -3423,6 +3425,559 @@ class TestEccCorrectableAndBankHistogramTracking(unittest.TestCase):
         self.assertFalse(res["device_health"]["zero_sbe_clean"])
         self.assertTrue(any("bank headroom degraded" in w for w in res["device_health"]["warnings"]))
 
+
+
+class TestB132U2ModuleBlacklistAndU3PermanentRirMem(unittest.TestCase):
+    """Tests for U2 (module_blacklist= and modprobe --show-depends) and U3 (10 GB permanent RIR DSOV=0) in mem_runner and HBM [R]."""
+
+    def test_mem_kernel_module_blacklist_cmdline_semantics(self):
+        self.assertEqual(mr.kernel_module_blacklist_blocks("module_blacklist=nvidia"), ["nvidia"])
+        self.assertEqual(mr.kernel_module_blacklist_blocks("module_blacklist=nvidia_uvm"), ["nvidia_uvm"])
+        self.assertEqual(mr.kernel_module_blacklist_blocks("module_blacklist=nvidia module_blacklist=nouveau"), [])
+        self.assertEqual(mr.kernel_module_blacklist_blocks("module_blacklist=nouveau module_blacklist=nvidia_uvm"), ["nvidia_uvm"])
+        self.assertEqual(mr.kernel_module_blacklist_blocks("module_blacklist=nvidia module_blacklist="), [])
+        self.assertEqual(mr.kernel_module_blacklist_blocks("module_blacklist=nvidiafb,nvidia_drm,nvidia_modeset,nouveau"), [])
+        self.assertEqual(mr.kernel_module_blacklist_blocks("module_blacklist=nouveau -- module_blacklist=nvidia"), [])
+
+    def _run_mem_wrapper_custom(
+        self,
+        td: Path,
+        *,
+        did: str = "0x20c2",
+        regs: dict[int, int] | None = None,
+        bar0_size: int = 0x1000000,
+        row_map: dict[int, int] | None = None,
+        flaky_row0: bool = False,
+        start_responder: bool = False,
+        drv_dir_mode: str = "staged",
+        cmdline: str = "quiet modprobe.blacklist=nvidia,nvidia_uvm,nouveau",
+        modprobe_script: str | None = None,
+    ):
+        import mmap as _mmap
+        import struct as _struct
+        import threading as _threading
+
+        bdf = "0000:01:00.0"
+        sysfs = td / "sysfs"
+        dev = sysfs / "devices" / bdf
+        (sysfs / "drivers" / "pci-stub").mkdir(parents=True)
+        (sysfs / "drivers" / "nvidia").mkdir(parents=True)
+        dev.mkdir(parents=True)
+        (dev / "vendor").write_text("0x10de\n", encoding="utf-8")
+        (dev / "device").write_text(did + "\n", encoding="utf-8")
+        (dev / "driver_override").write_text("pci-stub\n", encoding="utf-8")
+        os.symlink("../../drivers/pci-stub", dev / "driver")
+        (sysfs / "drivers" / "pci-stub" / bdf).write_text("", encoding="utf-8")
+        (sysfs / "drivers" / "pci-stub" / "unbind").write_text("", encoding="utf-8")
+        (sysfs / "drivers" / "nvidia" / "unbind").write_text("", encoding="utf-8")
+        (sysfs / "drivers_probe").write_text("", encoding="utf-8")
+
+        res0 = dev / "resource0"
+        with open(res0, "wb") as fh:
+            fh.truncate(bar0_size)
+            for off, val in (regs if regs is not None else {0x820084: 1, 0x820040: 0}).items():
+                if off + 4 <= bar0_size:
+                    fh.seek(off)
+                    fh.write(_struct.pack("<I", val & 0xFFFFFFFF))
+
+        staged_dir = td / "mods"
+        staged_dir.mkdir()
+        (staged_dir / "nvidia.ko").write_bytes(b"ELF")
+        (staged_dir / "nvidia-uvm.ko").write_bytes(b"ELF")
+        drv_arg = "system" if drv_dir_mode == "system" else str(staged_dir)
+
+        mt_bin = td / "fake_memtest"
+        mt_bin.write_text("#!/bin/bash\necho 'Standard 5-minute test PASSed!'\nexit 0\n", encoding="utf-8")
+        os.chmod(mt_bin, 0o755)
+
+        state_dir = td / "state"
+        state_dir.mkdir()
+        mods_file = state_dir / "modules"
+        mods_file.write_text("", encoding="utf-8")
+        cmdline_file = state_dir / "cmdline"
+        cmdline_file.write_text(cmdline + "\n", encoding="utf-8")
+        taint_file = state_dir / "taint.boot_id"
+        events_file = state_dir / "events.log"
+        events_file.write_text("", encoding="utf-8")
+
+        fake_bin = td / "bin"
+        fake_bin.mkdir()
+        def _wexec(p: Path, txt: str):
+            p.write_text(txt, encoding="utf-8")
+            os.chmod(p, 0o755)
+
+        _wexec(fake_bin / "dmesg", "#!/bin/bash\necho '[1.0] kernel: clean'\n")
+        _wexec(fake_bin / "sleep", "#!/bin/bash\nexit 0\n")
+        _wexec(fake_bin / "nvidia-smi", "#!/bin/bash\necho 'GPU 00000000:01:00.0'\nexit 0\n")
+        _wexec(fake_bin / "mknod", "#!/bin/bash\nexit 0\n")
+        _wexec(
+            fake_bin / "insmod",
+            "#!/bin/bash\n"
+            "echo \"insmod $*\" >> \"$MOCK_EVENTS\"\n"
+            "base=$(basename \"$1\")\n"
+            "if [ \"$base\" = \"nvidia.ko\" ]; then\n"
+            "  echo 'nvidia 1000 0' >> \"$MOCK_MODS\"\n"
+            "  rm -f \"$CIMP_MEM_SYSFS_PCI/drivers/pci-stub/$MOCK_BDF\"\n"
+            "  ln -sfn ../../drivers/nvidia \"$CIMP_MEM_SYSFS_PCI/devices/$MOCK_BDF/driver\"\n"
+            "  : > \"$CIMP_MEM_SYSFS_PCI/drivers/nvidia/$MOCK_BDF\"\n"
+            "elif [ \"$base\" = \"nvidia-uvm.ko\" ]; then\n"
+            "  echo 'nvidia_uvm 1000 0' >> \"$MOCK_MODS\"\n"
+            "fi\nexit 0\n",
+        )
+        _wexec(
+            fake_bin / "rmmod",
+            "#!/bin/bash\n"
+            "echo \"rmmod $*\" >> \"$MOCK_EVENTS\"\n"
+            "grep -vxE \"^$1 .*\" \"$MOCK_MODS\" > \"$MOCK_MODS.tmp\" || true\n"
+            "mv \"$MOCK_MODS.tmp\" \"$MOCK_MODS\"\n"
+            "if [ \"$1\" = \"nvidia\" ]; then\n"
+            "  rm -f \"$CIMP_MEM_SYSFS_PCI/drivers/nvidia/$MOCK_BDF\" \"$CIMP_MEM_SYSFS_PCI/devices/$MOCK_BDF/driver\"\n"
+            "fi\nexit 0\n",
+        )
+        default_mp = (
+            "#!/bin/bash\n"
+            "echo \"modprobe $*\" >> \"$MOCK_EVENTS\"\n"
+            "for a in \"$@\"; do\n"
+            "  if [ \"$a\" = \"--show-depends\" ]; then\n"
+            "    mod=\"${!#}\"\n"
+            "    echo \"insmod /lib/modules/6.8/updates/${mod}.ko\"\n"
+            "    exit 0\n"
+            "  fi\n"
+            "done\n"
+            "mod=\"${!#}\"\n"
+            "if [ \"$mod\" = \"pci-stub\" ]; then\n"
+            "  ln -sfn ../../drivers/pci-stub \"$CIMP_MEM_SYSFS_PCI/devices/$MOCK_BDF/driver\"\n"
+            "  : > \"$CIMP_MEM_SYSFS_PCI/drivers/pci-stub/$MOCK_BDF\"\n"
+            "elif [ \"$mod\" = \"nvidia\" ]; then\n"
+            "  echo 'nvidia 1000 0' >> \"$MOCK_MODS\"\n"
+            "  rm -f \"$CIMP_MEM_SYSFS_PCI/drivers/pci-stub/$MOCK_BDF\"\n"
+            "  ln -sfn ../../drivers/nvidia \"$CIMP_MEM_SYSFS_PCI/devices/$MOCK_BDF/driver\"\n"
+            "  : > \"$CIMP_MEM_SYSFS_PCI/drivers/nvidia/$MOCK_BDF\"\n"
+            "elif [ \"$mod\" = \"nvidia_uvm\" ]; then\n"
+            "  echo 'nvidia_uvm 1000 0' >> \"$MOCK_MODS\"\n"
+            "fi\nexit 0\n"
+        )
+        _wexec(fake_bin / "modprobe", modprobe_script or default_mp)
+
+        wrap_p = td / "mem_wrap.sh"
+        wrap_p.write_text(mr.TEMP_DRIVER_MEM_WRAPPER_SH, encoding="utf-8")
+        os.chmod(wrap_p, 0o700)
+        dummy_pty = (
+            "import json, sys\n"
+            "open(sys.argv[3], 'w').write('Standard 5-minute test PASSed!\n')\n"
+            "open(sys.argv[4], 'w').write(json.dumps({'returncode': 0, 'passed_banner_seen': True}))\n"
+        )
+        pty_b64 = base64.b64encode(dummy_pty.encode("utf-8")).decode("ascii")
+
+        env = dict(os.environ)
+        env.update({
+            "PATH": "%s:%s" % (fake_bin, env.get("PATH", "/usr/bin:/bin")),
+            "CIMP_MEM_SYSFS_PCI": str(sysfs),
+            "CIMP_MEM_PROC_MODULES": str(mods_file),
+            "CIMP_MEM_PROC_CMDLINE": str(cmdline_file),
+            "CIMP_TEMP_DRIVER_TAINT_FILE": str(taint_file),
+            "VFI_BURN_LOCK": str(state_dir / "burn.lock"),
+            "VFI_PICO_LOCK": str(state_dir / "pico.lock"),
+            "MOCK_EVENTS": str(events_file),
+            "MOCK_MODS": str(mods_file),
+            "MOCK_BDF": bdf,
+        })
+
+        stop_ev = _threading.Event()
+        th = None
+        if start_responder:
+            rows = dict(row_map or {})
+            r0_cnt = [0]
+            def _resp():
+                fd = os.open(str(res0), os.O_RDWR)
+                try:
+                    mm = _mmap.mmap(fd, bar0_size, _mmap.MAP_SHARED, _mmap.PROT_READ | _mmap.PROT_WRITE)
+                    try:
+                        while not stop_ev.is_set():
+                            fc = _struct.unpack_from("<I", mm, 0x820000)[0]
+                            if (fc & 3) == 1:
+                                row = _struct.unpack_from("<I", mm, 0x820004)[0]
+                                val = rows.get(row, 0)
+                                if flaky_row0 and row == 0:
+                                    r0_cnt[0] += 1
+                                    if r0_cnt[0] > 1:
+                                        val ^= 0x100
+                                _struct.pack_into("<I", mm, 0x820008, val & 0xFFFFFFFF)
+                                _struct.pack_into("<I", mm, 0x820000, (4 << 16))
+                            time.sleep(0.0005)
+                    finally:
+                        mm.close()
+                finally:
+                    os.close(fd)
+            th = _threading.Thread(target=_resp, daemon=True)
+            th.start()
+
+        try:
+            proc = subprocess.run(
+                ["bash", str(wrap_p), bdf, drv_arg, "", str(mt_bin), "5", "1", "0", "", pty_b64],
+                env=env, capture_output=True, text=True, timeout=30,
+            )
+        finally:
+            stop_ev.set()
+            if th is not None:
+                th.join(timeout=2)
+
+        run_obj = mr._extract_sentinel_json(proc.stdout, mr.RUN_SENTINEL)
+        rest_obj = mr._extract_sentinel_json(proc.stdout, mr.RESTORE_SENTINEL)
+        return proc, {
+            "run": run_obj,
+            "restore": rest_obj,
+            "events": events_file.read_text(encoding="utf-8"),
+            "taint_exists": taint_file.exists(),
+            "bound": os.path.basename(os.readlink(dev / "driver")) if os.path.islink(dev / "driver") else "",
+            "override": (dev / "driver_override").read_text(encoding="utf-8").strip(),
+            "unbind_written": (sysfs / "drivers" / "pci-stub" / "unbind").read_text(encoding="utf-8"),
+            "res0": res0,
+        }
+
+    def test_u2_mem_wrapper_module_blacklist_refuses_cleanly_system_and_staged(self):
+        for drv_mode in ("system", "staged"):
+            for cmdline, expect_mod in (
+                ("quiet module_blacklist=nvidia,nouveau", "nvidia"),
+                ("quiet module_blacklist=nvidia_uvm", "nvidia_uvm"),
+                ("module_blacklist=nouveau module_blacklist=nvidia", "nvidia"),
+            ):
+                with self.subTest(drv_mode=drv_mode, cmdline=cmdline):
+                    with tempfile.TemporaryDirectory() as td:
+                        proc, info = self._run_mem_wrapper_custom(Path(td), drv_dir_mode=drv_mode, cmdline=cmdline)
+                        self.assertNotEqual(proc.returncode, 0)
+                        errs = " ".join((info["run"] or {}).get("errors") or [])
+                        self.assertIn("module_blacklist=", errs)
+                        self.assertIn("modprobe.blacklist=", errs)
+                        self.assertIn(expect_mod, errs)
+                        self.assertFalse(info["taint_exists"])
+                        self.assertEqual(info["bound"], "pci-stub")
+                        self.assertEqual(info["override"], "pci-stub")
+                        self.assertEqual(info["unbind_written"], "")
+                        self.assertNotIn("insmod", info["events"])
+                        self.assertNotIn("modprobe nvidia", info["events"])
+
+        # Last option wins and similar names / modeset-only / drm-only do NOT refuse
+        for drv_mode in ("system", "staged"):
+            for cmdline in (
+                "module_blacklist=nvidia,nvidia_uvm module_blacklist=nouveau",
+                "module_blacklist=nvidiafb,nvidia_drm,nvidia_modeset,nouveau",
+            ):
+                with self.subTest(allow_drv=drv_mode, cmdline=cmdline):
+                    with tempfile.TemporaryDirectory() as td:
+                        proc, info = self._run_mem_wrapper_custom(Path(td), drv_dir_mode=drv_mode, cmdline=cmdline)
+                        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+                        self.assertTrue((info["run"] or {}).get("ok"))
+                        self.assertTrue((info["restore"] or {}).get("ok"))
+
+    def test_u2_mem_wrapper_install_false_true_and_custom_hook(self):
+        mp_false_true = (
+            "#!/bin/bash\n"
+            "echo \"modprobe $*\" >> \"$MOCK_EVENTS\"\n"
+            "ign=0; sd=0; mod=\"${!#}\"\n"
+            "for a in \"$@\"; do\n"
+            "  [ \"$a\" = \"--ignore-install\" ] && ign=1\n"
+            "  [ \"$a\" = \"--show-depends\" ] && sd=1\n"
+            "done\n"
+            "if [ \"$sd\" = \"1\" ]; then\n"
+            "  if [ \"$ign\" = \"0\" ]; then\n"
+            "    [ \"$mod\" = \"nvidia\" ] && { echo 'install /bin/false '; exit 0; }\n"
+            "    [ \"$mod\" = \"nvidia_uvm\" ] && { echo 'install /bin/true '; exit 0; }\n"
+            "    echo \"insmod /lib/modules/6.8/updates/${mod}.ko\"; exit 0\n"
+            "  else\n"
+            "    echo \"insmod /lib/modules/6.8/updates/${mod}.ko\"; exit 0\n"
+            "  fi\n"
+            "fi\n"
+            "if [ \"$mod\" = \"pci-stub\" ]; then\n"
+            "  ln -sfn ../../drivers/pci-stub \"$CIMP_MEM_SYSFS_PCI/devices/$MOCK_BDF/driver\"\n"
+            "  : > \"$CIMP_MEM_SYSFS_PCI/drivers/pci-stub/$MOCK_BDF\"\n"
+            "elif [ \"$mod\" = \"nvidia\" ]; then\n"
+            "  [ \"$ign\" = \"1\" ] || exit 1\n"
+            "  echo 'nvidia 1000 0' >> \"$MOCK_MODS\"\n"
+            "  rm -f \"$CIMP_MEM_SYSFS_PCI/drivers/pci-stub/$MOCK_BDF\"\n"
+            "  ln -sfn ../../drivers/nvidia \"$CIMP_MEM_SYSFS_PCI/devices/$MOCK_BDF/driver\"\n"
+            "  : > \"$CIMP_MEM_SYSFS_PCI/drivers/nvidia/$MOCK_BDF\"\n"
+            "elif [ \"$mod\" = \"nvidia_uvm\" ]; then\n"
+            "  [ \"$ign\" = \"1\" ] || exit 1\n"
+            "  echo 'nvidia_uvm 1000 0' >> \"$MOCK_MODS\"\n"
+            "fi\nexit 0\n"
+        )
+        with tempfile.TemporaryDirectory() as td:
+            proc, info = self._run_mem_wrapper_custom(Path(td), drv_dir_mode="system", modprobe_script=mp_false_true)
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            self.assertIn("modprobe --ignore-install nvidia\n", info["events"])
+            self.assertIn("modprobe --ignore-install nvidia_uvm\n", info["events"])
+
+        # Custom install line left alone (no --ignore-install)
+        mp_custom = (
+            "#!/bin/bash\n"
+            "echo \"modprobe $*\" >> \"$MOCK_EVENTS\"\n"
+            "ign=0; sd=0; mod=\"${!#}\"\n"
+            "for a in \"$@\"; do\n"
+            "  [ \"$a\" = \"--ignore-install\" ] && ign=1\n"
+            "  [ \"$a\" = \"--show-depends\" ] && sd=1\n"
+            "done\n"
+            "if [ \"$sd\" = \"1\" ]; then\n"
+            "  [ \"$mod\" = \"nvidia\" ] && { echo 'install /usr/local/bin/custom-nv-hook'; exit 0; }\n"
+            "  echo \"insmod /lib/modules/6.8/updates/${mod}.ko\"; exit 0\n"
+            "fi\n"
+            "if [ \"$mod\" = \"pci-stub\" ]; then\n"
+            "  ln -sfn ../../drivers/pci-stub \"$CIMP_MEM_SYSFS_PCI/devices/$MOCK_BDF/driver\"\n"
+            "  : > \"$CIMP_MEM_SYSFS_PCI/drivers/pci-stub/$MOCK_BDF\"\n"
+            "elif [ \"$mod\" = \"nvidia\" ]; then\n"
+            "  [ \"$ign\" = \"0\" ] || exit 99\n"
+            "  echo 'nvidia 1000 0' >> \"$MOCK_MODS\"\n"
+            "  rm -f \"$CIMP_MEM_SYSFS_PCI/drivers/pci-stub/$MOCK_BDF\"\n"
+            "  ln -sfn ../../drivers/nvidia \"$CIMP_MEM_SYSFS_PCI/devices/$MOCK_BDF/driver\"\n"
+            "  : > \"$CIMP_MEM_SYSFS_PCI/drivers/nvidia/$MOCK_BDF\"\n"
+            "elif [ \"$mod\" = \"nvidia_uvm\" ]; then\n"
+            "  echo 'nvidia_uvm 1000 0' >> \"$MOCK_MODS\"\n"
+            "fi\nexit 0\n"
+        )
+        with tempfile.TemporaryDirectory() as td:
+            proc, info = self._run_mem_wrapper_custom(Path(td), drv_dir_mode="system", modprobe_script=mp_custom)
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            self.assertIn("modprobe nvidia\n", info["events"])
+            self.assertNotIn("modprobe --ignore-install nvidia\n", info["events"])
+
+        # install nvidia /bin/false when nvidia.ko is NOT installed -> refuses BEFORE unbind/override/taint
+        mp_false_missing = (
+            "#!/bin/bash\n"
+            "echo \"modprobe $*\" >> \"$MOCK_EVENTS\"\n"
+            "ign=0; sd=0; mod=\"${!#}\"\n"
+            "for a in \"$@\"; do\n"
+            "  [ \"$a\" = \"--ignore-install\" ] && ign=1\n"
+            "  [ \"$a\" = \"--show-depends\" ] && sd=1\n"
+            "done\n"
+            "if [ \"$sd\" = \"1\" ]; then\n"
+            "  [ \"$ign\" = \"0\" ] && { echo 'install /bin/false '; exit 0; }\n"
+            "  exit 1\n"
+            "fi\nexit 1\n"
+        )
+        with tempfile.TemporaryDirectory() as td:
+            proc, info = self._run_mem_wrapper_custom(Path(td), drv_dir_mode="system", modprobe_script=mp_false_missing)
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertFalse(info["taint_exists"])
+            self.assertEqual(info["bound"], "pci-stub")
+            self.assertEqual(info["override"], "pci-stub")
+            self.assertEqual(info["unbind_written"], "")
+
+    def test_u2_mem_nontemp_driver_and_tui_hbm_r_early_refusal(self):
+        # 1. Non-temp-driver SSH_MEM_RUNNER_PY with no nvidia loaded + module_blacklist= explains why
+        with tempfile.TemporaryDirectory() as td:
+            tdp = Path(td)
+            mt_bin = tdp / "mt"
+            mt_bin.write_text("#!/bin/bash\nexit 0\n", encoding="utf-8")
+            os.chmod(mt_bin, 0o755)
+            mods_f = tdp / "modules"
+            mods_f.write_text("", encoding="utf-8")
+            cmd_f = tdp / "cmdline"
+            cmd_f.write_text("quiet module_blacklist=nvidia,nvidia_uvm\n", encoding="utf-8")
+            runner_p = tdp / "ssh_runner.py"
+            runner_p.write_text(mr.SSH_MEM_RUNNER_PY, encoding="utf-8")
+            env = dict(
+                os.environ,
+                VFI_BURN_LOCK=str(tdp / "burn.lock"),
+                VFI_PICO_LOCK=str(tdp / "pico.lock"),
+                CIMP_MEM_PROC_MODULES=str(mods_f),
+                CIMP_MEM_PROC_CMDLINE=str(cmd_f),
+            )
+            p = subprocess.run(
+                [sys.executable, str(runner_p), "0000:01:00.0", str(mt_bin), "5", "1", "", base64.b64encode(b"").decode()],
+                env=env, capture_output=True, text=True, timeout=15,
+            )
+            self.assertNotEqual(p.returncode, 0)
+            obj = mr._extract_sentinel_json(p.stdout, mr.RUN_SENTINEL)
+            self.assertIsNotNone(obj)
+            errs = " ".join(obj.get("errors") or [])
+            self.assertIn("module_blacklist=", errs)
+            self.assertIn("modprobe.blacklist=", errs)
+
+        # 2. HBM overlay [R] refuses early BEFORE asking for TEMP DRIVER on module_blacklist= or held 8 GB DSOV=0,
+        #    and prompts TEMP DRIVER with permanent RIR wording on unlocked 10 GB 0x20f1
+        import cimp_media as _cm_mod
+        with tempfile.TemporaryDirectory() as td:
+            # 1b. Non-temp-driver local run_mem_e2e with no nvidia loaded + module_blacklist= explains why
+            mt_loc = Path(td) / "mt_local"
+            mt_loc.write_text("#!/bin/bash\nexit 0\n", encoding="utf-8")
+            os.chmod(mt_loc, 0o755)
+            mods_loc = Path(td) / "mods_loc"
+            mods_loc.write_text("", encoding="utf-8")
+            cmd_loc = Path(td) / "cmd_loc"
+            cmd_loc.write_text("quiet module_blacklist=nvidia,nvidia_uvm\n", encoding="utf-8")
+            with mock.patch.dict(os.environ, {
+                "CIMP_MEM_PROC_MODULES": str(mods_loc),
+                "CIMP_MEM_PROC_CMDLINE": str(cmd_loc),
+                "VFI_BURN_LOCK": str(Path(td) / "burn_loc.lock"),
+                "VFI_PICO_LOCK": str(Path(td) / "pico_loc.lock"),
+            }):
+                with self.assertRaises(RuntimeError) as ctx_loc:
+                    mr.run_mem_e2e(local=True, memtest_bin=str(mt_loc), allow_unpinned=True, duration=5.0)
+            self.assertIn("module_blacklist=", str(ctx_loc.exception))
+            self.assertIn("modprobe.blacklist=", str(ctx_loc.exception))
+
+            st = mock.MagicMock()
+            st.quit = False
+            st.tty_terminated = False
+            st._tty_terminated = False
+            st._terminated_signal = False
+            st._was_tty = False
+            st.cimp = mock.MagicMock()
+            st.profile = "default"
+            st.eff = {"bench_host": "bench.invalid", "card": "c10g"}
+            st.cards = {}
+            st.card_cfg = {"bdf": "0000:01:00.0"}
+            st.card_label = "c10g"
+            st.info = {}
+            st.hbm_error = ""
+
+            def _press_r(ds_obj, extra_answers=()):
+                prompts = []
+                answers = iter(["bench"] + list(extra_answers) + [""])
+                def _fp(scr, prompt, default="", title="", explain=None, **kw):
+                    prompts.append((title, prompt, list(explain or [])))
+                    return next(answers, "")
+                st.hbm_run_memtest.reset_mock()
+                scr = _StubScreen(keys=[ord("r"), 27])
+                col = {"hdr": 0, "dim": 0, "cyan": 0, "red": 0, "green": 0, "yellow": 0, "bar": 0, "title": 0, "warn": 0, "ok": 0}
+                with mock.patch.object(ui, "_draw_hbm_overlay"),                      mock.patch.object(ui, "_call_prompt", side_effect=_fp),                      mock.patch.object(_cm_mod, "probe_target_driver_state", return_value=ds_obj):
+                    ui._run_hbm_overlay(scr, st, col)
+                return prompts
+
+            # 2a. module_blacklist= -> refused early, NO TEMP DRIVER prompt, hbm_run_memtest NOT called
+            pr_bl = _press_r({
+                "ok": True, "bdf": "0000:01:00.0", "pci_did": "0x20f1", "bound_driver": "pci-stub",
+                "nvidia_loaded": False, "dsov": 0, "en_sw": 0, "dsov_permanent_rir": True,
+                "system_nvidia_available": True, "cmdline_module_blacklist": ["nvidia"],
+                "cmdline_blacklist_error": _cm_mod.format_module_blacklist_error(["nvidia"], temp_driver=True),
+            })
+            self.assertFalse(any("TEMP DRIVER" in p for _, p, _ in pr_bl), pr_bl)
+            self.assertTrue(any("module_blacklist=" in t for t, _, _ in pr_bl), pr_bl)
+            self.assertEqual(st.hbm_run_memtest.call_count, 0)
+
+            # 2b. Held 8 GB 0x20c2 DSOV=0 -> refused early, NO TEMP DRIVER prompt
+            pr_8g = _press_r({
+                "ok": True, "bdf": "0000:01:00.0", "pci_did": "0x20c2", "bound_driver": "pci-stub",
+                "nvidia_loaded": False, "dsov": 0, "en_sw": 0, "dsov_permanent_rir": False,
+                "system_nvidia_available": True, "cmdline_module_blacklist": [],
+            })
+            self.assertFalse(any("TEMP DRIVER" in p for _, p, _ in pr_8g), pr_8g)
+            self.assertTrue(any("8 GB" in " ".join(ex) for _, _, ex in pr_8g), pr_8g)
+            self.assertEqual(st.hbm_run_memtest.call_count, 0)
+
+            # 2c. Unlocked 10 GB 0x20f1 permanent RIR -> prompts TEMP DRIVER with RIR wording; Esc/empty cancels safely
+            pr_10g = _press_r({
+                "ok": True, "bdf": "0000:01:00.0", "pci_did": "0x20f1", "bound_driver": "pci-stub",
+                "nvidia_loaded": False, "dsov": 0, "en_sw": 0, "dsov_permanent_rir": True,
+                "system_nvidia_available": True, "cmdline_module_blacklist": [],
+            }, extra_answers=[""])
+            self.assertTrue(any("TEMP DRIVER" in p and "RIR" in p for _, p, _ in pr_10g), pr_10g)
+            self.assertEqual(st.hbm_run_memtest.call_count, 0)
+
+    def test_u3_mem_wrapper_permanent_rir_accept_and_fail_closed_matrix(self):
+        # 1. Unlocked 10 GB 0x20f1 and 0x2082 with proven permanent RIR (row0/1 bit 5=0) -> ACCEPTED
+        for did_10g in ("0x20f1", "0x2082"):
+            with self.subTest(unlocked_10g=did_10g):
+                with tempfile.TemporaryDirectory() as td:
+                    regs = {
+                        0x820084: 0, 0x820040: 0, 0x820070: 0x55, 0x820060: 0,
+                        0x820000: (4 << 16), 0x8204D8: int(did_10g, 16),
+                    }
+                    proc, info = self._run_mem_wrapper_custom(
+                        Path(td), did=did_10g, regs=regs,
+                        row_map={0: 0x53557C1D, 1: 0x53557C1D}, start_responder=True,
+                    )
+                    self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+                    self.assertTrue((info["run"] or {}).get("ok"))
+                    self.assertTrue((info["restore"] or {}).get("ok"))
+
+        # 2. Held 8 GB dies (0x20c2, 0x20b5) with DSOV=0 -> ALWAYS REFUSED even with row0/1 bit 5=0
+        for did_8g in ("0x20c2", "0x20b5"):
+            with self.subTest(held_8g=did_8g):
+                with tempfile.TemporaryDirectory() as td:
+                    regs = {
+                        0x820084: 0, 0x820040: 0, 0x820070: 0x55, 0x820060: 0,
+                        0x820000: (4 << 16), 0x8204D8: int(did_8g, 16),
+                    }
+                    proc, info = self._run_mem_wrapper_custom(
+                        Path(td), did=did_8g, regs=regs,
+                        row_map={0: 0x53557C1D, 1: 0x53557C1D}, start_responder=True,
+                    )
+                    self.assertNotEqual(proc.returncode, 0)
+                    errs = " ".join((info["run"] or {}).get("errors") or [])
+                    self.assertIn("8 GB", errs)
+                    self.assertFalse(info["taint_exists"])
+                    self.assertEqual(info["bound"], "pci-stub")
+                    self.assertEqual(info["unbind_written"], "")
+
+        # 3. Refusal matrix on 0x20f1: no RIR record, partial RIR, EN_SW=1, bad CRC, DEBUGCTRL!=0, busy/timeout, poisoned, unstable, short BAR0
+        bad_cases = [
+            ("no_rir_record", {0x820084: 0, 0x820040: 0, 0x820070: 0x55, 0x820060: 0, 0x820000: (4 << 16), 0x8204D8: 0x20F1}, {0: 0x53557C3D, 1: 0x53557C3D}, True, False, 0x1000000),
+            ("only_row0_cleared", {0x820084: 0, 0x820040: 0, 0x820070: 0x55, 0x820060: 0, 0x820000: (4 << 16), 0x8204D8: 0x20F1}, {0: 0x53557C1D, 1: 0x53557C3D}, True, False, 0x1000000),
+            ("en_sw_1", {0x820084: 0, 0x820040: 1, 0x820070: 0x55, 0x820060: 0, 0x820000: (4 << 16), 0x8204D8: 0x20F1}, {0: 0x53557C1D, 1: 0x53557C1D}, True, False, 0x1000000),
+            ("bad_crc", {0x820084: 0, 0x820040: 0, 0x820070: 0x00, 0x820060: 0, 0x820000: (4 << 16), 0x8204D8: 0x20F1}, {0: 0x53557C1D, 1: 0x53557C1D}, True, False, 0x1000000),
+            ("debugctrl_nonzero", {0x820084: 0, 0x820040: 0, 0x820070: 0x55, 0x820060: 2, 0x820000: (4 << 16), 0x8204D8: 0x20F1}, {0: 0x53557C1D, 1: 0x53557C1D}, True, False, 0x1000000),
+            ("fusectrl_busy", {0x820084: 0, 0x820040: 0, 0x820070: 0x55, 0x820060: 0, 0x820000: (1 << 16), 0x8204D8: 0x20F1}, {0: 0x53557C1D, 1: 0x53557C1D}, False, False, 0x1000000),
+            ("row_zero", {0x820084: 0, 0x820040: 0, 0x820070: 0x55, 0x820060: 0, 0x820000: (4 << 16), 0x8204D8: 0x20F1}, {0: 0, 1: 0x53557C1D}, True, False, 0x1000000),
+            ("row_all_ones", {0x820084: 0, 0x820040: 0, 0x820070: 0x55, 0x820060: 0, 0x820000: (4 << 16), 0x8204D8: 0x20F1}, {0: 0xFFFFFFFF, 1: 0xFFFFFFFF}, True, False, 0x1000000),
+            ("unstable_readback", {0x820084: 0, 0x820040: 0, 0x820070: 0x55, 0x820060: 0, 0x820000: (4 << 16), 0x8204D8: 0x20F1}, {0: 0x53557C1D, 1: 0x53557C1D}, True, True, 0x1000000),
+            ("timeout_no_responder", {0x820084: 0, 0x820040: 0, 0x820070: 0x55, 0x820060: 0, 0x820000: (4 << 16), 0x8204D8: 0x20F1}, {}, False, False, 0x1000000),
+            ("short_bar0", {0x820084: 0, 0x820040: 0}, {}, False, False, 0x820100),
+        ]
+        for label, regs, rmap, resp, flaky, bsz in bad_cases:
+            with self.subTest(case=label):
+                with tempfile.TemporaryDirectory() as td:
+                    proc, info = self._run_mem_wrapper_custom(
+                        Path(td), did="0x20f1", regs=regs, bar0_size=bsz,
+                        row_map=rmap, start_responder=resp, flaky_row0=flaky,
+                    )
+                    self.assertNotEqual(proc.returncode, 0, f"{label} unexpectedly passed")
+                    self.assertFalse(info["taint_exists"], f"{label} must not write taint")
+                    self.assertEqual(info["bound"], "pci-stub")
+                    self.assertEqual(info["unbind_written"], "")
+
+        # 4. DSOV=1 with EN_SW=1 must be refused on both 8 GB (0x20c2) and 10 GB (0x20f1) with zero mutations
+        for did_ensw in ("0x20c2", "0x20f1"):
+            with self.subTest(dsov1_ensw1=did_ensw):
+                with tempfile.TemporaryDirectory() as td:
+                    proc, info = self._run_mem_wrapper_custom(
+                        Path(td), did=did_ensw, regs={0x820084: 1, 0x820040: 1},
+                    )
+                    self.assertNotEqual(proc.returncode, 0)
+                    errs = " ".join((info["run"] or {}).get("errors") or [])
+                    self.assertIn("EN_SW=0x1", errs)
+                    self.assertFalse(info["taint_exists"])
+                    self.assertEqual(info["bound"], "pci-stub")
+                    self.assertEqual(info["override"], "pci-stub")
+                    self.assertEqual(info["unbind_written"], "")
+                    self.assertNotIn("modprobe nvidia", info["events"])
+                    self.assertNotIn("insmod", info["events"])
+
+        # 5. FUSECTRL not idle, bad CRC_STATUS, and nonzero DEBUGCTRL refuse with ZERO writes to 0x820000 or 0x820004
+        import struct as _st_check
+        for lbl, init_regs, want_err in (
+            ("fusectrl_not_idle_no_write", {0x820084: 0, 0x820040: 0, 0x820070: 0x55, 0x820060: 0, 0x820000: (1 << 16), 0x820004: 0x42, 0x8204D8: 0x20F1}, "FUSECTRL"),
+            ("bad_crc_no_write", {0x820084: 0, 0x820040: 0, 0x820070: 0x00, 0x820060: 0, 0x820000: (4 << 16), 0x820004: 0x42, 0x8204D8: 0x20F1}, "CRC_STATUS"),
+            ("debugctrl_nonzero_no_write", {0x820084: 0, 0x820040: 0, 0x820070: 0x55, 0x820060: 2, 0x820000: (4 << 16), 0x820004: 0x42, 0x8204D8: 0x20F1}, "DEBUGCTRL"),
+        ):
+            with self.subTest(no_write_case=lbl):
+                with tempfile.TemporaryDirectory() as td:
+                    proc, info = self._run_mem_wrapper_custom(
+                        Path(td), did="0x20f1", regs=init_regs, start_responder=False,
+                    )
+                    self.assertNotEqual(proc.returncode, 0)
+                    errs = " ".join((info["run"] or {}).get("errors") or [])
+                    self.assertIn(want_err, errs)
+                    self.assertFalse(info["taint_exists"])
+                    self.assertEqual(info["bound"], "pci-stub")
+                    self.assertEqual(info["override"], "pci-stub")
+                    self.assertEqual(info["unbind_written"], "")
+                    with open(info["res0"], "rb") as fh:
+                        fh.seek(0x820000)
+                        got_fc = _st_check.unpack("<I", fh.read(4))[0]
+                        got_fa = _st_check.unpack("<I", fh.read(4))[0]
+                    self.assertEqual(got_fc, init_regs[0x820000], "0x820000 FUSECTRL must not be written")
+                    self.assertEqual(got_fa, init_regs[0x820004], "0x820004 FUSEADDR must not be written")
 
 if __name__ == "__main__":
     unittest.main()

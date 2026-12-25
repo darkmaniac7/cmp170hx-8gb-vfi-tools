@@ -163,13 +163,25 @@ Prepare the host before the first shot:
    Secure Boot back on, and kernel lockdown then refused every BAR0 and `setpci` write ("direct PCI access is
    restricted").
 2. **A glitch boot entry with no NVIDIA driver.** Bind `10de:20c2` to `pci-stub` (for example `options pci-stub
-   ids=10de:20c2` in modprobe.d), blacklist `nvidia` and `nouveau` on that entry, and update the initramfs. A driver
-   build that applies fuse overrides at probe time can write to a card whose DSOV reads 0. One member's driver stayed
-   loaded because a remote-desktop server held the GPU. If NVIDIA Container Toolkit is installed,
-   `nvidia-cdi-refresh.service` can also briefly load `nvidia.ko` (~20 ms) during boot and trip `bootrun.sh`'s
-   `HOST GUARD`. Add a marker word (for example `cmp_glitch_bench`, matching your configured `glitch_cmdline` value)
-   to the glitch GRUB entry's kernel command line, create `/etc/systemd/system/nvidia-cdi-refresh.service.d/glitch.conf`
-   containing `[Unit]` followed by `ConditionKernelCommandLine=!cmp_glitch_bench`, and run `systemctl daemon-reload`.
+   ids=10de:20c2` in modprobe.d), update the initramfs, and pick one of two kernel command-line blacklist modes on
+   that boot entry:
+   - **Strict:** `module_blacklist=nvidia,nvidia_uvm,nvidia_modeset,nvidia_drm,nouveau`. Safest while a card is held
+     because the kernel refuses `modprobe`, `modprobe --ignore-install`, and `insmod` with `Operation not permitted`
+     until reboot. Media and memory tests (`--temp-driver` or manual driver load) need a separate boot into a flexible
+     or normal NVIDIA boot entry.
+   - **Flexible:** `modprobe.blacklist=nvidia,nvidia_uvm,nvidia_modeset,nvidia_drm,nouveau`. Allows guarded
+     `--temp-driver` media and memory tests to load the driver on the same boot without rebooting. This is softer
+     because `nvidia-smi`, `nvidia-persistenced`, the container toolkit, or a desktop/remote-desktop session can still
+     load `nvidia.ko` on demand, so gate those services off that entry with `ConditionKernelCommandLine` and **never**
+     run `nvidia-smi` while a card is held.
+
+   Both modes still require a full cold power cycle after any driver test before a cold read or hunt. A driver build
+   that applies fuse overrides at probe time can write to a card whose DSOV reads 0. One member's driver stayed loaded
+   because a remote-desktop server held the GPU. If NVIDIA Container Toolkit, `nvidia-persistenced`, or a desktop
+   service is installed, add a marker word (for example `cmp_glitch_bench`, matching your configured `glitch_cmdline`
+   value) to the glitch GRUB entry's kernel command line, create drop-ins such as
+   `/etc/systemd/system/nvidia-cdi-refresh.service.d/glitch.conf` containing `[Unit]` followed by
+   `ConditionKernelCommandLine=!cmp_glitch_bench`, and run `systemctl daemon-reload`.
 3. **Boot with `iomem=relaxed` and `pci=noaer`.** `iomem=relaxed` relaxes `CONFIG_IO_STRICT_DEVMEM` so the BAR0
    `mmap` succeeds, and `pci=noaer` keeps AER recovery from bus-resetting the slot while the Pico resets the card many
    times. On AMD EPYC server boards where ACS Source Validation (`ACSCtl: SrcValid+`) turns shutdown after a Pico

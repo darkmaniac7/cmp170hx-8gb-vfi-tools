@@ -84,7 +84,7 @@ def build_run_parser() -> argparse.ArgumentParser:
     ap.add_argument("--bdf", default="", help="target GPU PCI BDF (DDDD:BB:DD.F or BB:DD.F)")
     ap.add_argument("--local", action="store_true", help="run memtest_vulkan locally on this host")
     ap.add_argument("--host", default="", help="run memtest_vulkan on a remote host (user@host)")
-    ap.add_argument("--temp-driver", action="store_true", help="on a cold-boot (DSOV=1, EN_SW=0) pci-stub bench, temporarily load nvidia/nvidia-uvm and restore on exit")
+    ap.add_argument("--temp-driver", action="store_true", help="on a cold-boot (DSOV=1, or 10 GB permanent RIR DSOV=0; EN_SW=0) pci-stub bench, temporarily load nvidia/nvidia-uvm and restore on exit")
     ap.add_argument("--driver-dir", default="", help="directory holding nvidia.ko + nvidia-uvm.ko (or 'system' for modprobe) under --temp-driver")
     ap.add_argument("--vk-dir", default="", help="directory containing libEGL_nvidia.so.0 for headless Vulkan ICD generation")
     ap.add_argument("--memtest-bin", default="", help="path to memtest_vulkan binary (verified against pinned v0.5.0 SHA-256)")

@@ -7289,7 +7289,15 @@ class UIState:
                     ",".join(self.media_test_groups), rcpt_note
                 ))
         elif res.get("driver_not_loaded"):
-            self.log("MEDIA/ECC TEST: nvidia driver not loaded on target (pci-stub); test on NVIDIA host or use guarded TEMP DRIVER.")
+            _ds = (res.get("report") or {}).get("driver_state") or {}
+            _bl = list(_ds.get("cmdline_module_blacklist") or [])
+            if _bl:
+                self.log(
+                    "MEDIA/ECC TEST BLOCKED: kernel module_blacklist= blocks %s (boot with modprobe.blacklist= or normal NVIDIA entry)."
+                    % ", ".join(_bl)
+                )
+            else:
+                self.log("MEDIA/ECC TEST: nvidia driver not loaded on target (pci-stub); test on NVIDIA host or use guarded TEMP DRIVER.")
         else:
             first_e = (res.get("errors") or ["failed"])[0]
             self.log("MEDIA/ECC TEST FAIL [%s]: %s" % (",".join(self.media_test_groups), _sanitize_single_line(first_e)[:120]))
@@ -11871,7 +11879,7 @@ def _draw_help_overlay(scr, st: UIState, col: dict[str, int]) -> None:
         "CYCLE         Stage 7 [C]: cold power cycle via cycle.sh, 45..600s (exact uppercase).",
         "ABANDON <card> Stage 7 [A]: owner-only abandon verify_required -> SUSPECT (exact uppercase).",
         "SUSPECT       Stage 7 [S]/[U]: acknowledge persisted SUSPECT / post-fault PARTIAL (exact uppercase).",
-        "TEMP DRIVER   Stage 7 [T]: cold-boot (DSOV=1) temp nvidia load + auto pci-stub restore (exact uppercase).",
+        "TEMP DRIVER   Stage 7 [T] / HBM [R]: cold-boot (DSOV=1, or 10 GB permanent RIR DSOV=0) temp nvidia load + auto restore.",
         "MEDIA OK <card> Stage 7 [K]: acknowledge functional media tests passed after rc=7/8 (exact uppercase).",
         "QUIT          [Q] while held/armed/verify-owed: exit UI (exact uppercase; running-hunt DETACH/STOP).",
     ]
@@ -12830,6 +12838,147 @@ def _run_hbm_overlay(scr, st: UIState, col: dict[str, int]) -> None:
                     mode, host_arg = "local", ""
                 else:
                     mode, host_arg = "ssh", t_clean
+                _bench_proceed = True
+                if mode == "bench" and st.cimp is not None and st.eff.get("bench_host"):
+                    _bdf_hint = str(
+                        st.card_cfg.get("bdf")
+                        or st.eff.get("bdf")
+                        or ((st.info or {}).get("bdf") if isinstance(getattr(st, "info", None), dict) else "")
+                        or ""
+                    ).strip()
+                    try:
+                        _ds = cm.probe_target_driver_state(
+                            st.cimp, st.profile, eff=st.eff, cards=st.cards, bdf=_bdf_hint
+                        )
+                    except Exception as _pe:
+                        _ds = {"ok": False, "error": str(_pe)}
+                    if isinstance(_ds, dict):
+                        _nv_bound = bool(_ds.get("nvidia_loaded")) and str(_ds.get("bound_driver") or "") == "nvidia"
+                        _bl_mods = list(_ds.get("cmdline_module_blacklist") or [])
+                        if _bl_mods and not _nv_bound:
+                            _bl_msg = str(
+                                _ds.get("cmdline_blacklist_error")
+                                or cm.format_module_blacklist_error(_bl_mods, temp_driver=True)
+                            )
+                            st.hbm_error = _bl_msg
+                            st.log("HBM MEMTEST BLOCKED: %s" % _bl_msg)
+                            _call_prompt(
+                                scr,
+                                "Press Enter or Esc to return to CiMP HBM viewer",
+                                "",
+                                title="HBM Memtest Blocked: Kernel module_blacklist=",
+                                explain=[
+                                    "Bench GPU: %s (%s) | bound=%s"
+                                    % (_ds.get("bdf") or "?", _ds.get("pci_did") or "?", _ds.get("bound_driver") or "none"),
+                                    "Kernel cmdline module_blacklist= blocks: %s" % ", ".join(_bl_mods),
+                                    "The kernel refuses modprobe, modprobe --ignore-install, and insmod with Operation not permitted until reboot.",
+                                    "Boot an entry using modprobe.blacklist= instead (for same-boot testing), or boot the normal NVIDIA driver entry.",
+                                    "Bench driver binding and taint state were left untouched.",
+                                ],
+                            )
+                            _bench_proceed = False
+                        elif not _ds.get("ok"):
+                            _err_m = str(_ds.get("error") or "bench driver probe failed")
+                            st.hbm_error = _err_m
+                            st.log("HBM MEMTEST PREFLIGHT FAILED: %s" % _err_m)
+                            _call_prompt(
+                                scr,
+                                "Press Enter or Esc to return to CiMP HBM viewer",
+                                "",
+                                title="HBM Memtest Bench Preflight Failed",
+                                explain=[
+                                    _err_m,
+                                    "Bench driver binding and taint state were left untouched.",
+                                ],
+                            )
+                            _bench_proceed = False
+                        elif not _nv_bound:
+                            _did = str(_ds.get("pci_did") or "").strip().lower()
+                            _dsov = _ds.get("dsov")
+                            _ensw = _ds.get("en_sw")
+                            _perm_rir = bool(_ds.get("dsov_permanent_rir")) and (_did in cm.RIR_UNLOCK_DIDS)
+                            _cold_ok = (_dsov == 1 and _ensw == 0) or (_dsov == 0 and _ensw == 0 and _perm_rir)
+                            _drv_src = str(_ds.get("staged_driver_dir") or "") or ("system" if _ds.get("system_nvidia_available") else "")
+                            if not _cold_ok:
+                                if _ensw not in (None, 0):
+                                    _ref_m = (
+                                        "REFUSED: bench card has live software fuse override active (DSOV=%s EN_SW=%s); cold-cycle first."
+                                        % (hex(_dsov) if isinstance(_dsov, int) else "?", hex(_ensw) if isinstance(_ensw, int) else "?")
+                                    )
+                                elif _dsov == 0 and _did not in cm.RIR_UNLOCK_DIDS:
+                                    _ref_m = (
+                                        "REFUSED: 8 GB card (%s) has DSOV=0x0 (live glitch hold or unverified state; "
+                                        "8 GB cards strictly require cold-boot DSOV=0x1 EN_SW=0x0). Cold-cycle before loading any driver."
+                                        % (_did or "?")
+                                    )
+                                elif _dsov == 0:
+                                    _ref_m = (
+                                        "REFUSED: %s has DSOV=0x0 without proven permanent RIR unlock (%s). "
+                                        "Cold-cycle before loading any driver."
+                                        % (_did or "?", _ds.get("dsov_rir_reason") or "possible live hold or unreadable BAR0")
+                                    )
+                                else:
+                                    _ref_m = (
+                                        "REFUSED: bench GPU is NOT in cold boot state (DSOV=%s EN_SW=%s; require DSOV=0x1 EN_SW=0x0)."
+                                        % (hex(_dsov) if isinstance(_dsov, int) else "?", hex(_ensw) if isinstance(_ensw, int) else "?")
+                                    )
+                                st.hbm_error = _ref_m
+                                st.log("HBM MEMTEST REFUSED: %s" % _ref_m)
+                                _call_prompt(
+                                    scr,
+                                    "Press Enter or Esc to return to CiMP HBM viewer",
+                                    "",
+                                    title="HBM Memtest Refused: Unsafe Card State",
+                                    explain=[
+                                        "Bench GPU: %s (%s) | bound=%s"
+                                        % (_ds.get("bdf") or "?", _did or "?", _ds.get("bound_driver") or "none"),
+                                        _ref_m,
+                                        "Bench driver binding and taint state were left untouched.",
+                                    ],
+                                )
+                                _bench_proceed = False
+                            elif not _drv_src:
+                                _ref_m = (
+                                    "REFUSED: no staged nvidia.ko/nvidia-uvm.ko and system nvidia/nvidia_uvm modules are unavailable (%s)."
+                                    % (_ds.get("system_nvidia_error") or "not installed")
+                                )
+                                st.hbm_error = _ref_m
+                                st.log("HBM MEMTEST REFUSED: %s" % _ref_m)
+                                _call_prompt(
+                                    scr,
+                                    "Press Enter or Esc to return to CiMP HBM viewer",
+                                    "",
+                                    title="HBM Memtest Refused: No NVIDIA Driver Available",
+                                    explain=[_ref_m],
+                                )
+                                _bench_proceed = False
+                            elif not _ds.get("nvidia_loaded"):
+                                if _perm_rir:
+                                    _state_lbl = "permanent RIR-unlocked 10 GB cold state (DSOV=0x0, EN_SW=0x0, RIR verified; not a live glitch hold)"
+                                    _prompt_lbl = "Bench 10 GB GPU is permanently RIR-unlocked (DSOV=0). Type TEMP DRIVER to test & auto-restore"
+                                else:
+                                    _state_lbl = "cold boot state verified: DSOV=0x1, EN_SW=0x0"
+                                    _prompt_lbl = "Bench GPU is on pci-stub (DSOV=1). Type TEMP DRIVER to run memtest & auto-restore pci-stub"
+                                _td_mem = _call_prompt(
+                                    scr,
+                                    _prompt_lbl,
+                                    "",
+                                    title="Guarded Temporary Driver Load for HBM Memtest",
+                                    explain=[
+                                        "Target: %s (%s) | %s | driver source: %s"
+                                        % (_ds.get("bdf") or "?", _did or "?", _state_lbl, _drv_src),
+                                        "What this does: acquires burn + Pico locks, re-checks cold/RIR state, loads nvidia + nvidia_uvm,",
+                                        "runs SHA-256-pinned memtest_vulkan v0.5.0, then UNCONDITIONALLY unloads nvidia and restores pci-stub.",
+                                        "Note: a cold power cycle is still required afterwards before any cold read or hunt.",
+                                        "Type exact TEMP DRIVER to proceed (Esc or empty Enter cancels safely).",
+                                    ],
+                                    strip=False,
+                                )
+                                if _td_mem != "TEMP DRIVER":
+                                    st.log("Temporary driver memtest cancelled; bench left untouched.")
+                                    _bench_proceed = False
+                if not _bench_proceed:
+                    continue
                 st._disable_live_temp()
                 curses.flushinp()
                 _set_bracketed_paste(False)
@@ -13507,25 +13656,44 @@ def _curses_loop(scr, st: UIState) -> int:
 
         if res.get("driver_not_loaded") and tgt_in.strip().lower() == "bench":
             ds = (res.get("report") or {}).get("driver_state") or {}
+            ds_did = str(ds.get("pci_did") or "").strip().lower()
+            bl_mods = list(ds.get("cmdline_module_blacklist") or [])
             drv_src = str(ds.get("staged_driver_dir") or "") or ("system" if ds.get("system_nvidia_available") else "")
-            if (
-                ds.get("dsov") == 1
+            perm_rir_ok = bool(
+                ds.get("dsov") == 0
                 and ds.get("en_sw") == 0
-                and str(ds.get("pci_did") or "").strip().lower() in cm.TEMP_DRIVER_DIDS
+                and ds.get("dsov_permanent_rir") is True
+                and ds_did in cm.RIR_UNLOCK_DIDS
+            )
+            cold_state_ok = (ds.get("dsov") == 1 and ds.get("en_sw") == 0) or perm_rir_ok
+            if (
+                not bl_mods
+                and cold_state_ok
+                and ds_did in cm.TEMP_DRIVER_DIDS
                 and drv_src
                 and not st._verify_owed()
                 and not st.has_active_hold()
             ):
                 _flush_modal_input()
+                if perm_rir_ok:
+                    _td_prompt = "Bench 10 GB GPU is permanently RIR-unlocked (DSOV=0). Type TEMP DRIVER to test & auto-restore"
+                    _td_title = "Guarded Temporary Driver Load (Permanent 10 GB RIR Unlock, Auto-Restore)"
+                    _td_state = "permanent RIR unlock verified on silicon: DSOV=0x0, EN_SW=0x0 (not a live glitch hold)"
+                    _td_rechk = "What this does: acquires Pico lock, re-verifies permanent RIR DSOV=0/EN_SW=0, loads nvidia + nvidia_uvm,"
+                else:
+                    _td_prompt = "Bench GPU is on pci-stub (DSOV=1). Type TEMP DRIVER to test & auto-restore pci-stub"
+                    _td_title = "Guarded Cold-Boot Temporary Driver Load (pci-stub Auto-Restore)"
+                    _td_state = "cold state verified: DSOV=0x1, EN_SW=0x0"
+                    _td_rechk = "What this does: acquires Pico lock, re-checks DSOV=1/EN_SW=0, loads nvidia + nvidia-uvm,"
                 td_ans = _call_prompt(
                     scr,
-                    "Bench GPU is on pci-stub (DSOV=1). Type TEMP DRIVER to test & auto-restore pci-stub",
+                    _td_prompt,
                     "",
-                    title="Guarded Cold-Boot Temporary Driver Load (pci-stub Auto-Restore)",
+                    title=_td_title,
                     explain=[
-                        "Target: %s (%s) | cold state verified: DSOV=0x1, EN_SW=0x0 | driver source: %s"
-                        % (ds.get("bdf") or "?", ds.get("pci_did") or "?", drv_src),
-                        "What this does: acquires Pico lock, re-checks DSOV=1/EN_SW=0, loads nvidia + nvidia-uvm,",
+                        "Target: %s (%s) | %s | driver source: %s"
+                        % (ds.get("bdf") or "?", ds.get("pci_did") or "?", _td_state, drv_src),
+                        _td_rechk,
                         "runs the %s test, then UNCONDITIONALLY unloads nvidia and rebinds pci-stub on exit." % ",".join(chosen_groups),
                         "Type exact TEMP DRIVER to proceed (Esc or empty Enter cancels safely).",
                     ],

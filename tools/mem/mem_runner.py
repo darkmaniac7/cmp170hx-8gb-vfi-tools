@@ -73,6 +73,113 @@ DEFAULT_PICO_LOCK = "/run/lock/vfi-pico.lock"
 
 RUN_SENTINEL = "__CIMP_MEM_RUN_JSON__:"
 RESTORE_SENTINEL = "__CIMP_MEM_RESTORE_JSON__:"
+RIR_UNLOCK_DIDS: tuple[str, ...] = ("0x20f1", "0x2082")
+REQUIRED_NVIDIA_MODS: tuple[str, ...] = ("nvidia", "nvidia_uvm")
+_MODPROBE_BLOCK_CMDS: frozenset[str] = frozenset({
+    "/bin/false", "/usr/bin/false", "false",
+    "/bin/true", "/usr/bin/true", "true",
+})
+
+
+def _iter_kernel_cmdline_tokens(cmdline: str) -> list[str]:
+    """Split /proc/cmdline matching Linux lib/cmdline.c next_arg() quote rules and stop at '--'."""
+    tokens: list[str] = []
+    n = len(cmdline)
+    i = 0
+    while i < n:
+        while i < n and cmdline[i].isspace():
+            i += 1
+        if i >= n:
+            break
+        in_quote = False
+        start = i
+        while i < n:
+            ch = cmdline[i]
+            if ch == '"':
+                in_quote = not in_quote
+                i += 1
+                continue
+            if not in_quote and ch.isspace():
+                break
+            i += 1
+        tok = cmdline[start:i]
+        if tok == "--":
+            break
+        tokens.append(tok)
+    return tokens
+
+
+def parse_kernel_module_blacklist(cmdline: str) -> list[str]:
+    """Parse kernel module_blacklist= from /proc/cmdline (exact names, last option wins)."""
+    active_val: str | None = None
+    for tok in _iter_kernel_cmdline_tokens(cmdline or ""):
+        if len(tok) >= 2 and tok[0] == '"' and tok[-1] == '"':
+            tok = tok[1:-1]
+        eq = tok.find("=")
+        if eq < 0:
+            continue
+        if tok[:eq].replace("-", "_") != "module_blacklist":
+            continue
+        val = tok[eq + 1:]
+        if len(val) >= 2 and val[0] == '"' and val[-1] == '"':
+            val = val[1:-1]
+        active_val = val
+    if not active_val:
+        return []
+    out: list[str] = []
+    seen: set[str] = set()
+    for part in active_val.split(","):
+        if part and part not in seen:
+            seen.add(part)
+            out.append(part)
+    return out
+
+
+def kernel_module_blacklist_blocks(
+    cmdline: str,
+    required: tuple[str, ...] = REQUIRED_NVIDIA_MODS,
+) -> list[str]:
+    """Return required kernel module names blocked by module_blacklist= (exact kernel memcmp match)."""
+    bl = set(parse_kernel_module_blacklist(cmdline))
+    return [m for m in required if m in bl]
+
+
+def read_proc_cmdline(path: str | None = None) -> str:
+    p_cmd = path or os.environ.get("CIMP_MEM_PROC_CMDLINE") or os.environ.get("CIMP_PROC_CMDLINE") or "/proc/cmdline"
+    try:
+        with open(p_cmd, encoding="utf-8", errors="replace") as fh:
+            return fh.read()
+    except OSError:
+        return ""
+
+
+def format_module_blacklist_error(blocked: list[str], *, temp_driver: bool = True) -> str:
+    mods = ", ".join(blocked) if blocked else "nvidia"
+    if temp_driver:
+        return (
+            "REFUSED: kernel command line module_blacklist= blocks %s "
+            "(the kernel refuses modprobe, modprobe --ignore-install, and insmod with Operation not permitted until reboot). "
+            "Boot an entry that uses modprobe.blacklist= instead (for same-boot testing), or boot the normal NVIDIA driver entry."
+            % mods
+        )
+    return (
+        "REFUSED: nvidia kernel module is not loaded in /proc/modules; kernel command line module_blacklist= blocks %s "
+        "(manual modprobe/insmod and --temp-driver fail with Operation not permitted until reboot). "
+        "Boot an entry that uses modprobe.blacklist= instead, or boot the normal NVIDIA driver entry."
+        % mods
+    )
+
+
+def _proc_modules_has_nvidia(path: str | None = None) -> bool | None:
+    p_mod = path or os.environ.get("CIMP_MEM_PROC_MODULES") or "/proc/modules"
+    try:
+        with open(p_mod, encoding="utf-8", errors="replace") as fh:
+            for ln in fh:
+                if ln.split(" ", 1)[0] == "nvidia":
+                    return True
+        return False
+    except OSError:
+        return None
 
 R_PASS_BANNER = re.compile(r"Standard\s+5-minute\s+test\s+PASSed!", re.I)
 R_SAFE_HOST = re.compile(r"^[A-Za-z0-9._-]+@[A-Za-z0-9._:\[\]-]+$|^[A-Za-z0-9._-]+$")
@@ -2687,6 +2794,64 @@ try:
         prev_ld = run_env.get("LD_LIBRARY_PATH", "")
         run_env["LD_LIBRARY_PATH"] = (vk_dir + ":" + prev_ld) if prev_ld else vk_dir
 
+    _proc_mods_p = os.environ.get("CIMP_MEM_PROC_MODULES", "/proc/modules")
+    _nv_loaded = None
+    try:
+        with open(_proc_mods_p, encoding="utf-8", errors="replace") as _mf:
+            _nv_loaded = any(ln.split(" ", 1)[0] == "nvidia" for ln in _mf)
+    except OSError:
+        _nv_loaded = None
+    if _nv_loaded is False:
+        _cmd_p = os.environ.get("CIMP_MEM_PROC_CMDLINE") or os.environ.get("CIMP_PROC_CMDLINE") or "/proc/cmdline"
+        _raw_cmd = ""
+        try:
+            _raw_cmd = open(_cmd_p, encoding="utf-8", errors="replace").read()
+        except OSError:
+            _raw_cmd = ""
+        _active_bl = None
+        _ci, _cn = 0, len(_raw_cmd)
+        while _ci < _cn:
+            while _ci < _cn and _raw_cmd[_ci].isspace():
+                _ci += 1
+            if _ci >= _cn:
+                break
+            _inq, _cs = False, _ci
+            while _ci < _cn:
+                _ch = _raw_cmd[_ci]
+                if _ch == '"':
+                    _inq = not _inq
+                    _ci += 1
+                    continue
+                if not _inq and _ch.isspace():
+                    break
+                _ci += 1
+            _tok = _raw_cmd[_cs:_ci]
+            if _tok == "--":
+                break
+            if len(_tok) >= 2 and _tok[0] == '"' and _tok[-1] == '"':
+                _tok = _tok[1:-1]
+            _eq = _tok.find("=")
+            if _eq >= 0 and _tok[:_eq].replace("-", "_") == "module_blacklist":
+                _val = _tok[_eq + 1:]
+                if len(_val) >= 2 and _val[0] == '"' and _val[-1] == '"':
+                    _val = _val[1:-1]
+                _active_bl = _val
+        _bl_set = set(x for x in (_active_bl or "").split(",") if x)
+        _blocked = [m for m in ("nvidia", "nvidia_uvm") if m in _bl_set]
+        if _blocked:
+            emit({
+                "ok": False,
+                "driver_not_loaded": True,
+                "cmdline_module_blacklist": _blocked,
+                "errors": [
+                    "REFUSED: nvidia kernel module is not loaded in /proc/modules; kernel command line module_blacklist= blocks %s "
+                    "(manual modprobe/insmod and --temp-driver fail with Operation not permitted until reboot). "
+                    "Boot an entry that uses modprobe.blacklist= instead, or boot the normal NVIDIA driver entry."
+                    % ", ".join(_blocked)
+                ],
+            })
+            sys.exit(1)
+
     def run_nsmi():
         if not shutil.which("nvidia-smi"):
             return ""
@@ -2813,6 +2978,7 @@ PTY_EXEC_B64="${9:-}"
 
 SYSFS_PCI="${CIMP_MEM_SYSFS_PCI:-/sys/bus/pci}"
 PROC_MODULES="${CIMP_MEM_PROC_MODULES:-/proc/modules}"
+PROC_CMDLINE="${CIMP_MEM_PROC_CMDLINE:-${CIMP_PROC_CMDLINE:-/proc/cmdline}}"
 BURN_LOCK="${VFI_BURN_LOCK:-/run/lock/vfi-burn.lock}"
 PICO_LOCK="${VFI_PICO_LOCK:-/run/lock/vfi-pico.lock}"
 
@@ -3035,6 +3201,73 @@ if [ -e "${SYSFS_PCI}/devices/${BDF}/driver_override" ]; then
   fi
 fi
 
+# 2a. Check kernel /proc/cmdline module_blacklist= BEFORE any sysfs/BAR0 mutation or taint stamp
+if [ "$ORIG_DRIVER" != "nvidia" ]; then
+  CMDLINE_OUT="$(python3 - "$PROC_CMDLINE" "$PROC_MODULES" <<'CMDPY'
+import sys
+p_cmd, p_mod = sys.argv[1], sys.argv[2]
+loaded = set()
+try:
+    for ln in open(p_mod, encoding="utf-8", errors="replace"):
+        tok = ln.split(" ", 1)[0].strip()
+        if tok:
+            loaded.add(tok)
+except OSError:
+    pass
+try:
+    raw = open(p_cmd, encoding="utf-8", errors="replace").read()
+except OSError:
+    raw = ""
+active_val = None
+n = len(raw)
+i = 0
+while i < n:
+    while i < n and raw[i].isspace():
+        i += 1
+    if i >= n:
+        break
+    in_q = False
+    st = i
+    while i < n:
+        ch = raw[i]
+        if ch == '"':
+            in_q = not in_q
+            i += 1
+            continue
+        if not in_q and ch.isspace():
+            break
+        i += 1
+    tok = raw[st:i]
+    if tok == "--":
+        break
+    if len(tok) >= 2 and tok[0] == '"' and tok[-1] == '"':
+        tok = tok[1:-1]
+    eq = tok.find("=")
+    if eq < 0 or tok[:eq].replace("-", "_") != "module_blacklist":
+        continue
+    val = tok[eq + 1:]
+    if len(val) >= 2 and val[0] == '"' and val[-1] == '"':
+        val = val[1:-1]
+    active_val = val
+bl = set(x for x in (active_val or "").split(",") if x)
+blocked = [m for m in ("nvidia", "nvidia_uvm") if m in bl and m not in loaded]
+if blocked:
+    print(
+        "REFUSED: kernel command line module_blacklist= blocks %s "
+        "(the kernel refuses modprobe, modprobe --ignore-install, and insmod with Operation not permitted until reboot). "
+        "Boot an entry that uses modprobe.blacklist= instead (for same-boot testing), or boot the normal NVIDIA driver entry."
+        % ", ".join(blocked)
+    )
+    sys.exit(1)
+print("CMDLINE_OK")
+CMDPY
+)"
+  if [ "$CMDLINE_OUT" != "CMDLINE_OK" ]; then
+    emit_err "${CMDLINE_OUT:-REFUSED: kernel cmdline module_blacklist= preflight failed}"
+    exit 1
+  fi
+fi
+
 ORIG_DID="$(cat "${SYSFS_PCI}/devices/${BDF}/device" 2>/dev/null | tr '[:upper:]' '[:lower:]')"
 # Wake PCI runtime PM and enable MMIO/BusMaster if a previous driver unload auto-suspended the unbound GPU
 if [ -w "${SYSFS_PCI}/devices/${BDF}/power/control" ]; then
@@ -3061,19 +3294,109 @@ if ven != "0x10de" or did not in ("0x20c2", "0x20b5", "0x20f1", "0x20f5", "0x208
     print("REFUSED: unsupported PCI device %s:%s at %s" % (ven, did, bdf))
     sys.exit(1)
 res0 = os.path.join(sysfs_pci, "devices", bdf, "resource0")
-fd = os.open(res0, os.O_RDONLY)
 try:
-    mm = mmap.mmap(fd, 0x1000000, mmap.MAP_SHARED, mmap.PROT_READ)
+    fd = os.open(res0, os.O_RDONLY)
     try:
-        dsov = struct.unpack_from("<I", mm, 0x820084)[0]
-        en_sw = struct.unpack_from("<I", mm, 0x820040)[0]
+        mm = mmap.mmap(fd, 0x1000000, mmap.MAP_SHARED, mmap.PROT_READ)
+        try:
+            if mm.size() < 0x820100:
+                print("REFUSED: BAR0 mapping too short (%d bytes)" % mm.size())
+                sys.exit(1)
+            dsov = struct.unpack_from("<I", mm, 0x820084)[0]
+            en_sw = struct.unpack_from("<I", mm, 0x820040)[0]
+        finally:
+            mm.close()
     finally:
-        mm.close()
-finally:
-    os.close(fd)
-if dsov != 1 or en_sw != 0:
-    print("REFUSED: card NOT in cold boot state (DSOV=0x%x EN_SW=0x%x; require DSOV=0x1 EN_SW=0x0)" % (dsov, en_sw))
+        os.close(fd)
+except (OSError, ValueError) as e:
+    print("REFUSED: BAR0 unreadable (%s)" % e)
     sys.exit(1)
+pre_tag = "PRE_OK"
+if en_sw != 0:
+    print("REFUSED: card has live software fuse override active (DSOV=0x%x EN_SW=0x%x; require EN_SW=0x0); cold-cycle first" % (dsov, en_sw))
+    sys.exit(1)
+if dsov != 1:
+    if dsov != 0:
+        print("REFUSED: card NOT in cold boot state (DSOV=0x%x EN_SW=0x%x; require DSOV=0x1 EN_SW=0x0)" % (dsov, en_sw))
+        sys.exit(1)
+    if did not in ("0x20f1", "0x2082"):
+        print("REFUSED: 8 GB card (%s) is NOT in cold boot state (DSOV=0x0 EN_SW=0x0; live glitch hold or unverified state, 8 GB cards strictly require DSOV=0x1 EN_SW=0x0); cold-cycle first" % did)
+        sys.exit(1)
+    want_did = int(did, 16)
+    try:
+        fd_rw = os.open(res0, os.O_RDWR)
+        try:
+            mm = mmap.mmap(fd_rw, 0x1000000, mmap.MAP_SHARED, mmap.PROT_READ | mmap.PROT_WRITE)
+            try:
+                if mm.size() < 0x820600:
+                    print("REFUSED: BAR0 mapping too short for permanent RIR verification (%d bytes)" % mm.size())
+                    sys.exit(1)
+                crc_v = struct.unpack_from("<I", mm, 0x820070)[0]
+                dbg_v = struct.unpack_from("<I", mm, 0x820060)[0]
+                fc_v = struct.unpack_from("<I", mm, 0x820000)[0]
+                devida_v = struct.unpack_from("<I", mm, 0x8204D8)[0] & 0xFFFF
+                devidb_v = struct.unpack_from("<I", mm, 0x82056C)[0] & 0xFFFF
+                if crc_v != 0x55:
+                    print("REFUSED: %s DSOV=0x0 cannot verify permanent RIR unlock (CRC_STATUS=0x%02x != 0x55; fuse engine not clean)" % (did, crc_v))
+                    sys.exit(1)
+                if dbg_v != 0:
+                    print("REFUSED: %s DSOV=0x0 cannot verify permanent RIR unlock (DEBUGCTRL=0x%08x != 0)" % (did, dbg_v))
+                    sys.exit(1)
+                if fc_v == 0xFFFFFFFF or ((fc_v >> 16) & 31) != 4 or (fc_v & 3) != 0:
+                    print("REFUSED: %s DSOV=0x0 cannot verify permanent RIR unlock (FUSECTRL=0x%08x not idle)" % (did, fc_v))
+                    sys.exit(1)
+                if devida_v != want_did and devidb_v != want_did:
+                    print("REFUSED: %s DSOV=0x0 BAR0 device ID mismatch (DEVIDA=0x%04x DEVIDB=0x%04x)" % (did, devida_v, devidb_v))
+                    sys.exit(1)
+                orig_addr = struct.unpack_from("<I", mm, 0x820004)[0]
+                try:
+                    def _read_row(row_idx):
+                        struct.pack_into("<I", mm, 0x820004, row_idx)
+                        c = struct.unpack_from("<I", mm, 0x820000)[0]
+                        struct.pack_into("<I", mm, 0x820000, (c & ~3) | 1)
+                        st_v = 0
+                        for _ in range(200):
+                            st_v = struct.unpack_from("<I", mm, 0x820000)[0]
+                            if ((st_v >> 16) & 31) == 4 and (st_v & 3) == 0:
+                                return True, struct.unpack_from("<I", mm, 0x820008)[0] & 0xFFFFFFFF
+                            time.sleep(0.001)
+                        return False, st_v
+                    ok0a, r0a = _read_row(0)
+                    ok1a, r1a = _read_row(1) if ok0a else (False, 0)
+                    ok0b, r0b = _read_row(0) if ok1a else (False, 0)
+                    ok1b, r1b = _read_row(1) if ok0b else (False, 0)
+                finally:
+                    try:
+                        struct.pack_into("<I", mm, 0x820004, orig_addr)
+                    except Exception:
+                        pass
+                dbg_post = struct.unpack_from("<I", mm, 0x820060)[0]
+                dsov_post = struct.unpack_from("<I", mm, 0x820084)[0]
+                en_sw_post = struct.unpack_from("<I", mm, 0x820040)[0]
+                crc_post = struct.unpack_from("<I", mm, 0x820070)[0]
+                if dbg_post != 0 or dsov_post != 0 or en_sw_post != 0 or crc_post != 0x55:
+                    print("REFUSED: %s BAR0 gate registers changed during permanent RIR check (DBG=0x%x DSOV=0x%x EN_SW=0x%x CRC=0x%x)" % (did, dbg_post, dsov_post, en_sw_post, crc_post))
+                    sys.exit(1)
+                if not (ok0a and ok1a and ok0b and ok1b):
+                    print("REFUSED: %s fuse row 0/1 readback timed out during permanent RIR check" % did)
+                    sys.exit(1)
+                if r0a != r0b or r1a != r1b:
+                    print("REFUSED: %s unstable fuse row 0/1 readback during permanent RIR check" % did)
+                    sys.exit(1)
+                if r0a in (0, 0xFFFFFFFF) or r1a in (0, 0xFFFFFFFF):
+                    print("REFUSED: %s unreadable or poisoned fuse row 0/1 (0x%08x, 0x%08x)" % (did, r0a, r1a))
+                    sys.exit(1)
+                if (r0a & (1 << 5)) != 0 or (r1a & (1 << 5)) != 0:
+                    print("REFUSED: %s has DSOV=0x0 without permanent RIR unlock (row0=0x%08x row1=0x%08x bit 5 still set; possible live glitch hold or unpatched die); cold-cycle first" % (did, r0a, r1a))
+                    sys.exit(1)
+                pre_tag = "PRE_OK_RIR"
+            finally:
+                mm.close()
+        finally:
+            os.close(fd_rw)
+    except (OSError, ValueError) as e:
+        print("REFUSED: %s BAR0 permanent RIR verification unreadable (%s)" % (did, e))
+        sys.exit(1)
 if exp_die:
     fd_rw = os.open(res0, os.O_RDWR)
     try:
@@ -3112,10 +3435,10 @@ if exp_die:
     if live_die != exp_die.strip().lower():
         print("REFUSED: live die_id_sha256 %s != snapshot %s" % (live_die, exp_die.strip().lower()))
         sys.exit(1)
-print("PRE_OK")
+print(pre_tag)
 PREPY
 )"
-if [ "$PRE_OUT" != "PRE_OK" ]; then
+if [ "$PRE_OUT" != "PRE_OK" ] && [ "$PRE_OUT" != "PRE_OK_RIR" ]; then
   emit_err "${PRE_OUT:-REFUSED: BAR0 cold-boot/die-ID gate failed}"
   exit 1
 fi
@@ -3183,6 +3506,72 @@ if dmesg > "$DMESG_PRE" 2>/dev/null; then
   DMESG_PRE_OK=1
 fi
 
+# 4b. Verify driver modules exist and detect /bin/false or /bin/true install overrides BEFORE mutating sysfs or tainting
+NV_IGNORE_INSTALL=0
+UVM_IGNORE_INSTALL=0
+MODESET_IGNORE_INSTALL=0
+DRM_IGNORE_INSTALL=0
+if [ "$ORIG_DRIVER" != "nvidia" ]; then
+  if [ "$DRV_DIR" = "system" ]; then
+    MOD_CHK_OUT="$(python3 - <<'MODPY'
+import subprocess, sys
+block_cmds = {"/bin/false", "/usr/bin/false", "false", "/bin/true", "/usr/bin/true", "true"}
+def check_one(mod, required):
+    try:
+        p = subprocess.run(["modprobe", "--show-depends", mod], capture_output=True, text=True, timeout=5)
+    except (OSError, subprocess.SubprocessError) as e:
+        if required:
+            print("REFUSED: modprobe --show-depends %s failed (%s)" % (mod, e))
+            sys.exit(1)
+        return "0"
+    if p.returncode != 0:
+        if required:
+            print("REFUSED: system %s kernel module not installed" % mod)
+            sys.exit(1)
+        return "0"
+    lines = [ln.strip() for ln in (p.stdout or "").splitlines() if ln.strip()]
+    if lines and lines[-1].startswith("install "):
+        cmd_s = lines[-1][len("install "):].strip()
+        if cmd_s in block_cmds:
+            try:
+                p2 = subprocess.run(["modprobe", "--ignore-install", "--show-depends", mod], capture_output=True, text=True, timeout=5)
+            except (OSError, subprocess.SubprocessError) as e:
+                if required:
+                    print("REFUSED: modprobe --ignore-install --show-depends %s failed (%s)" % (mod, e))
+                    sys.exit(1)
+                return "0"
+            lines2 = [ln.strip() for ln in (p2.stdout or "").splitlines() if ln.strip()]
+            if p2.returncode != 0 or (lines2 and lines2[-1].startswith("install ")):
+                if required:
+                    print("REFUSED: system %s kernel module not installed (install %s override present)" % (mod, cmd_s))
+                    sys.exit(1)
+                return "0"
+            return "1"
+    return "0"
+f_nv = check_one("nvidia", True)
+f_uvm = check_one("nvidia_uvm", True)
+f_ms = check_one("nvidia_modeset", False)
+f_drm = check_one("nvidia_drm", False)
+print("MOD_OK %s %s %s %s" % (f_nv, f_uvm, f_ms, f_drm))
+MODPY
+)"
+    if [[ "$MOD_CHK_OUT" != MOD_OK\ * ]]; then
+      emit_err "${MOD_CHK_OUT:-REFUSED: system driver preflight failed}"
+      exit 1
+    fi
+    read -r _ _nv_ign _uvm_ign _ms_ign _drm_ign <<< "$MOD_CHK_OUT"
+    NV_IGNORE_INSTALL="${_nv_ign:-0}"
+    UVM_IGNORE_INSTALL="${_uvm_ign:-0}"
+    MODESET_IGNORE_INSTALL="${_ms_ign:-0}"
+    DRM_IGNORE_INSTALL="${_drm_ign:-0}"
+  else
+    if [ ! -f "${DRV_DIR}/nvidia.ko" ] || [ ! -f "${DRV_DIR}/nvidia-uvm.ko" ]; then
+      emit_err "REFUSED: nvidia.ko / nvidia-uvm.ko missing in ${DRV_DIR}"
+      exit 1
+    fi
+  fi
+fi
+
 # 5. Load temporary NVIDIA driver modules if not already bound
 IN_CRITICAL=1
 if [ "$ORIG_DRIVER" != "nvidia" ]; then
@@ -3198,10 +3587,26 @@ if [ "$ORIG_DRIVER" != "nvidia" ]; then
   modprobe ecc 2>/dev/null || true
   if [ "$DRV_DIR" = "system" ]; then
     LOADED_MODS+=("nvidia" "nvidia_modeset" "nvidia_drm" "nvidia_uvm")
-    modprobe nvidia || { IN_CRITICAL=0; emit_err "modprobe nvidia failed"; exit 1; }
-    modprobe nvidia_modeset 2>/dev/null || true
-    modprobe nvidia_drm 2>/dev/null || true
-    modprobe nvidia_uvm || { IN_CRITICAL=0; emit_err "modprobe nvidia_uvm failed"; exit 1; }
+    if [ "$NV_IGNORE_INSTALL" = "1" ]; then
+      modprobe --ignore-install nvidia || { IN_CRITICAL=0; emit_err "modprobe --ignore-install nvidia failed"; exit 1; }
+    else
+      modprobe nvidia || { IN_CRITICAL=0; emit_err "modprobe nvidia failed"; exit 1; }
+    fi
+    if [ "$MODESET_IGNORE_INSTALL" = "1" ]; then
+      modprobe --ignore-install nvidia_modeset 2>/dev/null || true
+    else
+      modprobe nvidia_modeset 2>/dev/null || true
+    fi
+    if [ "$DRM_IGNORE_INSTALL" = "1" ]; then
+      modprobe --ignore-install nvidia_drm 2>/dev/null || true
+    else
+      modprobe nvidia_drm 2>/dev/null || true
+    fi
+    if [ "$UVM_IGNORE_INSTALL" = "1" ]; then
+      modprobe --ignore-install nvidia_uvm || { IN_CRITICAL=0; emit_err "modprobe --ignore-install nvidia_uvm failed"; exit 1; }
+    else
+      modprobe nvidia_uvm || { IN_CRITICAL=0; emit_err "modprobe nvidia_uvm failed"; exit 1; }
+    fi
   else
     LOADED_MODS+=("nvidia")
     if [ "$ORIG_DID" = "0x20c2" ]; then
@@ -3837,6 +4242,10 @@ def run_mem_e2e(
                 icd_tmp = tempfile.mkdtemp(prefix="cimp-vk-icd-")
                 icd_info = build_headless_vulkan_env(detected_vk, icd_tmp, base_env=run_env)
                 run_env = icd_info["env"]
+            if _proc_modules_has_nvidia() is False:
+                _loc_bl = kernel_module_blacklist_blocks(read_proc_cmdline())
+                if _loc_bl:
+                    raise RuntimeError(format_module_blacklist_error(_loc_bl, temp_driver=False))
             nsmi_pre = _run_local_nvidia_smi(clean_bdf)
             dmesg_pre_raw = _run_local_dmesg()
             dmesg_pre_ok = True if dmesg_pre_raw != "" else _probe_dmesg_readable()

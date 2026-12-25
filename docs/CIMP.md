@@ -787,7 +787,10 @@ Agents may run `./cimp burnstate show`, but must **never** run, script, or sugge
    - Across all live execution modes (`--local`, `--host`, and `--temp-driver`), acquires canonical
      `/run/lock/vfi-burn.lock` then `/run/lock/vfi-pico.lock` (`O_NOFOLLOW | O_CLOEXEC`, `0600`) and verifies the
      pinned `memtest_vulkan` binary SHA-256 and exact byte size before starting the worker (unless `--allow-unpinned`).
-   - Under `--temp-driver`, additionally enforces cold-boot `DSOV == 1` and `EN_SW == 0`, checks the live canonical
+   - Under `--temp-driver`, additionally enforces cold-boot `DSOV == 1` and `EN_SW == 0` (or, on 10 GB `0x20F1`/`0x2082`
+    cards only, permanent RIR-unlocked `DSOV == 0` proven on silicon via rows 0 and 1 bit 5 with `EN_SW == 0` and an
+    idle fuse engine; 8 GB dies keep `DSOV == 1` strict), checks kernel `/proc/cmdline` `module_blacklist=` before any
+    sysfs or taint change, checks the live canonical
      16-hex die-ID against `--snapshot`, refuses pre-loaded `nvidia` without `--allow-loaded-nvidia`, and fails
      closed (`ok=false`, non-zero exit, preserved `0600` `.failed-restore-evidence.json`, no verified receipt) if
      driver restoration fails or is missing.
