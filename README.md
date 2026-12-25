@@ -9,6 +9,9 @@ Unified end-to-end toolkit for unlocking NVIDIA CMP 170HX **8 GB** (`10de:20c2`,
 ## Start Here: Guides & Illustrated Walkthrough
 
 - **[Live Demo Playbook & Troubleshooting Card (`docs/DEMO_PLAYBOOK.md`)](docs/DEMO_PLAYBOOK.md)** - one-page presenter script (`cimp.cmd` on Windows/WSL, `./cimp demo`, `./cimp setup`) plus a quick-reference recovery card for hAP LAN, VPN routes, WoL, Pico, and no-hold runs.
+- **[CiMP on Windows from Scratch (`docs/WINDOWS.md`)](docs/WINDOWS.md)** - numbered WSL2 + Ubuntu setup, mirrored networking, required packages, `./cimp setup`, desktop shortcuts, updating, and uninstalling.
+- **[Everything on One Machine (`docs/ONE_MACHINE.md`)](docs/ONE_MACHINE.md)** - running CiMP directly on the bench with its own screen: what works locally for 10 GB and 8 GB cards, and why unattended cold-cycling needs a second controller.
+- **[Copying a Bench Drive (`docs/SECOND_BENCH.md`)](docs/SECOND_BENCH.md)** - cloning a working bench drive for a second bench: identifying drives first, resetting hostname, `machine-id`, SSH host keys, MAC-bound network config, and `/opt/vfi/bench_id`, then running `./cimp setup`.
 - **[1-Page Quick Start (`docs/walkthrough/QUICKSTART.md`)](docs/walkthrough/QUICKSTART.md)** - two-track quick start for both 8 GB (`0x20C2`, Pico 2 VFI) and 10 GB (`0x2082`, software RIR, no Pico) cards.
 - **[Illustrated 10-Chapter Walkthrough (`docs/walkthrough/WALKTHROUGH.md`)](docs/walkthrough/WALKTHROUGH.md)** - visual step-by-step console guide covering setup, Green/Yellow/Red burning, resuming interrupted burns, fault handling, bench identity, CLI tools, AI-assisted hunting, and Chapter 10's unified 10 GB AIO, full native A100 conversion, and `cimp diag` qualification.
 - **[Full Hardware & Software Bench Guide (`docs/GUIDE.md`)](docs/GUIDE.md)** - complete 8 GB Pico VFI route from candidate card and needle wiring through glitching, burning, 80 GB memory, PCIe Gen4, and full native A100 conversion.

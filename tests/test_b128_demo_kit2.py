@@ -1015,6 +1015,126 @@ class TestCycleWakeRecoveryWindowsAndWolUi(unittest.TestCase):
                 bconf = (Path(cimp_mod.profile_dir("travel")) / "bench.conf").read_text(encoding="utf-8")
                 self.assertIn("WOL_BROADCAST='198.51.100.255'", bconf)
 
+    def test_t1_every_cimp_command_in_public_guides_parses_with_real_cli_parsers(self) -> None:
+        """T1: every `./cimp ...` command in WINDOWS.md, ONE_MACHINE.md, and SECOND_BENCH.md parses cleanly with real CLI parsers."""
+        import cimp_10g as c10g  # noqa: E402
+        import cimp_burn as cburn  # noqa: E402
+        import cimp_demo as cdemo  # noqa: E402
+        import cimp_diag as cdiag  # noqa: E402
+        import cimp_doctor as cdoc  # noqa: E402
+        import cimp_media as cmedia  # noqa: E402
+        import cimp_pico as cpico  # noqa: E402
+        import cimp_setup as csetup  # noqa: E402
+        import cimp_ui as cui  # noqa: E402
+        import cimp_update as cupd  # noqa: E402
+        mem_dir = str(REPO / "tools" / "mem")
+        if mem_dir not in sys.path:
+            sys.path.insert(0, mem_dir)
+        import badblk_plan as bp_mem  # noqa: E402
+        import hbm_topo as ht_mem  # noqa: E402
+        import cimp_mem as cmem  # noqa: E402
+
+        guide_rels = ("docs/WINDOWS.md", "docs/ONE_MACHINE.md", "docs/SECOND_BENCH.md")
+        top_parser = cimp_mod.build_parser()
+        parsed_count = 0
+
+        for rel in guide_rels:
+            text = (REPO / rel).read_text(encoding="utf-8")
+            # Hygiene invariants enforced by SEQ 71: no exclamation marks, no em/en dashes, no RFC 1918 private LAN IPs
+            self.assertNotIn("!", text, f"{rel} must not contain exclamation marks")
+            self.assertNotIn("\u2014", text, f"{rel} must not contain em dashes")
+            self.assertNotIn("\u2013", text, f"{rel} must not contain en dashes")
+            self.assertIsNone(
+                re.search(r"\b(192\.168\.\d+\.\d+|10\.\d+\.\d+\.\d+|172\.(1[6-9]|2\d|3[01])\.\d+\.\d+)\b", text),
+                f"{rel} must not contain private LAN IPs",
+            )
+
+            # Collect all `./cimp ...` commands from backticks and fenced bash/text/powershell code blocks
+            cmds: list[tuple[int, str]] = []
+            in_fence = False
+            for lineno, ln in enumerate(text.splitlines(), 1):
+                stripped = ln.strip()
+                if stripped.startswith("```"):
+                    in_fence = not in_fence
+                    continue
+                if in_fence:
+                    # Extract command after optional `sudo ` or `wsl.exe ... -- `
+                    m_cmd = re.search(r"(?:^|\s)(\./cimp(?:\s+[^|;&#]+)?)", stripped)
+                    if m_cmd:
+                        cmds.append((lineno, m_cmd.group(1).strip()))
+                else:
+                    for m_bt in re.finditer(r"`([^`]+)`", ln):
+                        seg = m_bt.group(1).strip()
+                        if seg.startswith("sudo ./cimp"):
+                            seg = seg[5:].strip()
+                        if seg.startswith("./cimp "):
+                            cmds.append((lineno, seg))
+
+            self.assertGreater(len(cmds), 0, f"expected ./cimp commands in {rel}")
+            for lineno, raw_cmd in cmds:
+                # Replace placeholder tokens like <profile> or <bench1-profile> with valid tokens
+                norm_cmd = re.sub(r"<[^>]+>", "demo", raw_cmd)
+                toks = shlex.split(norm_cmd)
+                self.assertEqual(toks[0], "./cimp", f"{rel}:{lineno}: {raw_cmd!r}")
+                argv = toks[1:]
+                if not argv:
+                    continue
+                if argv == ["--version"]:
+                    vbuf = io.StringIO()
+                    with contextlib.redirect_stdout(vbuf):
+                        self.assertEqual(cimp_mod.main(["--version"]), 0)
+                    self.assertIn("CiMP", vbuf.getvalue())
+                    parsed_count += 1
+                    continue
+                with self.subTest(guide=rel, line=lineno, cmd=raw_cmd):
+                    ns, rest = top_parser.parse_known_args(argv)
+                    self.assertTrue(ns.cmd, f"missing subcommand in {raw_cmd!r}")
+                    if ns.cmd in ("config", "cycle", "classify", "ladder", "test"):
+                        top_parser.parse_args(argv)
+                    elif ns.cmd == "burnstate":
+                        cimp_mod.burnstate_parser().parse_args(rest)
+                    elif ns.cmd == "setup":
+                        csetup.build_parser().parse_args(rest)
+                    elif ns.cmd == "demo":
+                        cdemo.build_parser().parse_args(rest)
+                    elif ns.cmd == "doctor":
+                        cdoc.build_parser().parse_args(rest)
+                    elif ns.cmd == "pico":
+                        cpico.build_parser().parse_args(rest)
+                    elif ns.cmd == "update":
+                        cupd._build_update_parser().parse_args(rest)
+                    elif ns.cmd == "version":
+                        cupd._build_version_parser().parse_args(rest)
+                    elif ns.cmd == "start":
+                        cui.build_parser().parse_args(rest)
+                    elif ns.cmd == "plan":
+                        cp_mod.build_parser().parse_args(rest)
+                    elif ns.cmd == "burn":
+                        cburn.build_parser().parse_args(rest)
+                    elif ns.cmd == "10g":
+                        c10g.build_parser().parse_args(rest)
+                    elif ns.cmd == "diag":
+                        cdiag.build_parser().parse_args(rest)
+                    elif ns.cmd == "media":
+                        cmedia.build_parser().parse_args(rest)
+                    elif ns.cmd == "mem":
+                        if rest and rest[0] == "run":
+                            cmem.build_run_parser().parse_args(rest[1:])
+                        elif rest and rest[0] == "topo":
+                            ht_mem.build_parser().parse_args(rest[1:])
+                        elif rest and rest[0] == "plan":
+                            bp_mem.build_parser().parse_args(rest[1:])
+                        else:
+                            bp_mem.build_parser().parse_args(rest)
+                    elif ns.cmd in ("observe", "hunt"):
+                        # Bare subcommand reference in feature table
+                        self.assertEqual(rest, [], f"unexpected args for {ns.cmd}: {rest!r}")
+                    else:
+                        self.fail(f"Unhandled subcommand {ns.cmd!r} in {rel}:{lineno} ({raw_cmd!r})")
+                    parsed_count += 1
+
+        self.assertGreaterEqual(parsed_count, 40, f"expected >= 40 parsed guide commands, got {parsed_count}")
+
 
 class TestRepoTrackedTextHygiene(unittest.TestCase):
     """P5: repo-wide privacy/hygiene check across every tracked text file (tests included)."""

@@ -1504,3 +1504,6 @@ Offline isolated `SIMULATED EXAMPLE` that walks through a synthetic CMP 170HX 8 
 - `cimp observe --open` (and `cimp.cmd observe` / `cimp.cmd demo`) opens the loopback Mission Control Observer directly in the Windows browser.
 - Shallow clones (`git clone --depth 1`) report `unknown (shallow clone)` instead of `b1`.
 - See [DEMO_PLAYBOOK.md](DEMO_PLAYBOOK.md) for the one-page live demo script and troubleshooting card (hAP LAN, VPN routes, WoL, Pico, no hold).
+- See [WINDOWS.md](WINDOWS.md) for the from-scratch Windows + WSL2 setup guide (mirrored networking, Ubuntu packages, `./cimp setup`, desktop shortcuts, updating, and uninstalling).
+- See [ONE_MACHINE.md](ONE_MACHINE.md) for running everything directly on one bench machine (10 GB local workflow, 8 GB local limits, and manual cold-cycle behavior).
+- See [SECOND_BENCH.md](SECOND_BENCH.md) for copying a bench drive safely onto a second bench (unique hostname, `machine-id`, SSH host keys, Netplan MAC/IP, and `/opt/vfi/bench_id`).

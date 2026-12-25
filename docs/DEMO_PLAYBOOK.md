@@ -25,7 +25,7 @@ One-page presenter script for demonstrating CMP 170HX voltage-glitch unlocking a
 | **3. Live Card Inspection** | `./cimp --profile <profile> start` | Stage 1 `[R]` Cold Snapshot: real 512-row fuse X-Ray showing stock CMP 170HX (`70 SM`, `8 GB` / `64 GB` masked, PCIe Gen1) and its unlocked silicon ceiling (`126-128 SM`, `80 GB`, Gen4). |
 | **4. Plan & Safety Gates** | Stage 2 -> Stage 3 `[L]` Lock | Interactive Green / Yellow / Red feature selection, `ffcheck` replay validation, row-budget calculation, and immutable SHA-256 plan locking. |
 | **5. Live Glitch Hunt** | Stage 4 `[G]` (typed `HUNT`) + `./cimp observe --open` | Adaptive trough hunter sweeping slow-edge voltages (`388 -> 381 -> 375 mV`) while Observer plots live shots, temperatures, and DSOV-0 hold progress. |
-| **6. Guarded Burn & Verify** | Stage 5 `[R]` -> Stage 6 `[B]` / `[A]` -> Stage 7 `[C]` `[V]` | Explicit human confirmation words (`BURN <n>`, `GO <row>` or `BURN ALL`), mandatory cold power-cycle verification (`boot_id` change), and Stage 7 Media/ECC + HBM verification. |
+| **6. Guarded Burn & Verify (Optional, Permanent)** | Stage 5 `[R]` -> Stage 6 `[B]` / `[A]` -> Stage 7 `[C]` `[V]` | Optional and permanent. Only run a live burn if a finished 80 GB card is already known to boot in that motherboard, because the larger BAR can stop some boards from booting. Otherwise stop at the hold and show the simulated burn in `./cimp demo --open-browser`. On a verified board: explicit human confirmation words (`BURN <n>`, `GO <row>` or `BURN ALL`), mandatory cold power-cycle verification (`boot_id` change), and Stage 7 Media/ECC + HBM verification. |
 
 ---
 
