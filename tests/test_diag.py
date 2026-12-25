@@ -3006,18 +3006,18 @@ class TestDiagSettingsSettleAndMixedVersionGuards(unittest.TestCase):
         sha_p1_plan = "a" * 64
         sha_p2_plan = "b" * 64
         sha_pre_snap = hashlib.sha256(p_pre.read_bytes()).hexdigest()
-        eff_bs = {"bench_host": "bench.local", "bench_id": "bench-r9", "bench_mac": "00:25:90:11:22:33"}
+        eff_bs = {"bench_host": "bench.local", "bench_id": "bench-r9", "bench_mac": "00:00:5e:00:53:91"}
 
         cp.mark_boot_armed(cimp_mod, prof, card_lbl, "boot-p1", plan_sha256=sha_p1_plan, snapshot_sha256=sha_pre_snap, snapshot_path=str(p_pre), cfg=eff_bs)
         cp.record_burn_outcome(cimp_mod, prof, card_lbl, "boot-p1", 0, plan_sha256=sha_p1_plan, snapshot_sha256=sha_pre_snap, snapshot_path=str(p_pre), cfg=eff_bs)
-        cp.record_cold_cycle(cimp_mod, prof, "boot-p1-cold", card_lbl, cfg=eff_bs, cycled_live_macs=["00:25:90:11:22:33"])
+        cp.record_cold_cycle(cimp_mod, prof, "boot-p1-cold", card_lbl, cfg=eff_bs, cycled_live_macs=["00:00:5e:00:53:91"])
         self.assertTrue(cp.clear_verify_required(cimp_mod, prof, card_lbl, 0, plan_sha256=sha_p1_plan, snapshot_sha256=sha_pre_snap, after_boot_id="boot-p1-cold", cfg=eff_bs, snapshot_path=str(p_pre), after_snapshot_path=str(p_p1)))
         bs_after_p1 = cp.load_burnstate(cimp_mod, prof, card_lbl, cfg=eff_bs)
         self.assertEqual(bs_after_p1.get("last_verified_burn_boot_id"), "boot-p1")
         self.assertEqual(bs_after_p1.get("last_verified_plan_sha256"), sha_p1_plan)
         lva_p1 = bs_after_p1.get("last_verified_at", "")
         self.assertTrue(bool(lva_p1))
-        cp.record_cold_cycle(cimp_mod, prof, "boot-p1-cyc2", card_lbl, cfg=eff_bs, cycled_live_macs=["00:25:90:11:22:33"])
+        cp.record_cold_cycle(cimp_mod, prof, "boot-p1-cyc2", card_lbl, cfg=eff_bs, cycled_live_macs=["00:00:5e:00:53:91"])
         bs_post_cyc = cp.load_burnstate(cimp_mod, prof, card_lbl, cfg=eff_bs)
         self.assertEqual(bs_post_cyc.get("last_verified_plan_sha256"), sha_p1_plan, "record_cold_cycle must preserve last_verified_plan_sha256!")
         self.assertEqual(bs_post_cyc.get("last_verified_burn_boot_id"), "boot-p1")
@@ -3051,7 +3051,7 @@ class TestDiagSettingsSettleAndMixedVersionGuards(unittest.TestCase):
 
         cp.mark_boot_armed(cimp_mod, prof, card_lbl, "boot-p2", plan_sha256=sha_p2_plan, snapshot_sha256=sha_pre_snap, snapshot_path=str(p_pre), cfg=eff_bs)
         cp.record_burn_outcome(cimp_mod, prof, card_lbl, "boot-p2", 0, plan_sha256=sha_p2_plan, snapshot_sha256=sha_pre_snap, snapshot_path=str(p_pre), cfg=eff_bs)
-        cp.record_cold_cycle(cimp_mod, prof, "boot-p2-cold", card_lbl, cfg=eff_bs, cycled_live_macs=["00:25:90:11:22:33"])
+        cp.record_cold_cycle(cimp_mod, prof, "boot-p2-cold", card_lbl, cfg=eff_bs, cycled_live_macs=["00:00:5e:00:53:91"])
         self.assertTrue(cp.clear_verify_required(cimp_mod, prof, card_lbl, 0, plan_sha256=sha_p2_plan, snapshot_sha256=sha_pre_snap, after_boot_id="boot-p2-cold", cfg=eff_bs, snapshot_path=str(p_pre), after_snapshot_path=str(p_p2)))
         bs_after_p2 = cp.load_burnstate(cimp_mod, prof, card_lbl, cfg=eff_bs)
         stale_p1_rec = {
@@ -3118,7 +3118,7 @@ class TestDiagSettingsSettleAndMixedVersionGuards(unittest.TestCase):
                 es.enter_context(mock.patch.object(cb, "_ensure_remote_plan_files", return_value=("/opt/vfi/plans/p.json", "/opt/vfi/plans/s.json")))
 
                 es.enter_context(mock.patch.object(cb, "mark_boot_armed", return_value="tok-9"))
-                es.enter_context(mock.patch.object(cb.cp, "enforce_bench_gate", return_value={"ok": True, "eff_live": eff_cli, "live_macs": ["00:25:90:11:22:33"], "boot_id": "boot-cli-9"}))
+                es.enter_context(mock.patch.object(cb.cp, "enforce_bench_gate", return_value={"ok": True, "eff_live": eff_cli, "live_macs": ["00:00:5e:00:53:91"], "boot_id": "boot-cli-9"}))
                 es.enter_context(mock.patch.object(cb.cp, "clear_pending_verify_on_clean_refusal", return_value=None))
                 es.enter_context(mock.patch.object(cb.cp, "record_burn_outcome", return_value={}))
                 es.enter_context(mock.patch.object(cb.sys.stdin, "isatty", return_value=True))
@@ -3494,16 +3494,16 @@ class TestDiagSettingsSettleAndMixedVersionGuards(unittest.TestCase):
         self.assertEqual(rec_n2.get("reason"), "verify_not_cleared")
         # N5: mark_boot_armed and record_cold_cycle do NOT carry legacy last_verified_rc=0 onto a new arm/cycle
         st_n2.plan_sha = "e" * 64
-        eff_n5 = {"bench_host": "bench.local", "bench_id": "bench-n5", "bench_mac": "00:25:90:77:88:99"}
+        eff_n5 = {"bench_host": "bench.local", "bench_id": "bench-n5", "bench_mac": "00:00:5e:00:53:93"}
         cp._write_burnstate_synced(cimp_mod, prof, {"armed_boot_id": "", "cycled_boot_id": "bid-leg", "last_verified_rc": 0, "last_verified_at": "2026-12-01T00:00:00Z"}, card_label="n5c", cfg=eff_n5)
-        cp.record_cold_cycle(cimp_mod, prof, "bid-n5-cyc", "n5c", cfg=eff_n5, cycled_live_macs=["00:25:90:77:88:99"])
+        cp.record_cold_cycle(cimp_mod, prof, "bid-n5-cyc", "n5c", cfg=eff_n5, cycled_live_macs=["00:00:5e:00:53:93"])
         bs_n5 = cp.load_burnstate(cimp_mod, prof, "n5c", cfg=eff_n5)
         self.assertNotIn("last_verified_rc", bs_n5)
         self.assertFalse(st_n2._is_burnstate_plan_completed(bs_n5))
 
         # 5. cimp_plan.py: mark_boot_armed preserves binding + sets last_burn_boot_id, clear writes after_boot_id,
         #    record_cold_cycle picks NEWEST last_verified_at across profile + bench-state mirrors
-        eff_pl = {"bench_host": "bench.local", "bench_id": "bench-d11", "bench_mac": "00:25:90:44:55:66"}
+        eff_pl = {"bench_host": "bench.local", "bench_id": "bench-d11", "bench_mac": "00:00:5e:00:53:92"}
         sha_pl1 = "1" * 64
         sha_pl2 = "2" * 64
         sha_sp = hashlib.sha256(p_pre.read_bytes()).hexdigest()
@@ -3511,7 +3511,7 @@ class TestDiagSettingsSettleAndMixedVersionGuards(unittest.TestCase):
         bs_arm1 = cp.load_burnstate(cimp_mod, prof, card_lbl, cfg=eff_pl)
         self.assertEqual(bs_arm1.get("last_burn_boot_id"), "boot-pl-1")
         cp.record_burn_outcome(cimp_mod, prof, card_lbl, "boot-pl-1", 0, plan_sha256=sha_pl1, snapshot_sha256=sha_sp, snapshot_path=str(p_pre), cfg=eff_pl)
-        cp.record_cold_cycle(cimp_mod, prof, "boot-pl-c1", card_lbl, cfg=eff_pl, cycled_live_macs=["00:25:90:44:55:66"])
+        cp.record_cold_cycle(cimp_mod, prof, "boot-pl-c1", card_lbl, cfg=eff_pl, cycled_live_macs=["00:00:5e:00:53:92"])
         self.assertTrue(cp.clear_verify_required(cimp_mod, prof, card_lbl, 0, plan_sha256=sha_pl1, snapshot_sha256=sha_sp, after_boot_id="boot-pl-c1", cfg=eff_pl, snapshot_path=str(p_pre), after_snapshot_path=str(p_after)))
         bs_c1 = cp.load_burnstate(cimp_mod, prof, card_lbl, cfg=eff_pl)
         self.assertEqual(bs_c1.get("last_verified_after_boot_id"), "boot-pl-c1")
@@ -3534,7 +3534,7 @@ class TestDiagSettingsSettleAndMixedVersionGuards(unittest.TestCase):
         d_new["last_verified_sync_at"] = "2099-12-18T23:59:59Z"
         d_new["last_verified_plan_sha256"] = sha_pl2
         mac_files[0].write_text(json.dumps(d_new), encoding="utf-8")
-        cp.record_cold_cycle(cimp_mod, prof, "boot-pl-c2", card_lbl, cfg=eff_pl, cycled_live_macs=["00:25:90:44:55:66"])
+        cp.record_cold_cycle(cimp_mod, prof, "boot-pl-c2", card_lbl, cfg=eff_pl, cycled_live_macs=["00:00:5e:00:53:92"])
         bs_pick = cp.load_burnstate(cimp_mod, prof, card_lbl, cfg=eff_pl)
         self.assertEqual(bs_pick.get("last_verified_plan_sha256"), sha_pl2)
         self.assertEqual(bs_pick.get("last_verified_at"), "2099-12-18T23:59:59Z")
@@ -3635,7 +3635,7 @@ class TestDiagSettingsSettleAndMixedVersionGuards(unittest.TestCase):
             es.enter_context(mock.patch.object(cb, "_resolve_bench_bdf", return_value="0000:41:00.0"))
             es.enter_context(mock.patch.object(cb, "_ensure_remote_plan_files", return_value=("/opt/vfi/plans/p.json", "/opt/vfi/plans/s.json")))
             es.enter_context(mock.patch.object(cb, "mark_boot_armed", return_value="tok-ord"))
-            es.enter_context(mock.patch.object(cb.cp, "enforce_bench_gate", return_value={"ok": True, "eff_live": eff_cli, "live_macs": ["00:25:90:44:55:66"], "boot_id": "boot-ord-9"}))
+            es.enter_context(mock.patch.object(cb.cp, "enforce_bench_gate", return_value={"ok": True, "eff_live": eff_cli, "live_macs": ["00:00:5e:00:53:92"], "boot_id": "boot-ord-9"}))
             es.enter_context(mock.patch.object(cb.cp, "get_suspect", return_value=None))
             es.enter_context(mock.patch.object(cb.cp, "get_replan_required", return_value=[]))
             es.enter_context(mock.patch.object(cb.cp, "get_verify_required", return_value=None))
@@ -3712,7 +3712,7 @@ class TestDiagSettingsSettleAndMixedVersionGuards(unittest.TestCase):
         plans_dir.mkdir(parents=True, exist_ok=True)
         cfg_file = cfg_root / "config.json"
         cfg_file.write_text("{}", encoding="utf-8")
-        mac = "00:1b:21:12:34:56"
+        mac = "00:00:5e:00:53:21"
         eff = {"bench_mac": mac, "bench_host": "bench.test", "bench_dir": "/opt/vfi", "bench_py": "/usr/bin/python3"}
 
         class _FakeCimp:
@@ -4186,7 +4186,7 @@ class TestDiagSettingsSettleAndMixedVersionGuards(unittest.TestCase):
         plans_dir.mkdir(parents=True, exist_ok=True)
         st_dir.mkdir(parents=True, exist_ok=True)
         cfg_file.write_text("{}", encoding="utf-8")
-        mac = "00:11:22:33:44:55"
+        mac = "00:00:5e:00:53:55"
         eff = {"bench_mac": mac, "bench_host": "bench.test", "bench_user": "root", "bench_dir": "/opt/vfi", "bench_py": "/opt/vfi/venv/bin/python"}
 
         class _FakeCimp:
@@ -4692,7 +4692,7 @@ class TestDiagSettingsSettleAndMixedVersionGuards(unittest.TestCase):
         plans_dir.mkdir(parents=True, exist_ok=True)
         cfg_file = cfg_root / "config.json"
         cfg_file.write_text("{}", encoding="utf-8")
-        mac = "00:25:90:14:14:14"
+        mac = "00:00:5e:00:53:14"
         eff = {"bench_mac": mac, "bench_host": "bench.mixed", "bench_id": "bench-mixed", "bench_dir": "/opt/vfi"}
 
         class _FC:
@@ -4996,7 +4996,7 @@ class TestDiagSettingsSettleAndMixedVersionGuards(unittest.TestCase):
         bs_dir.mkdir(parents=True, exist_ok=True)
         cfg_p.write_text(json.dumps({
             "version": 1, "active_profile": "default",
-            "profiles": {"default": {"bench_host": "bench.test", "bench_mac": "00:1b:21:aa:bb:15", "power": "manual", "cards": {}}},
+            "profiles": {"default": {"bench_host": "bench.test", "bench_mac": "00:00:5e:00:53:15", "power": "manual", "cards": {}}},
         }), encoding="utf-8")
 
         def _make_snap(path: Path, *, dsov: int = 1, gpc: int = 0) -> Path:
@@ -5028,7 +5028,7 @@ class TestDiagSettingsSettleAndMixedVersionGuards(unittest.TestCase):
                 st.cimp = cimp_mod
                 st.info = None
                 st.after_info = None
-                st.eff = {"bench_host": "bench.test", "bench_mac": "00:1b:21:aa:bb:15", "power": "manual"}
+                st.eff = {"bench_host": "bench.test", "bench_mac": "00:00:5e:00:53:15", "power": "manual"}
                 st.cards = {card: {"tag": card}}
                 st.after_snap_path = after_snap
                 st.last_verify_rc = 0
@@ -5046,10 +5046,10 @@ class TestDiagSettingsSettleAndMixedVersionGuards(unittest.TestCase):
                 return st
 
             # 1. A p1 + B p1 -> older-build Pass 2 + cycle (drops last_verified_at, preserves writer_stamp)
-            cp.mark_boot_armed(cimp_mod, "default", "a1", "boot-a1", reason="burn", plan_sha256=plan_a1_sha, set_verify_pending=True, live_macs=["00:1b:21:aa:bb:15"])
-            cp.record_burn_outcome(cimp_mod, "default", "a1", "boot-a1", 0, plan_sha256=plan_a1_sha, live_macs=["00:1b:21:aa:bb:15"])
-            cp.record_cold_cycle(cimp_mod, "default", "boot-a1-cold", card_label="a1", cycled_live_macs=["00:1b:21:aa:bb:15"])
-            cp.clear_verify_required(cimp_mod, "default", "a1", 0, plan_sha256=plan_a1_sha, after_boot_id="boot-a1-cold", live_macs=["00:1b:21:aa:bb:15"])
+            cp.mark_boot_armed(cimp_mod, "default", "a1", "boot-a1", reason="burn", plan_sha256=plan_a1_sha, set_verify_pending=True, live_macs=["00:00:5e:00:53:15"])
+            cp.record_burn_outcome(cimp_mod, "default", "a1", "boot-a1", 0, plan_sha256=plan_a1_sha, live_macs=["00:00:5e:00:53:15"])
+            cp.record_cold_cycle(cimp_mod, "default", "boot-a1-cold", card_label="a1", cycled_live_macs=["00:00:5e:00:53:15"])
+            cp.clear_verify_required(cimp_mod, "default", "a1", 0, plan_sha256=plan_a1_sha, after_boot_id="boot-a1-cold", live_macs=["00:00:5e:00:53:15"])
             bs_a1 = cp.load_burnstate(cimp_mod, "default", "a1")
             a1_lva = bs_a1["last_verified_by_card"]["a1"]["at"]
             cimp_ui._persist_verified_post_burn_snapshot(
@@ -5057,10 +5057,10 @@ class TestDiagSettingsSettleAndMixedVersionGuards(unittest.TestCase):
                 str(snap_a1),
             )
 
-            cp.mark_boot_armed(cimp_mod, "default", "b1", "boot-b1", reason="burn", plan_sha256=plan_b1_sha, set_verify_pending=True, live_macs=["00:1b:21:aa:bb:15"])
-            cp.record_burn_outcome(cimp_mod, "default", "b1", "boot-b1", 0, plan_sha256=plan_b1_sha, live_macs=["00:1b:21:aa:bb:15"])
-            cp.record_cold_cycle(cimp_mod, "default", "boot-b1-cold", card_label="b1", cycled_live_macs=["00:1b:21:aa:bb:15"])
-            cp.clear_verify_required(cimp_mod, "default", "b1", 0, plan_sha256=plan_b1_sha, after_boot_id="boot-b1-cold", live_macs=["00:1b:21:aa:bb:15"])
+            cp.mark_boot_armed(cimp_mod, "default", "b1", "boot-b1", reason="burn", plan_sha256=plan_b1_sha, set_verify_pending=True, live_macs=["00:00:5e:00:53:15"])
+            cp.record_burn_outcome(cimp_mod, "default", "b1", "boot-b1", 0, plan_sha256=plan_b1_sha, live_macs=["00:00:5e:00:53:15"])
+            cp.record_cold_cycle(cimp_mod, "default", "boot-b1-cold", card_label="b1", cycled_live_macs=["00:00:5e:00:53:15"])
+            cp.clear_verify_required(cimp_mod, "default", "b1", 0, plan_sha256=plan_b1_sha, after_boot_id="boot-b1-cold", live_macs=["00:00:5e:00:53:15"])
             bs_b1 = cp.load_burnstate(cimp_mod, "default", "b1")
             b1_lva = bs_b1["last_verified_by_card"]["b1"]["at"]
             cimp_ui._persist_verified_post_burn_snapshot(
@@ -5089,15 +5089,15 @@ class TestDiagSettingsSettleAndMixedVersionGuards(unittest.TestCase):
                 ),
                 "",
             )
-            cp.mark_boot_armed(cimp_mod, "default", "b1", "boot-bhunt", reason="hunt", live_macs=["00:1b:21:aa:bb:15"])
-            cp.record_cold_cycle(cimp_mod, "default", "boot-bhunt-cold", card_label="b1", cycled_live_macs=["00:1b:21:aa:bb:15"])
+            cp.mark_boot_armed(cimp_mod, "default", "b1", "boot-bhunt", reason="hunt", live_macs=["00:00:5e:00:53:15"])
+            cp.record_cold_cycle(cimp_mod, "default", "boot-bhunt-cold", card_label="b1", cycled_live_macs=["00:00:5e:00:53:15"])
             self.assertEqual(cimp_ui._select_post_burn_diag_snapshot(_make_st("a1")), "")
 
             # m8b recovery: branch runs B p2 -> _bump_iso_after strictly beats watermark -> [D B] PASSES, [D A] stays ""
-            cp.mark_boot_armed(cimp_mod, "default", "b1", "boot-b2", reason="burn", plan_sha256=plan_b2_sha, set_verify_pending=True, live_macs=["00:1b:21:aa:bb:15"])
-            cp.record_burn_outcome(cimp_mod, "default", "b1", "boot-b2", 0, plan_sha256=plan_b2_sha, live_macs=["00:1b:21:aa:bb:15"])
-            cp.record_cold_cycle(cimp_mod, "default", "boot-b2-cold", card_label="b1", cycled_live_macs=["00:1b:21:aa:bb:15"])
-            cp.clear_verify_required(cimp_mod, "default", "b1", 0, plan_sha256=plan_b2_sha, after_boot_id="boot-b2-cold", live_macs=["00:1b:21:aa:bb:15"])
+            cp.mark_boot_armed(cimp_mod, "default", "b1", "boot-b2", reason="burn", plan_sha256=plan_b2_sha, set_verify_pending=True, live_macs=["00:00:5e:00:53:15"])
+            cp.record_burn_outcome(cimp_mod, "default", "b1", "boot-b2", 0, plan_sha256=plan_b2_sha, live_macs=["00:00:5e:00:53:15"])
+            cp.record_cold_cycle(cimp_mod, "default", "boot-b2-cold", card_label="b1", cycled_live_macs=["00:00:5e:00:53:15"])
+            cp.clear_verify_required(cimp_mod, "default", "b1", 0, plan_sha256=plan_b2_sha, after_boot_id="boot-b2-cold", live_macs=["00:00:5e:00:53:15"])
             bs_b2 = cp.load_burnstate(cimp_mod, "default", "b1")
             b2_lva = bs_b2["last_verified_by_card"]["b1"]["at"]
             st_b2_p = _make_st("b1", after_snap=str(snap_b2), mem_lva=b2_lva, mem_bbid="boot-b2", mem_abid="boot-b2-cold")
@@ -5226,7 +5226,7 @@ class TestDiagSettingsSettleAndMixedVersionGuards(unittest.TestCase):
             }
             for mp in [bs_p] + list(bs_dir.glob("*.json")):
                 mp.write_text(json.dumps(c23_bs), encoding="utf-8")
-            cp.clear_verify_required(cimp_mod, "default", "c23", 0, plan_sha256=plan_a1_sha, after_boot_id="boot-c23-cold", live_macs=["00:1b:21:aa:bb:15"])
+            cp.clear_verify_required(cimp_mod, "default", "c23", 0, plan_sha256=plan_a1_sha, after_boot_id="boot-c23-cold", live_macs=["00:00:5e:00:53:15"])
             c23_after = cp.load_burnstate(cimp_mod, "default", "c23")
             self.assertEqual(c23_after["last_verified_by_card"]["c23"]["burn_boot_id"], "boot-c23-burn")
             self.assertEqual(c23_after["last_verified_by_card"]["c23"]["after_boot_id"], "boot-c23-cold")
@@ -5314,7 +5314,7 @@ class TestDiagSettingsSettleAndMixedVersionGuards(unittest.TestCase):
         bs_dir = self.root / "rebind_bs"
         cfg_root.mkdir(parents=True)
         bs_dir.mkdir(parents=True)
-        mac = "00:1b:21:cc:dd:16"
+        mac = "00:00:5e:00:53:16"
         cfg_p = cfg_root / "config.json"
         cfg_p.write_text(json.dumps({
             "profiles": {
@@ -5609,10 +5609,10 @@ class TestDiagSettingsSettleAndMixedVersionGuards(unittest.TestCase):
                 d["writer_stamp"] = cp._compute_writer_stamp(d)
                 bs_file.write_text(json.dumps(d), encoding="utf-8")
 
-            cp.record_burn_outcome(cimp_mod, prof, "a1", bid_a, 0, plan_sha256=psha_a, cfg=eff, live_macs=["00:1b:21:aa:bb:cc"])
+            cp.record_burn_outcome(cimp_mod, prof, "a1", bid_a, 0, plan_sha256=psha_a, cfg=eff, live_macs=["00:00:5e:00:53:23"])
             bs1 = json.loads(bs_file.read_text(encoding="utf-8"))
             st1 = dict(bs1["writer_stamp"])
-            cp.record_cold_cycle(cimp_mod, prof, bid_b, "a1", cfg=eff, cycled_live_macs=["00:1b:21:aa:bb:cc"])
+            cp.record_cold_cycle(cimp_mod, prof, bid_b, "a1", cfg=eff, cycled_live_macs=["00:00:5e:00:53:23"])
             bs2 = json.loads(bs_file.read_text(encoding="utf-8"))
             self.assertEqual(bs2["writer_stamp"], cp._compute_writer_stamp(bs2))
             self.assertNotEqual(bs2["writer_stamp"], st1)
@@ -5620,7 +5620,7 @@ class TestDiagSettingsSettleAndMixedVersionGuards(unittest.TestCase):
             bs_stale_in = dict(bs2)
             bs_stale_in["card"] = "a9_recomputed"
             bs_stale_in["writer_stamp"] = {"v": 1, "card": "stale_old"}
-            cp._write_burnstate_synced(cimp_mod, prof, bs_stale_in, card_label="a9_recomputed", cfg=eff, live_macs=["00:1b:21:aa:bb:cc"])
+            cp._write_burnstate_synced(cimp_mod, prof, bs_stale_in, card_label="a9_recomputed", cfg=eff, live_macs=["00:00:5e:00:53:23"])
             bs_recomp = json.loads(bs_file.read_text(encoding="utf-8"))
             self.assertEqual(bs_recomp["writer_stamp"]["card"], "a9_recomputed")
             # Restore bs2 cleanly for Step 4
@@ -5630,7 +5630,7 @@ class TestDiagSettingsSettleAndMixedVersionGuards(unittest.TestCase):
             bs_ow = json.loads(bs_file.read_text(encoding="utf-8"))
             bs_ow["legacy_unscoped_verified_at"] = "2099-01-01T00:00:00Z"
             _write_bs(bs_ow)
-            cp.clear_verify_required(cimp_mod, prof, "a1", 0, plan_sha256=psha_a, after_boot_id=bid_b, cfg=eff, live_macs=["00:1b:21:aa:bb:cc"])
+            cp.clear_verify_required(cimp_mod, prof, "a1", 0, plan_sha256=psha_a, after_boot_id=bid_b, cfg=eff, live_macs=["00:00:5e:00:53:23"])
             bs_ow_after = json.loads(bs_file.read_text(encoding="utf-8"))
             self.assertTrue(cp._ts_after(bs_ow_after["last_verified_by_card"]["a1"]["at"], "2099-01-01T00:00:00Z"))
 
@@ -5811,7 +5811,7 @@ class TestDiagSettingsSettleAndMixedVersionGuards(unittest.TestCase):
         td = self.root / "diag_extra"
         td.mkdir(parents=True)
         cfg_p = td / "config.json"
-        mac = "00:1b:21:44:55:66"
+        mac = "00:00:5e:00:53:22"
         cfg_p.write_text(json.dumps({"profiles": {"default": {"bench_host": "192.0.2.20", "bench_mac": mac, "bench_id": "bench-de-1"}}}), encoding="utf-8")
         bs_d = td / "bs"
         bs_d.mkdir()

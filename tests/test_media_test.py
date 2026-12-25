@@ -750,7 +750,7 @@ class TestTempDriverWrapperExecution(unittest.TestCase):
                 )
                 return subprocess.CompletedProcess(cmd, 0, stdout=out_txt, stderr="")
 
-            with mock.patch.object(cp, "enforce_bench_gate", return_value={"ok": True, "error": "", "live_macs": ["aa:bb:cc:dd:ee:01"]}), \
+            with mock.patch.object(cp, "enforce_bench_gate", return_value={"ok": True, "error": "", "live_macs": ["00:00:5e:00:53:01"]}), \
                  mock.patch.object(cm, "probe_target_driver_state", return_value=ds_ok), \
                  mock.patch.object(cp, "bench_locked"), \
                  mock.patch.object(cm, "_check_temp_driver_controller_gates", return_value=(True, "")), \
@@ -1147,7 +1147,7 @@ class TestStage7CursesLoopAndOwedGating(unittest.TestCase):
 
     def _seed_profile_and_owed(self, env_info: dict):
         rc_cfg = cimp.main([
-            "config", "--set", "bench_host=bench.invalid", "--set", "bench_mac=00:11:22:33:44:55",
+            "config", "--set", "bench_host=bench.invalid", "--set", "bench_mac=00:00:5e:00:53:55",
             "--set", "log_dir=%s" % env_info["log_dir"], "--set", "card.t1.bdf=0000:0c:00.0", "--yes",
         ])
         self.assertEqual(rc_cfg, 0)
@@ -1268,7 +1268,7 @@ class TestStage7CursesLoopAndOwedGating(unittest.TestCase):
             info = self._setup_card_env(Path(td))
             with mock.patch.dict(os.environ, {"XDG_CONFIG_HOME": str(info["cfg_dir"]), "HOME": td, "CIMP_PROFILE": "default"}):
                 cimp.main([
-                    "config", "--set", "bench_host=bench.invalid", "--set", "bench_mac=00:11:22:33:44:55",
+                    "config", "--set", "bench_host=bench.invalid", "--set", "bench_mac=00:00:5e:00:53:55",
                     "--set", "log_dir=%s" % info["log_dir"], "--yes",
                 ])
                 st = ui.UIState(cimp, "default", card_label="t1", snap_path=str(info["snap_p"]), start_stage=2)
@@ -2782,7 +2782,7 @@ class TestCmpFirmwareHwEccAndAutoFfmpeg(unittest.TestCase):
             "dsov": 1, "en_sw": 0, "staged_driver_dir": "/opt/a1-media-test/mods",
             "ffmpeg_path": "/usr/bin/ffmpeg",
         }
-        with mock.patch.object(cp, "enforce_bench_gate", return_value={"ok": True, "error": "", "live_macs": ["aa:bb:cc:dd:ee:ff"]}), \
+        with mock.patch.object(cp, "enforce_bench_gate", return_value={"ok": True, "error": "", "live_macs": ["00:00:5e:00:53:ff"]}), \
              mock.patch.object(cm, "probe_target_driver_state", return_value=ds_2082):
             res = cm.run_media_test(
                 fake_cimp, "default", card_label="t10g", groups=["nvdec"],

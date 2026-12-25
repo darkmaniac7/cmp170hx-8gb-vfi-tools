@@ -33,6 +33,7 @@ picks the profile. Passwords are never written to disk: use an ssh key or agent;
 CIMP_SSH_PASSWORD or an optional keyring entry at run time and hands it to sshpass.
 """
 import argparse
+import concurrent.futures
 import atexit
 import fcntl
 import getpass
@@ -44,6 +45,7 @@ import json
 import os
 import re
 import shutil
+import socket
 import stat
 import subprocess
 import sys
@@ -453,12 +455,72 @@ def mask(key, val):
     return val
 
 
+def ssh_password_file(profile):
+    p = validate_profile_name(profile)
+    return os.path.join(profile_dir(p), "ssh.pass")
+
+
+def _read_private_passfile(path):
+    """Read a single-line secret from a regular, non-symlink 0600 file owned by this user."""
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return None, ""
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+        return None, "refused (not a regular file)"
+    if hasattr(os, "geteuid") and st.st_uid != os.geteuid():
+        return None, "refused (not owned by current user)"
+    if (st.st_mode & 0o077) != 0:
+        return None, "refused (permissions %04o; must be 0600)" % stat.S_IMODE(st.st_mode)
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            line = fh.readline().rstrip("\r\n")
+    except OSError:
+        return None, "unreadable"
+    return (line if line else None), ""
+
+
+def write_ssh_password_file(profile, password):
+    """Atomically write profile SSH password into a 0600 file; never echoes the secret."""
+    if not password:
+        raise ValueError("password must be non-empty")
+    path = ssh_password_file(profile)
+    write_private(path, str(password).rstrip("\r\n") + "\n", mode=0o600)
+    return path
+
+
+def read_ssh_password_file(profile):
+    val, _err = _read_private_passfile(ssh_password_file(profile))
+    return val
+
+
+def clear_ssh_password_file(profile):
+    """Remove any stored 0600 ssh.pass file for this profile. Returns (removed_bool, path)."""
+    path = ssh_password_file(profile)
+    try:
+        os.lstat(path)
+    except FileNotFoundError:
+        return False, path
+    except OSError:
+        return False, path
+    try:
+        os.unlink(path)
+        return True, path
+    except OSError:
+        return False, path
+
+
 def password_status(profile):
     p = validate_profile_name(profile)
     if p in _SESSION_SSH_PASSWORDS:
         return "in session memory (masked)"
     if os.environ.get("CIMP_SSH_PASSWORD"):
         return "from CIMP_SSH_PASSWORD (masked)"
+    val, err = _read_private_passfile(ssh_password_file(p))
+    if val:
+        return "in 0600 file (masked)"
+    if err:
+        return "0600 file %s" % err
     kr = _keyring()
     if kr is not None:
         try:
@@ -494,6 +556,9 @@ def ssh_password(profile):
         return _SESSION_SSH_PASSWORDS[p]
     if os.environ.get("CIMP_SSH_PASSWORD"):
         return os.environ["CIMP_SSH_PASSWORD"]
+    file_pw = read_ssh_password_file(p)
+    if file_pw:
+        return file_pw
     kr = _keyring()
     if kr is not None:
         try:
@@ -853,18 +918,315 @@ def _parse_ip_neigh_for_mac(neigh_text, mac):
     return found
 
 
-def discover_bench_ip_by_mac(mac):
-    """Look up live IPv4 neighbor entries matching mac via `ip -4 neigh show` (read-only, no spoofing)."""
+_LOCAL_PRIVATE_SKIP_PREFIXES = ("lo", "loopback", "docker", "br-", "veth", "wg", "tun", "tap", "tailscale")
+
+
+def local_private_ipv4_ifaces(*, ip_addr_stdout=None):
+    """Return local private IPv4Interface objects (excluding 127.x, 169.254.x, loopback, Docker, and VPNs)."""
+    out = ip_addr_stdout
+    if out is None:
+        if _lan_sweep_disabled():
+            return []
+        if not shutil.which("ip"):
+            return []
+        try:
+            p = subprocess.run(
+                ["ip", "-4", "-o", "addr", "show", "scope", "global"],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=3,
+            )
+            if p.returncode != 0:
+                return []
+            out = p.stdout or ""
+        except (OSError, subprocess.TimeoutExpired):
+            return []
+    ifaces = []
+    for raw in str(out or "").splitlines():
+        toks = raw.split()
+        if len(toks) < 4:
+            continue
+        dev = toks[1].lower()
+        if dev == "lo" or any(dev.startswith(pfx) for pfx in _LOCAL_PRIVATE_SKIP_PREFIXES):
+            continue
+        cidr = ""
+        for idx, t in enumerate(toks):
+            if t == "inet" and idx + 1 < len(toks):
+                cidr = toks[idx + 1]
+                break
+        if "/" not in cidr:
+            continue
+        try:
+            iface = ipaddress.IPv4Interface(cidr)
+        except ValueError:
+            continue
+        ip_obj = iface.ip
+        if not ip_obj.is_private or ip_obj.is_loopback or ip_obj.is_link_local:
+            continue
+        ifaces.append(iface)
+    return ifaces
+
+
+def local_private_ipv4_broadcasts(*, ip_addr_stdout=None):
+    """Return deduplicated broadcast IPv4 strings for current local private subnets (same filter as LAN sweep)."""
+    out = []
+    for ifc in local_private_ipv4_ifaces(ip_addr_stdout=ip_addr_stdout):
+        if ifc.network.prefixlen >= 31:
+            continue
+        bcast = str(ifc.network.broadcast_address)
+        if bcast not in out:
+            out.append(bcast)
+    return out
+
+
+def resolve_wol_broadcast_targets(saved_broadcast="", *, ip_addr_stdout=None):
+    """Return deduplicated WoL broadcast targets: saved addresses + current local private subnet broadcasts + 255.255.255.255."""
+    targets = []
+
+    def _add(addr):
+        s = str(addr or "").strip()
+        if s and s not in targets:
+            targets.append(s)
+
+    for tok in re.split(r"[\s,]+", str(saved_broadcast or "").strip()):
+        _add(tok)
+    for bcast in local_private_ipv4_broadcasts(ip_addr_stdout=ip_addr_stdout):
+        _add(bcast)
+    _add("255.255.255.255")
+    return targets
+
+
+def _derive_subnet_broadcast_for_ip(ip_s, *, ip_addr_stdout=None):
+    """Derive broadcast address for ip_s using matching local interface mask if available, else /24."""
+    try:
+        ip_obj = ipaddress.IPv4Address(str(ip_s or "").strip())
+    except ValueError:
+        return ""
+    for ifc in local_private_ipv4_ifaces(ip_addr_stdout=ip_addr_stdout):
+        if ifc.network.prefixlen < 31 and ip_obj in ifc.network:
+            return str(ifc.network.broadcast_address)
+    return str(ipaddress.IPv4Network("%s/24" % ip_obj, strict=False).broadcast_address)
+
+
+def _update_stale_wol_broadcast(saved_broadcast, old_ip, new_ip, *, ip_addr_stdout=None):
+    """When a bench moves to another subnet, replace any saved broadcast pointing at the old subnet.
+
+    Returns (updated_broadcast_str, changed_bool). Leaves 255.255.255.255 and non-old-subnet entries intact.
+    """
+    raw = str(saved_broadcast or "").strip()
+    if not raw:
+        return raw, False
+    try:
+        old_obj = ipaddress.IPv4Address(str(old_ip or "").strip())
+        new_obj = ipaddress.IPv4Address(str(new_ip or "").strip())
+    except ValueError:
+        return raw, False
+    new_bcast = _derive_subnet_broadcast_for_ip(str(new_obj), ip_addr_stdout=ip_addr_stdout)
+    if not new_bcast:
+        return raw, False
+    toks = [t for t in re.split(r"[\s,]+", raw) if t]
+    if not toks:
+        return raw, False
+    out = []
+    changed = False
+    for tok in toks:
+        rep = tok
+        if tok != "255.255.255.255" and tok != new_bcast:
+            try:
+                ipaddress.IPv4Address(tok)
+                for pfx in (24, 23, 22, 21, 20, 16, 25, 26, 27, 28):
+                    old_net = ipaddress.IPv4Network("%s/%d" % (old_obj, pfx), strict=False)
+                    if str(old_net.broadcast_address) == tok and (new_obj not in old_net):
+                        rep = new_bcast
+                        changed = True
+                        break
+            except ValueError:
+                pass
+        if rep not in out:
+            out.append(rep)
+    return " ".join(out), changed
+
+
+def _local_private_ipv4_targets(max_ifaces=2):
+    """Return local /24 private IPv4 host IPs (excluding self, 127.x, 169.254.x, loopback, Docker, and VPNs)."""
+    targets = []
+    seen_nets = set()
+    for iface in local_private_ipv4_ifaces():
+        ip_obj = iface.ip
+        net24 = ipaddress.IPv4Network("%s/24" % ip_obj, strict=False)
+        net_k = str(net24)
+        if net_k in seen_nets:
+            continue
+        seen_nets.add(net_k)
+        for host_ip in net24.hosts():
+            if host_ip != ip_obj:
+                targets.append(str(host_ip))
+        if len(seen_nets) >= max_ifaces:
+            break
+    return targets
+
+
+_LAST_LAN_SWEEP_T = 0.0
+_LAST_LAN_SWEEP_IPS = set()
+_WSL_NAT_NET = ipaddress.IPv4Network("172.16.0.0/12")
+
+
+def _lan_sweep_disabled():
+    """Return True when LAN sweeps must be skipped (explicit opt-out or active test harness)."""
+    if os.environ.get("CIMP_DISABLE_LAN_SWEEP") == "1":
+        return True
+    if os.environ.get("CIMP_ALLOW_LAN_SWEEP_IN_TESTS") == "1":
+        return False
+    return any(m in sys.modules for m in ("_hw_guard", "_cimp_hw_guard", "pytest"))
+
+
+def _running_under_wsl():
+    """Return True when executing inside Windows Subsystem for Linux (read-only)."""
+    if os.environ.get("WSL_DISTRO_NAME") or os.environ.get("WSL_INTEROP"):
+        return True
+    for pth in ("/proc/sys/kernel/osrelease", "/proc/version"):
+        try:
+            if "microsoft" in open(pth, encoding="utf-8", errors="ignore").read().lower():
+                return True
+        except OSError:
+            pass
+    return False
+
+
+def detect_wsl_nat_mode(bench_host="", *, is_wsl_override=None, ip_addr_stdout=None):
+    """Detect WSL2 default NAT networking where LAN MAC addresses are invisible (read-only; never edits .wslconfig).
+
+    Returns (is_wsl_nat_bool, advice_text).
+    """
+    if is_wsl_override is None and ip_addr_stdout is None and _lan_sweep_disabled():
+        return False, ""
+    is_wsl = _running_under_wsl() if is_wsl_override is None else bool(is_wsl_override)
+    if not is_wsl:
+        return False, ""
+    out = ip_addr_stdout
+    if out is None:
+        if not shutil.which("ip"):
+            return False, ""
+        try:
+            p = subprocess.run(
+                ["ip", "-4", "-o", "addr", "show", "scope", "global"],
+                capture_output=True,
+                text=True,
+                timeout=3,
+            )
+            if p.returncode != 0:
+                return False, ""
+            out = p.stdout or ""
+        except (OSError, subprocess.TimeoutExpired):
+            return False, ""
+    skip_prefixes = ("lo", "loopback", "docker", "br-", "veth", "wg", "tun", "tap", "tailscale", "cni", "flannel", "podman", "virbr")
+    ifaces = []
+    for raw in str(out or "").splitlines():
+        toks = raw.split()
+        if len(toks) < 4:
+            continue
+        dev = toks[1].lower()
+        if dev == "lo" or any(dev.startswith(pfx) for pfx in skip_prefixes):
+            continue
+        cidr = ""
+        for idx, t in enumerate(toks):
+            if t == "inet" and idx + 1 < len(toks):
+                cidr = toks[idx + 1]
+                break
+        if "/" not in cidr:
+            continue
+        try:
+            iface = ipaddress.IPv4Interface(cidr)
+        except ValueError:
+            continue
+        if iface.ip.is_loopback or iface.ip.is_link_local:
+            continue
+        ifaces.append((toks[1], iface))
+    if not ifaces:
+        return False, ""
+    if not all(ifc.ip in _WSL_NAT_NET for _dev, ifc in ifaces):
+        return False, ""
+    bhost = str(bench_host or "").strip()
+    if bhost:
+        try:
+            bip = ipaddress.IPv4Address(bhost)
+            if any(bip in ifc.network for _dev, ifc in ifaces):
+                return False, ""
+        except ValueError:
+            pass
+    iface_desc = ", ".join("%s %s" % (d, str(ifc)) for d, ifc in ifaces[:2])
+    msg = (
+        "WSL appears to be in default NAT mode (%s), which cannot see LAN MAC addresses. "
+        "Set networkingMode=mirrored in %%USERPROFILE%%\\.wslconfig, then run `wsl --shutdown` in PowerShell."
+        % iface_desc
+    )
+    return True, msg
+
+
+def sweep_local_lan_ssh_port22(connect_timeout=0.25, max_workers=64, max_ifaces=2, *, min_interval_s=15.0, force=False):
+    """Bounded parallel TCP port-22 sweep on local private /24s to populate ARP and locate live SSH hosts.
+
+    Works as a normal non-root user in Linux and WSL2 without raw sockets.
+    Rate-limited to about once every 15s during cycle wait loops (override with force=True or min_interval_s=0).
+    Returns (open_ssh_ips_set, swept_bool).
+    """
+    global _LAST_LAN_SWEEP_T, _LAST_LAN_SWEEP_IPS
+    if _lan_sweep_disabled():
+        return set(), False
+    now_m = time.monotonic()
+    if (not force) and min_interval_s > 0 and _LAST_LAN_SWEEP_T > 0.0 and (now_m - _LAST_LAN_SWEEP_T) < float(min_interval_s):
+        return set(_LAST_LAN_SWEEP_IPS), False
+    ips = _local_private_ipv4_targets(max_ifaces=max_ifaces)
+    if not ips:
+        return set(), False
+
+    def _probe_one(ip_s):
+        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        sock.settimeout(connect_timeout)
+        try:
+            if sock.connect_ex((ip_s, 22)) == 0:
+                return ip_s
+        except OSError:
+            pass
+        finally:
+            try:
+                sock.close()
+            except OSError:
+                pass
+        return ""
+
+    open_ips = set()
+    try:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=min(max_workers, max(1, len(ips)))) as ex:
+            for hit in ex.map(_probe_one, ips):
+                if hit:
+                    open_ips.add(hit)
+        _LAST_LAN_SWEEP_T = time.monotonic()
+        _LAST_LAN_SWEEP_IPS = set(open_ips)
+        return open_ips, True
+    except Exception:
+        return set(), False
+
+
+def discover_bench_ip_by_mac(mac, *, sweep=True):
+    """Look up live IPv4 neighbor entries matching mac via bounded local /24 sweep + `ip -4 neigh show`."""
     want = normalize_mac(mac)
     if not want or not shutil.which("ip"):
         return []
+    open_ips = set()
+    if sweep:
+        open_ips, _swept = sweep_local_lan_ssh_port22()
     try:
         p = subprocess.run(["ip", "-4", "neigh", "show"], capture_output=True, text=True, timeout=5)
         if p.returncode != 0:
             return []
     except (OSError, subprocess.TimeoutExpired):
         return []
-    return _parse_ip_neigh_for_mac(p.stdout, want)
+    cands = _parse_ip_neigh_for_mac(p.stdout, want)
+    if open_ips and len(cands) > 1:
+        cands.sort(key=lambda ip: (0 if ip in open_ips else 1))
+    return cands
 
 
 def verify_bench_host_key_strict(candidate_ip, expected_host_alias, eff, profile, *, verify_identity=False):
@@ -1030,6 +1392,48 @@ def verify_bench_host_key_strict(candidate_ip, expected_host_alias, eff, profile
     return False, err
 
 
+def _classify_ssh_probe_error(msg):
+    """Classify an SSH probe failure as 'host_key_mismatch', 'unreachable', or 'other'.
+
+    Only real SSH host-key or permanent NIC/bench_id mismatches return 'host_key_mismatch'.
+    Transport timeouts, connection refused, no route, and stale ARP entries return 'unreachable'.
+    """
+    low = str(msg or "").lower()
+    if not low:
+        return "other"
+    mismatch_markers = (
+        "host key verification failed",
+        "remote host identification has changed",
+        "offending",
+        "someone could be doing something nasty",
+        "host key mismatch",
+        "permanent bench_mac",
+        "permanent wol_mac",
+        "anchor bench_id",
+        "bench_id anchor missing",
+        "permanent bench identity check failed",
+    )
+    if any(m in low for m in mismatch_markers):
+        return "host_key_mismatch"
+    unreachable_markers = (
+        "ssh: connect to host",
+        "connection timed out",
+        "timed out",
+        "connection refused",
+        "no route to host",
+        "network is unreachable",
+        "host is down",
+        "connection reset",
+        "connection closed by",
+        "operation timed out",
+        "could not resolve",
+        "temporary failure in name resolution",
+    )
+    if any(m in low for m in unreachable_markers):
+        return "unreachable"
+    return "other"
+
+
 def default_host_key_alias(host, port):
     host = (host or "").strip()
     if not host:
@@ -1070,9 +1474,13 @@ def find_bench_by_mac(profile, eff, cards, update_config=False):
                 cand_pairs.append((ip, m_q))
     cands = [ip for ip, _m in cand_pairs]
     if not cands:
+        det_nf = "no live ARP/neighbor entry for MAC %s" % (", ".join(search_macs))
+        wsl_nat, wsl_nat_msg = detect_wsl_nat_mode((eff.get("bench_host") or "").strip())
+        if wsl_nat and wsl_nat_msg:
+            det_nf = "%s; %s" % (det_nf, wsl_nat_msg)
         return {
             "ok": False, "mac": primary_mac, "searched_macs": search_macs, "candidates": [],
-            "detail": "no live ARP/neighbor entry for MAC %s" % (", ".join(search_macs)),
+            "detail": det_nf, "wsl_nat": bool(wsl_nat),
         }
     cur_host = (eff.get("bench_host") or "").strip()
     alias = (eff.get("bench_host_key_alias") or default_host_key_alias(cur_host, eff.get("bench_port", 22))).strip()
@@ -1081,6 +1489,8 @@ def find_bench_by_mac(profile, eff, cards, update_config=False):
                 "detail": "bench_host or bench_host_key_alias must be set for strict host-key verification"}
     _eff_check, src_map, _cards_check = resolve(profile)
     errs = []
+    mismatch_cands = []
+    unreachable_cands = []
     for ip, matched_mac in cand_pairs:
         ok, why = verify_bench_host_key_strict(ip, alias, eff, profile, verify_identity=True)
         if ok:
@@ -1100,6 +1510,10 @@ def find_bench_by_mac(profile, eff, cards, update_config=False):
                     prof["bench_addr"] = ip
                 if not prof.get("bench_host_key_alias"):
                     prof["bench_host_key_alias"] = alias
+                old_wb = (prof.get("wol_broadcast") or "").strip()
+                new_wb, wb_changed = _update_stale_wol_broadcast(old_wb, cur_host, ip)
+                if wb_changed:
+                    prof["wol_broadcast"] = new_wb
                 data["profiles"][profile] = prof
                 data.setdefault("default_profile", profile)
                 data["version"] = VERSION
@@ -1107,13 +1521,38 @@ def find_bench_by_mac(profile, eff, cards, update_config=False):
                 eff2, _src2, cards2 = resolve(profile)
                 generate(profile, eff2, cards2)
                 updated = True
+            else:
+                old_wb = ""
+                new_wb = ""
+                wb_changed = False
             return {
                 "ok": True, "mac": matched_mac, "searched_macs": search_macs, "ip": ip, "previous": cur_host, "alias": alias,
                 "changed": (ip != cur_host), "updated": updated, "detail": why,
+                "wol_broadcast_updated": wb_changed,
+                "wol_broadcast_previous": old_wb,
+                "wol_broadcast": new_wb,
             }
+        kind = _classify_ssh_probe_error(why)
+        if kind == "host_key_mismatch":
+            mismatch_cands.append(ip)
+        elif kind == "unreachable":
+            unreachable_cands.append(ip)
         errs.append("%s (%s)" % (ip, why))
-    return {"ok": False, "mac": primary_mac, "searched_macs": search_macs, "candidates": cands,
-            "detail": "strict host-key/identity check failed for %s" % "; ".join(errs)}
+    if mismatch_cands:
+        failure_kind = "host_key_mismatch"
+    elif unreachable_cands and len(unreachable_cands) == len(errs):
+        failure_kind = "unreachable"
+    else:
+        failure_kind = "other"
+    return {
+        "ok": False,
+        "mac": primary_mac,
+        "searched_macs": search_macs,
+        "candidates": cands,
+        "mismatch_candidates": mismatch_cands,
+        "failure_kind": failure_kind,
+        "detail": "strict host-key/identity check failed for %s" % "; ".join(errs),
+    }
 
 
 def abs_log_dir(eff):
@@ -2308,6 +2747,10 @@ def cmd_config(a):
             except OSError as e:
                 print("WARNING: could not forget the recorded BMC LAN MAC in anchor-cache.json (%s)" % e)
     eff, src, cards = resolve(prof_name)
+    if need_save and eff.get("ssh_auth") != "password":
+        rm_pw, old_pf = clear_ssh_password_file(prof_name)
+        if rm_pw:
+            print("removed stale 0600 SSH password file %s (ssh_auth=%s)" % (old_pf, eff.get("ssh_auth")))
     if need_save and (eff.get("bench_host") or "").strip():
         try:
             gen_s = generate(prof_name, eff, cards)
@@ -2322,6 +2765,9 @@ def cmd_config(a):
         kr.set_password("cimp", prof_name, getpass.getpass("ssh password for %s@%s (kept in the system keyring): "
                                                            % (eff["bench_user"], eff["bench_host"])))
         print("stored in the system keyring (service cimp, profile %s)" % prof_name)
+        rm_pw, old_pf = clear_ssh_password_file(prof_name)
+        if rm_pw:
+            print("removed old 0600 SSH password file %s (system keyring entry now takes precedence)" % old_pf)
     if a.write_bench_conf:
         gen = generate(prof_name, eff, cards)
         if a.write_bench_conf != "-":
@@ -2342,6 +2788,9 @@ def cmd_config(a):
         if r["changed"]:
             print("PASS  bench moved via MAC %s: %s -> %s (%s; config updated)"
                   % (r["mac"], r["previous"], r["ip"], r["detail"]))
+            if r.get("wol_broadcast_updated"):
+                print("PASS  updated wol_broadcast: %s -> %s (bench moved to a new subnet)"
+                      % (r.get("wol_broadcast_previous") or "", r.get("wol_broadcast") or ""))
         else:
             print("PASS  bench confirmed via MAC %s at %s (%s)" % (r["mac"], r["ip"], r["detail"]))
         eff, src, cards = resolve(prof_name)
@@ -4237,6 +4686,50 @@ def _build_cycle_hold_probe_cmd(
     )
 
 
+def _cycle_manual_wait_for_boot(profile, eff, cards, env, batch, cp_mod, *,
+                                dhcp_watch_ok=False, max_wait_s=180, poll_s=5.0):
+    """Poll SSH boot_id (and optional DHCP IP shift) while the operator manually presses the power button."""
+    deadline = time.monotonic() + max(1.0, float(max_wait_s))
+    cur_h = (eff.get("bench_host") or "").strip()
+    attempt = 0
+    while True:
+        attempt += 1
+        bid = cp_mod.read_bench_boot_id(env, batch)
+        if bid:
+            return {"status": "up", "boot_id": bid}
+        if dhcp_watch_ok and attempt >= 2 and (attempt % 3) == 0:
+            r_fb = find_bench_by_mac(profile, eff, cards, update_config=False)
+            if r_fb.get("ok") and r_fb.get("changed") and r_fb.get("ip") and r_fb.get("ip") != cur_h:
+                return {
+                    "status": "moved",
+                    "dhcp_info": {
+                        "status": "moved",
+                        "ip": r_fb["ip"],
+                        "previous": r_fb.get("previous") or cur_h,
+                        "mac": r_fb.get("mac") or "",
+                        "alias": r_fb.get("alias") or "",
+                        "detail": r_fb.get("detail") or "",
+                    },
+                }
+            fkind = r_fb.get("failure_kind") or _classify_ssh_probe_error(r_fb.get("detail") or "")
+            if (not r_fb.get("ok")) and fkind == "host_key_mismatch":
+                mc = list(r_fb.get("mismatch_candidates") or r_fb.get("candidates") or ())
+                others = [ip for ip in mc if ip != cur_h] or mc
+                if others:
+                    return {
+                        "status": "host_key_mismatch",
+                        "dhcp_info": {
+                            "status": "host_key_mismatch",
+                            "candidates": others,
+                            "mac": r_fb.get("mac") or "",
+                            "detail": r_fb.get("detail") or "strict host-key verification failed",
+                        },
+                    }
+        if time.monotonic() >= deadline:
+            return {"status": "timeout"}
+        time.sleep(max(0.05, min(float(poll_s), max(0.05, deadline - time.monotonic()))))
+
+
 def cmd_cycle(a):
     """Cold power-cycle the bench via tools/runner/cycle.sh, verify boot_id changed, and record cold-cycle receipt."""
     eff, _src, cards = resolve(a.profile)
@@ -4475,16 +4968,186 @@ def cmd_cycle(a):
 
             run_env = dict(env)
             run_env["BENCH_CONF"] = gen["bench_conf"]
+            dhcp_res_path = ""
+            dhcp_watch_ok = bool(
+                not eff.get("jump_host")
+                and (eff.get("bench_mac") or eff.get("wol_mac"))
+                and not _is_null_or_special_config()
+            )
+            if dhcp_watch_ok:
+                _old_um = os.umask(0o077)
+                try:
+                    _dfd, dhcp_res_path = tempfile.mkstemp(prefix="cimp-cycle-dhcp-", suffix=".json")
+                    os.close(_dfd)
+                finally:
+                    os.umask(_old_um)
+                run_env["CIMP_DHCP_CHECK_PY"] = sys.executable
+                run_env["CIMP_DHCP_CHECK_SCRIPT"] = os.path.join(HERE, "cimp_setup.py")
+                run_env["CIMP_DHCP_CHECK_PROFILE"] = a.profile
+                run_env["CIMP_DHCP_RESULT_FILE"] = dhcp_res_path
             cycle_sh = os.path.join(TOOLS, "runner", "cycle.sh")
+            dhcp_info = None
             try:
-                p = subprocess.run(["bash", cycle_sh], env=run_env, start_new_session=True)
-                rc = p.returncode
-            except KeyboardInterrupt:
-                print("COLD CYCLE NOT CONFIRMED: interrupted (Ctrl-C); burnstate unchanged")
-                return 130
-            except (OSError, subprocess.TimeoutExpired) as e:
-                print("COLD CYCLE NOT CONFIRMED: cycle.sh failed (%s); burnstate unchanged" % e)
+                try:
+                    p = subprocess.run(["bash", cycle_sh], env=run_env, start_new_session=True)
+                    rc = p.returncode
+                except KeyboardInterrupt:
+                    print("COLD CYCLE NOT CONFIRMED: interrupted (Ctrl-C); burnstate unchanged")
+                    return 130
+                except (OSError, subprocess.TimeoutExpired) as e:
+                    print("COLD CYCLE NOT CONFIRMED: cycle.sh failed (%s); burnstate unchanged" % e)
+                    return 1
+                if dhcp_res_path and os.path.exists(dhcp_res_path) and os.path.getsize(dhcp_res_path) > 0:
+                    try:
+                        with open(dhcp_res_path, "r", encoding="utf-8") as _dfh:
+                            dhcp_info = json.load(_dfh)
+                    except (OSError, ValueError):
+                        dhcp_info = None
+            finally:
+                if dhcp_res_path:
+                    try:
+                        os.unlink(dhcp_res_path)
+                    except OSError:
+                        pass
+
+            # Fallback MAC + strict host-key lookup if cycle.sh timed out (rc=1) without a mid-wait result.
+            def _extract_real_mismatch(r_obj, cur_host):
+                if r_obj.get("ok"):
+                    return None
+                fkind = r_obj.get("failure_kind") or _classify_ssh_probe_error(r_obj.get("detail") or "")
+                if fkind != "host_key_mismatch":
+                    return None
+                mc = list(r_obj.get("mismatch_candidates") or r_obj.get("candidates") or ())
+                others = [ip for ip in mc if ip != cur_host] or mc
+                if not others:
+                    return None
+                return {
+                    "status": "host_key_mismatch",
+                    "candidates": others,
+                    "mac": r_obj.get("mac") or "",
+                    "detail": r_obj.get("detail") or "strict host-key verification failed",
+                }
+
+            if rc == 1 and dhcp_info is None and dhcp_watch_ok:
+                r_fb = find_bench_by_mac(a.profile, eff, cards, update_config=False)
+                cur_h = (eff.get("bench_host") or "").strip()
+                if r_fb.get("ok") and r_fb.get("changed") and r_fb.get("ip") and r_fb.get("ip") != cur_h:
+                    dhcp_info = {
+                        "status": "moved",
+                        "ip": r_fb["ip"],
+                        "previous": r_fb.get("previous") or cur_h,
+                        "mac": r_fb.get("mac") or "",
+                        "alias": r_fb.get("alias") or "",
+                        "detail": r_fb.get("detail") or "",
+                    }
+                    rc = 8
+                else:
+                    mm = _extract_real_mismatch(r_fb, cur_h)
+                    if mm:
+                        dhcp_info = mm
+
+            # C1 & C2: if the bench never answered (not a real host-key mismatch), show wake checks
+            # and offer to keep waiting while someone presses the bench power button so the receipt is not lost.
+            if rc == 1 and not (isinstance(dhcp_info, dict) and dhcp_info.get("status") in ("host_key_mismatch", "moved")):
+                cur_h_msg = (eff.get("bench_host") or "bench").strip()
+                print("The bench was not found after power cycle (no SSH answer from %s or local LAN sweep)." % cur_h_msg)
+                print("Wake checks:")
+                mac_hint_w = (eff.get("bench_mac") or eff.get("wol_mac") or "").strip()
+                res_tip = (" (set a router DHCP reservation for MAC %s so power cycles keep one IP)" % mac_hint_w) if mac_hint_w else " (set a router DHCP reservation so power cycles keep one IP)"
+                print("  - The bench may have received a new DHCP address%s." % res_tip)
+                print("  - Is the bench still powered off? Check the power LED and Ethernet link light.")
+                if (eff.get("power") or "").strip().lower() == "wol":
+                    print("  - For Wake-on-LAN: check BIOS ErP / Deep Sleep is OFF and Wake by PCI-E / PME is ON.")
+                wsl_nat, wsl_nat_msg = detect_wsl_nat_mode(cur_h_msg)
+                if wsl_nat and wsl_nat_msg:
+                    print("  - %s" % wsl_nat_msg)
+                print("  - Or press the bench power button manually.")
+                if sys.stdin.isatty() and sys.stdout.isatty():
+                    while rc == 1:
+                        try:
+                            ans_w = input(
+                                "Keep waiting for %s to boot (e.g. after pressing the power button)? [Y/n]: "
+                                % cur_h_msg
+                            ).strip().lower()
+                        except (EOFError, KeyboardInterrupt):
+                            print("\nCOLD CYCLE NOT CONFIRMED: interrupted; burnstate unchanged")
+                            return 130
+                        if ans_w not in ("", "y", "yes"):
+                            break
+                        print("Waiting up to 180s for %s to answer SSH (Ctrl-C to stop)..." % cur_h_msg, flush=True)
+                        try:
+                            wres = _cycle_manual_wait_for_boot(
+                                a.profile, eff, cards, env, batch, cp,
+                                dhcp_watch_ok=dhcp_watch_ok, max_wait_s=180, poll_s=5.0,
+                            )
+                        except KeyboardInterrupt:
+                            print("\nCOLD CYCLE NOT CONFIRMED: interrupted (Ctrl-C); burnstate unchanged")
+                            return 130
+                        wst = wres.get("status")
+                        if wst == "up":
+                            rc = 0
+                            break
+                        if wst == "moved":
+                            dhcp_info = wres.get("dhcp_info")
+                            rc = 8
+                            break
+                        if wst == "host_key_mismatch":
+                            dhcp_info = wres.get("dhcp_info")
+                            break
+                        print("Still no SSH answer from %s after 180s." % cur_h_msg)
+
+            if isinstance(dhcp_info, dict) and dhcp_info.get("status") == "host_key_mismatch":
+                print(
+                    "REFUSED: bench MAC %s appeared at %s during cycle, but strict SSH host-key/identity "
+                    "verification FAILED (%s). Refusing to accept a different host key silently."
+                    % (
+                        dhcp_info.get("mac") or "unknown",
+                        ",".join(dhcp_info.get("candidates") or ()),
+                        dhcp_info.get("detail") or "mismatch",
+                    )
+                )
                 return 1
+
+            if rc == 8 and isinstance(dhcp_info, dict) and dhcp_info.get("status") == "moved":
+                new_ip = str(dhcp_info.get("ip") or "").strip()
+                old_ip = str(dhcp_info.get("previous") or eff.get("bench_host") or "").strip()
+                mac_s = str(dhcp_info.get("mac") or eff.get("bench_mac") or "").strip()
+                alias_s = str(dhcp_info.get("alias") or "").strip()
+                print(
+                    "BENCH MOVED VIA DHCP: %s -> %s (verified known MAC %s + pinned SSH host key %s)"
+                    % (old_ip or "unset", new_ip, mac_s, alias_s or old_ip)
+                )
+                print("Tip: Set a DHCP reservation for MAC %s on your router so power cycles keep one IP." % mac_s)
+                want_save = bool(getattr(a, "save_moved_ip", False))
+                if not want_save and sys.stdin.isatty() and sys.stdout.isatty():
+                    try:
+                        ans = input("Save bench_host=%s to profile '%s'? [Y/n]: " % (new_ip, a.profile)).strip().lower()
+                        want_save = (ans in ("", "y", "yes"))
+                    except (EOFError, KeyboardInterrupt):
+                        want_save = False
+                if want_save:
+                    r_save = find_bench_by_mac(a.profile, eff, cards, update_config=True)
+                    if r_save.get("ok") and r_save.get("updated"):
+                        print("Saved bench_host=%s to profile '%s' and regenerated ssh_config." % (new_ip, a.profile))
+                        if r_save.get("wol_broadcast_updated"):
+                            print("Updated wol_broadcast: %s -> %s (bench moved to a new subnet)."
+                                  % (r_save.get("wol_broadcast_previous") or "", r_save.get("wol_broadcast") or ""))
+                        eff, _src, cards = resolve(a.profile)
+                        gen, env, batch = bench_env(a.profile, eff, cards)
+                        rc = 0
+                    elif r_save.get("ok") and r_save.get("ip") == new_ip and not r_save.get("changed"):
+                        eff, _src, cards = resolve(a.profile)
+                        gen, env, batch = bench_env(a.profile, eff, cards)
+                        rc = 0
+                    else:
+                        print("Could not save bench_host=%s (%s)." % (new_ip, r_save.get("detail") or "error"))
+                        return 1
+                else:
+                    print(
+                        "Profile '%s' left at %s; run `./cimp --profile %s config --find-bench` to save %s."
+                        % (a.profile, old_ip, a.profile, new_ip)
+                    )
+                    return 1
 
             after_bid = ""
             if rc == 0:
@@ -4614,6 +5277,20 @@ def cmd_10g(a, rest):
     return cimp_10g.main(rest)
 
 
+def cmd_demo(a, rest):
+    if HERE not in sys.path:
+        sys.path.insert(0, HERE)
+    import cimp_demo  # noqa: E402
+    return cimp_demo.main(rest)
+
+
+def cmd_setup(a, rest):
+    if HERE not in sys.path:
+        sys.path.insert(0, HERE)
+    import cimp_setup  # noqa: E402
+    return cimp_setup.main(sys.modules[__name__], a.profile, rest)
+
+
 # ------------------------------------------------------------------ ladder / classify
 def cmd_ladder(a):
     print("The outcome ladder, light to heavy (docs/OVERLAP_EDGE.md, docs/SWEET_SPOT.md):")
@@ -4650,6 +5327,8 @@ def build_parser():
     p.add_argument("--profile", default=None, help="profile name (default: CIMP_PROFILE, the config's default, 'default')")
     p.add_argument("-V", "--version", action="store_true", help="print CiMP version and build number and exit")
     sub = p.add_subparsers(dest="cmd", required=True)
+    sub.add_parser("setup", help="guided bench profile setup (host key check, WoL/IPMI/manual, MAC/Pico/BMC probe, config --test)", add_help=False)
+    sub.add_parser("demo", help="offline isolated SIMULATED EXAMPLE through the real TUI and Observer (no hardware or network)", add_help=False)
     sp = sub.add_parser("config", help="set up or show this machine's bench profile")
     # --profile is also accepted after `config`; SUPPRESS keeps the global --profile when this one is absent.
     sp.add_argument("--profile", dest="profile", default=argparse.SUPPRESS, help=argparse.SUPPRESS)
@@ -4683,6 +5362,7 @@ def build_parser():
     sub.add_parser("burnstate", help="inspect or manage persisted bench burnstate (cimp burnstate --help)", add_help=False)
     sp = sub.add_parser("cycle", help="cold power-cycle the bench (cycle.sh), verify boot_id changed, record cold-cycle receipt")
     sp.add_argument("--yes", action="store_true", help="skip interactive confirmation prompt")
+    sp.add_argument("--save-moved-ip", action="store_true", help="automatically save a verified DHCP-moved bench IP (matching MAC + pinned host key)")
     sub.add_parser("mem", help="HBM bad-block triage, memtest_vulkan runner (`mem run`), and stack topology (`mem topo`)", add_help=False)
     sub.add_parser("a100", help="A100 80GB/40GB rebrand preflight, bridge check, backup, VBIOS flash, InfoROM and OC payload (cimp a100 --help)", add_help=False)
     sub.add_parser("diag", help="post-unlock GA100 diagnostics: SM/BF16 health, idle leakage, AER, VRAM/PRAMIN, Blackbox (cimp diag --help)", add_help=False)
@@ -4714,8 +5394,19 @@ def main(argv=None):
             sys.path.insert(0, HERE)
         import cimp_update  # noqa: E402
         return cimp_update.main_version(argv[i + 1:])
-    if i < len(argv) and argv[i] in ("hunt", "plan", "burn", "burnstate", "mem", "a100", "diag", "10g", "media", "pico", "support-bundle", "telemetry", "version", "update", "observe", "start", "ui"):
+    if i < len(argv) and argv[i] in ("setup", "demo", "hunt", "plan", "burn", "burnstate", "mem", "a100", "diag", "10g", "media", "pico", "support-bundle", "telemetry", "version", "update", "observe", "start", "ui"):
         subcmd = argv[i]
+        if subcmd == "demo":
+            if HERE not in sys.path:
+                sys.path.insert(0, HERE)
+            import cimp_demo  # noqa: E402
+            return cimp_demo.main(argv[i + 1:])
+        if subcmd == "setup":
+            a_setup = p.parse_args(argv[:i + 1])
+            if HERE not in sys.path:
+                sys.path.insert(0, HERE)
+            import cimp_setup  # noqa: E402
+            return cimp_setup.main(sys.modules[__name__], a_setup.profile, argv[i + 1:])
         if subcmd == "observe":
             if HERE not in sys.path:
                 sys.path.insert(0, HERE)

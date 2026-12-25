@@ -585,7 +585,7 @@ class RunDriverTest(unittest.TestCase):
         plan = self.plan("slow", "--v", "375")
         for boot, rc_want, text in (
                 ((">>> GOLDILOCKS HELD (card t) v=375 td=62\nHOLD SEEN 01:02:03: held", 0), 4, "GOLDILOCKS HELD"),
-                ((">>> STALL DSOV0 HELD (card t): a goldilocks signature (DSOV 0, CRC 0x55, full mask) while GFW is stalled", 15), 4, "GOLDILOCKS HELD"),
+                ((">>> STALL DSOV0 HELD (card t): a goldilocks signature (DSOV 0, CRC 0x55, full mask) while GFW is stalled", 15), 4, "a DSOV-0 frame is held"),
                 ((">>> STALL DSOV0 HELD (card t): DSOV 0 while GFW is stalled", 15), 4, "a DSOV-0 frame is held"),
                 ((">>> PARTIAL HELD (card t); no sense or next shot", 13), 4, "a DSOV-0 frame is held"),
                 (("step 0 v=375 td=62 pw=198 vr=750 f=0: CONTROLLER OFF (0x2042, 41 mV)\nSTOP: power cycle needed", 9), 3, "controller latch"),

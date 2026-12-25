@@ -39,7 +39,7 @@ class TestH12sslBenchFixes(unittest.TestCase):
             "Set in Progress         : Set Complete\n"
             "IP Address Source       : Static Address\n"
             "IP Address              : 198.51.100.20\n"
-            "MAC Address             : 3c:ec:ef:12:34:56\n"
+            "MAC Address             : 00:00:5e:00:53:12\n"
             "Subnet Mask             : 255.255.255.0\n"
         )
         h12ssl_stderr = "Get LAN Parameter 'Gratituous ARP Intrvl' command failed: Parameter not supported\n"
@@ -48,7 +48,7 @@ class TestH12sslBenchFixes(unittest.TestCase):
             return_value=subprocess.CompletedProcess(["ipmitool"], 1, h12ssl_stdout, h12ssl_stderr),
         ):
             mac, err = cp.read_bmc_lan_mac(eff)
-        self.assertEqual(mac, "3c:ec:ef:12:34:56")
+        self.assertEqual(mac, "00:00:5e:00:53:12")
         self.assertEqual(err, "")
 
         # Real ipmitool failure (rc=1 with no MAC on stdout) MUST report rc=1
@@ -65,8 +65,8 @@ class TestH12sslBenchFixes(unittest.TestCase):
             ("zero_mac", 1, "MAC Address             : 00:00:00:00:00:00\n", ""),
             ("broadcast_mac", 1, "MAC Address             : ff:ff:ff:ff:ff:ff\n", ""),
             ("multicast_mac", 0, "MAC Address             : 01:00:5e:11:22:33\n", ""),
-            ("two_macs", 1, "MAC Address : 3c:ec:ef:12:34:56\nMAC Address : 3c:ec:ef:65:43:21\n", ""),
-            ("stderr_only", 1, "", "MAC Address             : 3c:ec:ef:12:34:56\n"),
+            ("two_macs", 1, "MAC Address : 00:00:5e:00:53:12\nMAC Address : 00:00:5e:00:53:65\n", ""),
+            ("stderr_only", 1, "", "MAC Address             : 00:00:5e:00:53:12\n"),
         ]
         for label, rc_in, out_s, err_s in bad_cases:
             with mock.patch.object(

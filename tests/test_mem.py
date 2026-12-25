@@ -415,11 +415,11 @@ class BadBlockPlanTests(unittest.TestCase):
             exp_good_uuid = os.path.join(td, "exp-good-uuid")
             rc_gu, out_gu = run_mem([
                 "plan", "--addr", "0xaccf50000", "--physical",
-                "--export-dir", exp_good_uuid, "--gpu-uuid", "GPU-af98b21d-1770-e441-5a10-364e49077606",
+                "--export-dir", exp_good_uuid, "--gpu-uuid", "GPU-12345678-1234-5678-9abc-def012345678",
             ])
             self.assertEqual(rc_gu, 0, out_gu)
-            self.assertIn("GPU-af98b21d-1770-e441-5a10-364e49077606", out_gu)
-            self.assertTrue(os.path.isfile(os.path.join(exp_good_uuid, "blacklist-ga100-uuid-af98b21d1770.c")))
+            self.assertIn("GPU-12345678-1234-5678-9abc-def012345678", out_gu)
+            self.assertTrue(os.path.isfile(os.path.join(exp_good_uuid, "blacklist-ga100-uuid-123456781234.c")))
 
     def test_export_refuses_symlinks(self):
         with tempfile.TemporaryDirectory() as td:
@@ -1003,14 +1003,14 @@ TogglCnt            1    |                 |                 |
             # UUID-only export (no BDF required!) follows card across slots/hosts
             out_uuid = os.path.join(td, "kit-uuid")
             ex = bp.export_retirement_kit(
-                rep, out_uuid, gpu_uuid="GPU-af98b21d-1770-e441-5a10-364e49077606", card_label="test-card"
+                rep, out_uuid, gpu_uuid="GPU-12345678-1234-5678-9abc-def012345678", card_label="test-card"
             )
             self.assertEqual(ex["match_mode"], "gpu_uuid")
-            self.assertEqual(ex["gpu_uuid"], "GPU-af98b21d-1770-e441-5a10-364e49077606")
+            self.assertEqual(ex["gpu_uuid"], "GPU-12345678-1234-5678-9abc-def012345678")
             self.assertIsNone(ex["bdf"])
             c_src = open(ex["files"]["c_snippet"], encoding="utf-8").read()
             self.assertIn("s_hbmTargetUuid[16]", c_src)
-            self.assertIn("0xafU, 0x98U, 0xb2U, 0x1dU, 0x17U, 0x70U, 0xe4U, 0x41U", c_src)
+            self.assertIn("0x12U, 0x34U, 0x56U, 0x78U, 0x12U, 0x34U, 0x56U, 0x78U", c_src)
             self.assertIn("gpuGetGidInfo", c_src)
             self.assertIn("portMemCmp(pGpu->gpuUuid.uuid, s_hbmTargetUuid", c_src)
             self.assertIn("NV2080_CTRL_FB_DYNAMIC_BLACKLIST_MAX_PAGES", c_src)
@@ -1021,7 +1021,7 @@ TogglCnt            1    |                 |                 |
             self.assertEqual(rep_512["granularities"]["64k"]["unique_pages"], 512)
             ex_512 = bp.export_retirement_kit(
                 rep_512, os.path.join(td, "kit-512"),
-                gpu_uuid="GPU-af98b21d-1770-e441-5a10-364e49077606",
+                gpu_uuid="GPU-12345678-1234-5678-9abc-def012345678",
                 allow_large_blacklist=True,
             )
             self.assertEqual(ex_512["retired_page_count_64k"], 512)

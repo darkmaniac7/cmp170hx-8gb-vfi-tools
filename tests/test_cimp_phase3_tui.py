@@ -812,8 +812,16 @@ class TestRound3RegressionAndRestoredGuards(unittest.TestCase):
         self._gstate_td = tempfile.TemporaryDirectory()
         self._prev_gstate = ST._TEST_GLOBAL_STATE_OVERRIDE
         ST._TEST_GLOBAL_STATE_OVERRIDE = Path(self._gstate_td.name)
+        from ten_gb import bar0 as _bar0
+        empty_sysfs = str(Path(self._gstate_td.name) / "empty_sysfs")
+        self._p_sysfs_b = mock.patch.object(_bar0, "_PCI_SYSFS_DEVICES_ROOT", empty_sysfs)
+        self._p_sysfs_av = mock.patch.object(AV, "_PCI_SYSFS_DEVICES_ROOT", empty_sysfs)
+        self._p_sysfs_b.start()
+        self._p_sysfs_av.start()
 
     def tearDown(self) -> None:
+        self._p_sysfs_av.stop()
+        self._p_sysfs_b.stop()
         ST._TEST_GLOBAL_STATE_OVERRIDE = self._prev_gstate
         self._gstate_td.cleanup()
 
@@ -1181,6 +1189,7 @@ class TestRound3RegressionAndRestoredGuards(unittest.TestCase):
                 mock.patch.dict(os.environ, {"CIMP_CONFIG": str(cfg_mode), "CIMP_BENCH_STATE_DIR": str(root / "bs_mode")}),
                 mock.patch.object(ui10, "collect_host_10g_snapshot", return_value=ui10.collect_host_10g_snapshot(root / "ws_mode", sysfs_root=sysfs, modules_path=mods)),
                 mock.patch.object(ui10, "detect_local_ga100_cards", return_value=([ui10.build_detected_card("0000:01:00.0", 0x2082)], 0, [])),
+                mock.patch.object(ui10, "detect_local_ga100_cards_detailed", return_value=([ui10.build_detected_card("0000:01:00.0", 0x2082)], 0, [])),
             ):
                 buf10 = io.StringIO()
                 with contextlib.redirect_stdout(buf10):
@@ -3144,19 +3153,19 @@ class TestSeq19B2PermaddrClonedMacAndLowPolish(unittest.TestCase):
                 (bs / "perm_hwaddr").write_text(bond_perm + "\n", encoding="utf-8")
 
         # Cloned Intel NICs (like netplan macaddress: override -> addr_assign_type 3)
-        _mk("enp7s0", "00:11:22:33:44:55", 3, pci_dev)
-        _mk("enp8s0", "00:11:22:33:44:55", 3, pci_dev)
+        _mk("enp7s0", "00:00:5e:00:53:55", 3, pci_dev)
+        _mk("enp8s0", "00:00:5e:00:53:55", 3, pci_dev)
         # Cloned NIC whose ip link lacks permaddr, resolved via ethtool -P fallback
         if include_ethtool_only:
-            _mk("enp9s0", "00:11:22:33:44:55", 3, pci_dev)
+            _mk("enp9s0", "00:00:5e:00:53:55", 3, pci_dev)
         # Random MAC NIC (addr_assign_type 1) with no permaddr anywhere -> must be skipped
         _mk("rnd0", "00:00:5e:00:99:11", 1, pci_dev)
         # Cloned NIC with all-zero permaddr -> must be skipped
-        _mk("zero0", "00:11:22:33:44:55", 3, pci_dev)
+        _mk("zero0", "00:00:5e:00:53:55", 3, pci_dev)
         # Cloned NIC whose permaddr is locally administered (bit 0x02) -> must be skipped
-        _mk("la0", "00:11:22:33:44:55", 3, pci_dev)
+        _mk("la0", "00:00:5e:00:53:55", 3, pci_dev)
         # Cloned NIC whose permaddr is multicast (bit 0x01) -> must be skipped
-        _mk("mc0", "00:11:22:33:44:55", 3, pci_dev)
+        _mk("mc0", "00:00:5e:00:53:55", 3, pci_dev)
         # USB NIC with locally administered MAC (like BMC USB gadget) -> must be skipped
         _mk("enxusb_la", "02:aa:bb:cc:dd:01", 0, usb_dev)
 
@@ -3171,13 +3180,13 @@ class TestSeq19B2PermaddrClonedMacAndLowPolish(unittest.TestCase):
             "  shift\n"
             "done\n"
             "case \"$dev\" in\n"
-            "  enp7s0) printf '2: enp7s0: <UP> mtu 1500\\\\    link/ether 00:11:22:33:44:55 brd ff:ff:ff:ff:ff:ff permaddr 9c:6b:00:5e:c6:80\\n' ;;\n"
-            "  enp8s0) printf '3: enp8s0: <UP> mtu 1500\\\\    link/ether 00:11:22:33:44:55 brd ff:ff:ff:ff:ff:ff permaddr 9c:6b:00:5e:c6:81\\\\    altname enp8s0f0\\n' ;;\n"
-            "  enp9s0) printf '4: enp9s0: <UP> mtu 1500\\\\    link/ether 00:11:22:33:44:55 brd ff:ff:ff:ff:ff:ff\\n' ;;\n"
+            "  enp7s0) printf '2: enp7s0: <UP> mtu 1500\\\\    link/ether 00:00:5e:00:53:55 brd ff:ff:ff:ff:ff:ff permaddr 00:00:5e:00:53:10\\n' ;;\n"
+            "  enp8s0) printf '3: enp8s0: <UP> mtu 1500\\\\    link/ether 00:00:5e:00:53:55 brd ff:ff:ff:ff:ff:ff permaddr 00:00:5e:00:53:11\\\\    altname enp8s0f0\\n' ;;\n"
+            "  enp9s0) printf '4: enp9s0: <UP> mtu 1500\\\\    link/ether 00:00:5e:00:53:55 brd ff:ff:ff:ff:ff:ff\\n' ;;\n"
             "  rnd0)   printf '5: rnd0: <UP> mtu 1500\\\\    link/ether 00:00:5e:00:99:11 brd ff:ff:ff:ff:ff:ff\\n' ;;\n"
-            "  zero0)  printf '6: zero0: <UP> mtu 1500\\\\    link/ether 00:11:22:33:44:55 brd ff:ff:ff:ff:ff:ff permaddr 00:00:00:00:00:00\\n' ;;\n"
-            "  la0)    printf '7: la0: <UP> mtu 1500\\\\    link/ether 00:11:22:33:44:55 brd ff:ff:ff:ff:ff:ff permaddr 02:aa:bb:cc:dd:ee\\n' ;;\n"
-            "  mc0)    printf '8: mc0: <UP> mtu 1500\\\\    link/ether 00:11:22:33:44:55 brd ff:ff:ff:ff:ff:ff permaddr 01:aa:bb:cc:dd:ee\\n' ;;\n"
+            "  zero0)  printf '6: zero0: <UP> mtu 1500\\\\    link/ether 00:00:5e:00:53:55 brd ff:ff:ff:ff:ff:ff permaddr 00:00:00:00:00:00\\n' ;;\n"
+            "  la0)    printf '7: la0: <UP> mtu 1500\\\\    link/ether 00:00:5e:00:53:55 brd ff:ff:ff:ff:ff:ff permaddr 02:aa:bb:cc:dd:ee\\n' ;;\n"
+            "  mc0)    printf '8: mc0: <UP> mtu 1500\\\\    link/ether 00:00:5e:00:53:55 brd ff:ff:ff:ff:ff:ff permaddr 01:aa:bb:cc:dd:ee\\n' ;;\n"
             "  *) exit 1 ;;\n"
             "esac\n",
             encoding="utf-8",
@@ -3189,7 +3198,7 @@ class TestSeq19B2PermaddrClonedMacAndLowPolish(unittest.TestCase):
             "#!/bin/sh\n"
             "if [ \"$1\" != '-P' ]; then exit 1; fi\n"
             "case \"$2\" in\n"
-            "  enp9s0) printf 'Permanent address: 9c:6b:00:5e:c6:82\\n' ;;\n"
+            "  enp9s0) printf 'Permanent address: 00:00:5e:00:53:12\\n' ;;\n"
             "  rnd0)   printf 'Permanent address: not set\\n' ;;\n"
             "  zero0)  printf 'Permanent address: 00:00:00:00:00:00\\n' ;;\n"
             "  *) exit 1 ;;\n"
@@ -3223,15 +3232,15 @@ class TestSeq19B2PermaddrClonedMacAndLowPolish(unittest.TestCase):
             self.assertEqual(res["err"], "")
             self.assertEqual(
                 res["live_macs"],
-                ["9c:6b:00:5e:c6:80", "9c:6b:00:5e:c6:81", "9c:6b:00:5e:c6:82"],
+                ["00:00:5e:00:53:10", "00:00:5e:00:53:11", "00:00:5e:00:53:12"],
             )
             self.assertEqual(res["usb_macs"], [])
             self.assertEqual(
                 res["permaddr_nics"],
                 [
-                    "enp7s0=9c:6b:00:5e:c6:80",
-                    "enp8s0=9c:6b:00:5e:c6:81",
-                    "enp9s0=9c:6b:00:5e:c6:82",
+                    "enp7s0=00:00:5e:00:53:10",
+                    "enp8s0=00:00:5e:00:53:11",
+                    "enp9s0=00:00:5e:00:53:12",
                 ],
             )
 
@@ -3247,9 +3256,9 @@ class TestSeq19B2PermaddrClonedMacAndLowPolish(unittest.TestCase):
                 [
                     "00:00:5e:00:10:01",
                     "00:00:5e:00:20:02",
-                    "9c:6b:00:5e:c6:80",
-                    "9c:6b:00:5e:c6:81",
-                    "9c:6b:00:5e:c6:82",
+                    "00:00:5e:00:53:10",
+                    "00:00:5e:00:53:11",
+                    "00:00:5e:00:53:12",
                 ],
             )
             self.assertEqual(res2["usb_macs"], ["00:00:5e:00:30:01"])
@@ -3257,9 +3266,9 @@ class TestSeq19B2PermaddrClonedMacAndLowPolish(unittest.TestCase):
             self.assertEqual(
                 res2["permaddr_nics"],
                 [
-                    "enp7s0=9c:6b:00:5e:c6:80",
-                    "enp8s0=9c:6b:00:5e:c6:81",
-                    "enp9s0=9c:6b:00:5e:c6:82",
+                    "enp7s0=00:00:5e:00:53:10",
+                    "enp8s0=00:00:5e:00:53:11",
+                    "enp9s0=00:00:5e:00:53:12",
                 ],
             )
 
@@ -3267,7 +3276,7 @@ class TestSeq19B2PermaddrClonedMacAndLowPolish(unittest.TestCase):
             nonce = "a" * 32
             bad_out = (
                 f"---CIMP_ANCHOR_BEGIN-{nonce}---\nCIMP_ANCHOR_STATE=missing\n---CIMP_ANCHOR_END-{nonce}---\n"
-                f"---CIMP_MACS_BEGIN-{nonce}---\nphys enp7s0 9c:6b:00:5e:c6:80 forged\n---CIMP_MACS_END-{nonce}---\n"
+                f"---CIMP_MACS_BEGIN-{nonce}---\nphys enp7s0 00:00:5e:00:53:10 forged\n---CIMP_MACS_END-{nonce}---\n"
             )
             p_bad = cp._parse_remote_identity_stdout(bad_out, nonce)
             self.assertIn("malformed NIC line", p_bad["err"])
@@ -3328,7 +3337,7 @@ class TestSeq19B2PermaddrClonedMacAndLowPolish(unittest.TestCase):
                             "bench_host": "192.0.2.79",
                             "bench_user": "root",
                             "bench_dir": str(bench_dir),
-                            "bench_mac": "9c:6b:00:5e:c6:80",
+                            "bench_mac": "00:00:5e:00:53:10",
                             "power": "ipmi",
                             "ipmi_host": "192.0.2.78",
                             "ipmi_user": "admin",
@@ -3346,7 +3355,7 @@ class TestSeq19B2PermaddrClonedMacAndLowPolish(unittest.TestCase):
                         cimp_mod, "b79", eff, action="plan", env=dict(os.environ, **iso_env), batch=[], cards=cards,
                     )
                 self.assertTrue(gate["ok"], gate)
-                self.assertEqual(gate["live_macs"], ["9c:6b:00:5e:c6:80", "9c:6b:00:5e:c6:81"])
+                self.assertEqual(gate["live_macs"], ["00:00:5e:00:53:10", "00:00:5e:00:53:11"])
 
                 # 2. config --test prints bench NICs read via permaddr AND passes both identity checks!
                 with (
@@ -3359,8 +3368,8 @@ class TestSeq19B2PermaddrClonedMacAndLowPolish(unittest.TestCase):
                 txt_t = out_t.getvalue()
                 self.assertEqual(fails, 0, txt_t)
                 self.assertIn("bench NICs read via permaddr", txt_t)
-                self.assertIn("enp7s0=9c:6b:00:5e:c6:80", txt_t)
-                self.assertIn("enp8s0=9c:6b:00:5e:c6:81", txt_t)
+                self.assertIn("enp7s0=00:00:5e:00:53:10", txt_t)
+                self.assertIn("enp8s0=00:00:5e:00:53:11", txt_t)
                 self.assertIn("PASS  bench_mac is a live NIC of the bench", txt_t)
                 self.assertIn("PASS  bench identity matches profile", txt_t)
 
@@ -3377,7 +3386,7 @@ class TestSeq19B2PermaddrClonedMacAndLowPolish(unittest.TestCase):
                     rc_init = cimp_mod.cmd_init_bench_id("b79", dict(eff, bench_id="bench-cloned-79"), cards)
                 self.assertEqual(rc_init, 0)
                 anchor_txt = (bench_dir / "bench_id").read_text(encoding="utf-8").strip()
-                self.assertEqual(anchor_txt, "bench-cloned-79 9c:6b:00:5e:c6:80,9c:6b:00:5e:c6:81")
+                self.assertEqual(anchor_txt, "bench-cloned-79 00:00:5e:00:53:10,00:00:5e:00:53:11")
 
     def test_low_polish_next_hint_on_bench_fail_and_summary_detected_fallback(self) -> None:
         """[T] NEXT hint points at first failing check when bench_ok=False; L4 summary prints Detected fallback."""
@@ -3403,7 +3412,7 @@ class TestSeq19B2PermaddrClonedMacAndLowPolish(unittest.TestCase):
                     "profiles": {
                         "p1": {
                             "bench_host": "192.0.2.79",
-                            "bench_mac": "9c:6b:00:5e:c6:80",
+                            "bench_mac": "00:00:5e:00:53:10",
                             "log_dir": str(root / "logs"),
                             "card": "c1",
                         }
@@ -3596,11 +3605,11 @@ class TestSeq21R101B3L1R102(unittest.TestCase):
 
             # Build fake neighbor table: cloned wire MAC appears at BOTH .75 (impostor) and .80 (real bench); perm MAC not in ARP
             neigh_1 = (
-                "192.0.2.75 dev eth0 lladdr 04:7c:16:76:21:c3 REACHABLE\n"
-                "192.0.2.80 dev eth0 lladdr 04:7c:16:76:21:c3 REACHABLE\n"
+                "192.0.2.75 dev eth0 lladdr 00:00:5e:00:53:01 REACHABLE\n"
+                "192.0.2.80 dev eth0 lladdr 00:00:5e:00:53:01 REACHABLE\n"
             )
-            neigh_2 = "192.0.2.81 dev eth0 lladdr 04:7c:16:76:21:c3 REACHABLE\n"
-            neigh_impostor_only = "192.0.2.75 dev eth0 lladdr 04:7c:16:76:21:c3 REACHABLE\n"
+            neigh_2 = "192.0.2.81 dev eth0 lladdr 00:00:5e:00:53:01 REACHABLE\n"
+            neigh_impostor_only = "192.0.2.75 dev eth0 lladdr 00:00:5e:00:53:01 REACHABLE\n"
             cur_neigh = [neigh_1]
 
             def _fake_subproc(cmd, *args, **kwargs):
@@ -3618,7 +3627,7 @@ class TestSeq21R101B3L1R102(unittest.TestCase):
                         out = (
                             f"cimp_mac_ok\n"
                             f"---CIMP_ANCHOR_BEGIN-{nonce}---\nCIMP_ANCHOR_STATE=missing\n---CIMP_ANCHOR_END-{nonce}---\n"
-                            f"---CIMP_MACS_BEGIN-{nonce}---\nphys enp1s0 00:00:5e:00:99:99 permaddr wire=04:7c:16:76:21:c3\n---CIMP_MACS_END-{nonce}---\n"
+                            f"---CIMP_MACS_BEGIN-{nonce}---\nphys enp1s0 00:00:5e:00:99:99 permaddr wire=00:00:5e:00:53:01\n---CIMP_MACS_END-{nonce}---\n"
                         )
                         return subprocess.CompletedProcess(cmd, 0, stdout=out, stderr="")
                     if cand_ip in ("192.0.2.80", "192.0.2.81"):
@@ -3627,8 +3636,8 @@ class TestSeq21R101B3L1R102(unittest.TestCase):
                             f"cimp_mac_ok\n"
                             f"---CIMP_ANCHOR_BEGIN-{nonce}---\nCIMP_ANCHOR_STATE=missing\n---CIMP_ANCHOR_END-{nonce}---\n"
                             f"---CIMP_MACS_BEGIN-{nonce}---\n"
-                            f"phys enp6s0 9c:6b:00:5e:c6:81 permaddr wire=04:7c:16:76:21:c3\n"
-                            f"phys enp7s0 9c:6b:00:5e:c6:80 permaddr wire=04:7c:16:76:21:c3\n"
+                            f"phys enp6s0 00:00:5e:00:53:11 permaddr wire=00:00:5e:00:53:01\n"
+                            f"phys enp7s0 00:00:5e:00:53:10 permaddr wire=00:00:5e:00:53:01\n"
                             f"---CIMP_MACS_END-{nonce}---\n"
                         )
                         return subprocess.CompletedProcess(cmd, 0, stdout=out, stderr="")
@@ -3644,8 +3653,8 @@ class TestSeq21R101B3L1R102(unittest.TestCase):
                             "bench_host": "192.0.2.79",
                             "bench_user": "root",
                             "bench_dir": str(bench_dir),
-                            "bench_mac": "9c:6b:00:5e:c6:80",
-                            "wol_mac": "04:7c:16:76:21:c3",
+                            "bench_mac": "00:00:5e:00:53:10",
+                            "wol_mac": "00:00:5e:00:53:01",
                             "ssh_auth": "key",
                             "ssh_key": str(key_p),
                             "log_dir": str(log_dir),
@@ -3660,13 +3669,13 @@ class TestSeq21R101B3L1R102(unittest.TestCase):
                     r1 = cimp_mod.find_bench_by_mac("b79", eff, cards, update_config=True)
                 self.assertTrue(r1["ok"], r1)
                 self.assertEqual(r1["ip"], "192.0.2.80")
-                self.assertEqual(r1["mac"], "04:7c:16:76:21:c3")
+                self.assertEqual(r1["mac"], "00:00:5e:00:53:01")
                 self.assertTrue(r1["updated"])
                 self.assertIn("permanent NIC identity", r1["detail"])
                 # Wire MAC is cached on profile ONLY (never pollutes live_macs/macs identity map!)
-                self.assertEqual(cp.cached_wire_macs_for_profile(cimp_mod, "b79"), ["04:7c:16:76:21:c3"])
+                self.assertEqual(cp.cached_wire_macs_for_profile(cimp_mod, "b79"), ["00:00:5e:00:53:01"])
                 ac = cp.load_anchor_cache(cimp_mod, "b79")
-                self.assertNotIn("04:7c:16:76:21:c3", ac.get("macs") or {})
+                self.assertNotIn("00:00:5e:00:53:01", ac.get("macs") or {})
 
                 # 2. Remove wol_mac from profile; bench moves to .81 -> still found via CACHED wire_macs!
                 data = cimp_mod.load_file()
@@ -3697,7 +3706,7 @@ class TestSeq21R101B3L1R102(unittest.TestCase):
                 # 4. Parser strictness: rejects forged wire token
                 bad_w = (
                     f"---CIMP_ANCHOR_BEGIN-{'b'*32}---\nCIMP_ANCHOR_STATE=missing\n---CIMP_ANCHOR_END-{'b'*32}---\n"
-                    f"---CIMP_MACS_BEGIN-{'b'*32}---\nphys enp7s0 9c:6b:00:5e:c6:80 permaddr wire=notamac\n---CIMP_MACS_END-{'b'*32}---\n"
+                    f"---CIMP_MACS_BEGIN-{'b'*32}---\nphys enp7s0 00:00:5e:00:53:10 permaddr wire=notamac\n---CIMP_MACS_END-{'b'*32}---\n"
                 )
                 self.assertIn("malformed NIC line", cp._parse_remote_identity_stdout(bad_w, "b" * 32)["err"])
 
@@ -3763,7 +3772,7 @@ class TestSeq21R101B3L1R102(unittest.TestCase):
                     "profiles": {
                         "default": {
                             "bench_host": "192.0.2.79",
-                            "bench_mac": "9c:6b:00:5e:c6:80",
+                            "bench_mac": "00:00:5e:00:53:10",
                             "log_dir": str(root / "logs"),
                             "card": "c1",
                         }
@@ -3811,7 +3820,7 @@ class TestSeq21R101B3L1R102(unittest.TestCase):
                         mock.patch.object(st, "_check_not_suspect", return_value=(True, "")),
                         mock.patch.object(st, "_check_media_functional_not_owed", return_value=(True, "")),
                         mock.patch.object(st, "_check_plan_not_abandoned", return_value=(True, "")),
-                        mock.patch.object(st, "_enforce_bench_gate", return_value=(True, "", {"live_macs": ["9c:6b:00:5e:c6:80"], "eff_live": st.eff})),
+                        mock.patch.object(st, "_enforce_bench_gate", return_value=(True, "", {"live_macs": ["00:00:5e:00:53:10"], "eff_live": st.eff})),
                         mock.patch.object(st, "persisted_boot_blocked", return_value=(False, "")),
                         mock.patch.object(cimp_ui, "read_bench_boot_id", return_value="bid-eio-1"),
                         mock.patch.object(cimp_ui, "_bench_locked", return_value=contextlib.nullcontext()),
@@ -3861,7 +3870,7 @@ class TestSeq21R101B3L1R102(unittest.TestCase):
                         mock.patch.object(cimp_mod, "acquire_controller_lock", side_effect=lambda *_a, **_kw: os.open(str(lock_p), os.O_RDWR)),
                         mock.patch.object(cb.cp, "bench_locked", return_value=contextlib.nullcontext()),
                         mock.patch.object(cimp_mod, "bench_env", return_value=("", dict(os.environ), [])),
-                        mock.patch.object(cb.cp, "enforce_bench_gate", return_value={"ok": True, "live_macs": ["9c:6b:00:5e:c6:80"], "eff_live": st.eff}),
+                        mock.patch.object(cb.cp, "enforce_bench_gate", return_value={"ok": True, "live_macs": ["00:00:5e:00:53:10"], "eff_live": st.eff}),
                         mock.patch.object(cb, "check_boot_not_consumed", return_value=(True, "bid-cli-eio")),
                         mock.patch.object(cb, "_invalidate_diag_verified_snap_cli", return_value=True),
                         mock.patch.object(cb, "_stage_burn_tools", return_value=None),

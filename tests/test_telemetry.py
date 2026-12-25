@@ -55,7 +55,7 @@ def _make_sample_hunt_dir(base: Path) -> Path:
     )
     # Boot log containing real physics lines plus sensitive host/IP/MAC/serial traps
     boot_txt = "\n".join([
-        "bench_host=198.51.100.42 mac=02:00:00:11:22:33 serial=1320000000001 user=ops@example.com path=/home/alice/secret",
+        "bench_host=198.51.100.42 mac=00:00:5e:00:53:22 serial=1320000000000 user=ops@example.com path=/home/alice/secret",
         "bench up 40s boot_id b9b004c0-75f5-444c-9d76-3a496bf909fc",
         "pico v: clk=400 MHz  nvvdd=0.7212 V  sample_ns=240.0  last reset: power-on  fw=lab-psr1-push3-debug",
         "START temp_raw=362 01:01:25",
@@ -230,7 +230,7 @@ class TestTelemetryScrubberAndTransport(unittest.TestCase):
 
             raw = json.dumps(payload, sort_keys=True)
             for forbidden in (
-                "198.51.100.42", "02:00:00:11:22:33", "1320000000001",
+                "198.51.100.42", "00:00:5e:00:53:22", "1320000000000",
                 "ops@example.com", "/home/alice", "my-secret-card",
                 "b9b004c0-75f5-444c-9d76-3a496bf909fc", "a" * 64, "b" * 64,
             ):
@@ -248,9 +248,9 @@ class TestTelemetryScrubberAndTransport(unittest.TestCase):
             # Firewall must fail closed on injected leaks
             for bad_patch in (
                 {"leak": "203.0.113.10"},
-                {"leak": "aa:bb:cc:dd:ee:ff"},
+                {"leak": "00:00:5e:00:53:ff"},
                 {"leak": "/home/alice/bench"},
-                {"leak": "1320000000001"},
+                {"leak": "1320000000000"},
                 {"leak": "user@domain.com"},
                 {"die_id_sha256": "deadbeef"},
             ):

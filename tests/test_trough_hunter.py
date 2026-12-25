@@ -2523,7 +2523,7 @@ class TestFieldNotesFixes20261210(unittest.TestCase):
                             "bench_user": "root",
                             "bench_py": "/opt/vfi/venv/bin/python",
                             "power": "manual",
-                            "bench_mac": "00:11:22:33:44:55",
+                            "bench_mac": "00:00:5e:00:53:55",
                             "card": "a1",
                             "tmin_c": 39.5,
                             "tstart_c": 41.0,

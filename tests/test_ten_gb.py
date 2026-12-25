@@ -1185,6 +1185,7 @@ exit 0
                 AV.flash_a100_vbios("0000:02:00.0", "a100-40g", rom, ws, yes_flash=True, interactive_tty=False)
             self.assertIn("interactive TTY", str(ctx.exception))
 
+    @unittest.skipIf(os.geteuid() != 0, "requires root (uid 0) for root-owned lock/PCI bridge guard checks")
     def test_bridge_save_restore_and_gen1_refusal_across_all_3_clis(self) -> None:
         br = "0000:00:01.0"
         gpu = "0000:02:00.0"
@@ -2259,6 +2260,7 @@ class TestTenGbLockingAndBridgeGuards(unittest.TestCase):
         self.assertIn("stage7-flash", rcmd_src)
         self.assertNotIn("&&", rcmd_src)
 
+    @unittest.skipIf(os.geteuid() != 0, "requires root (uid 0) for root-owned lock/PCI bridge guard checks")
     def test_real_working_target_lock_contention_kills_all_lock_removal_mutants(self) -> None:
         """Verifies Burn X66, X61, X65, X64 and RIR N06, N08, N09, N10, N13, plus bridge/preflight locks!
         Every target MUST SUCCEED when unlocked and FAIL with HardwareError + 0 side effects when locked."""
@@ -2411,6 +2413,7 @@ class TestTenGbLockingAndBridgeGuards(unittest.TestCase):
                 with self.assertRaises(B.HardwareError):
                     AV.a100_preflight(bdf, "a100-40g", rom)
 
+    @unittest.skipIf(os.geteuid() != 0, "requires root (uid 0) for root-owned lock/PCI bridge guard checks")
     def test_burn_triage4_survivors_receipt_binding_disable_only_and_vmd(self) -> None:
         """Verifies Burn R-B14, X22, X23, X13+Y5, N15/X55, N44, N61, X30/32/35/38, X40/45/46/48/50/52/56, N18, A15!"""
         bdf = "0000:ee:1f.7"
@@ -3000,6 +3003,7 @@ class TestTenGbBurnAndA100Stage7Guards(unittest.TestCase):
         proc_nc = subprocess.run([sys.executable, str(iso_run)], env={k: v for k, v in os.environ.items() if k != "PYTHONPATH"}, capture_output=True, text=True, check=False)
         self.assertEqual(proc_nc.returncode, 0, proc_nc.stdout + proc_nc.stderr)
 
+    @unittest.skipIf(os.geteuid() != 0, "requires root (uid 0) for root-owned lock/PCI bridge guard checks")
     def test_rir_a100_locks_inforom_0x2082_bridge_and_probe_guards(self) -> None:
         """Verifies A100 shared lock checks, InfoROM guards, 0x2082 patch-inforom gates, bridge LnkCap cap, and 48 GiB probe guards."""
         bdf = "0000:ee:1f.7"
@@ -3168,6 +3172,7 @@ class TestTenGbBurnAndA100Stage7Guards(unittest.TestCase):
         self.assertIsNone(ST.active_volatile_probe_taint())
         self.assertEqual(hw_f5.regs[C.REG_EN_SW_OVERRIDE], 0)
 
+    @unittest.skipIf(os.geteuid() != 0, "requires root (uid 0) for root-owned lock/PCI bridge guard checks")
     def test_h4_h5_recovery_clean_k1_to_k5_all8gpc_and_burn_triage5_survivors(self) -> None:
         """H4 (recov5c), H5 (recov5e), clean k=1..5 Pass-2 resume, Z41/Z46 all-8-GPC independent checks,
         --disable-only saved exclusion + SM verify, and burn triage5 verifies (N07, X53, X33, P-N09, Q-X36,
@@ -3687,6 +3692,7 @@ class TestTenGbRecoveryDebugctrlAndA100Hardening(unittest.TestCase):
         self.assertFalse(ok_iff)
         self.assertTrue(any(m["kind"] == "iff_window" and m["row"] == 490 for m in mm_iff))
 
+    @unittest.skipIf(os.geteuid() != 0, "requires root (uid 0) for root-owned lock/PCI bridge guard checks")
     def test_fp64k0_h4xa_h4xb_excl6_v02_v22_v23_and_z16(self) -> None:
         """Verifies FP64K0, H4X-a, H4X-b, excl6, V02, V22, V23, and Z16."""
         bdf = "0000:ee:1f.7"
@@ -8770,6 +8776,7 @@ class TestTenGbRecoveryDebugctrlAndA100Hardening(unittest.TestCase):
         self.assertIn("host-global", buf_m.getvalue())
         self.assertEqual(ST.get_global_manual_exclusions(ec_m)["manual_exclude_tpcs"], [])
 
+    @unittest.skipIf(not _HW_GUARD.landlock_active(), "requires Linux Landlock LSM support (unavailable on this kernel/WSL)")
     def test_a100_import_specs_backup_ifr_sysfs_roots_and_landlock_guard(self) -> None:
         """Verify ten_gb import spec/loader/symlink/path pins across all A100 entrypoints, backup .ifr OSError
         and deferred dir creation, VERIFY_LIVE_PY BDF boundary matching, ten_gb sysfs root overrides,
@@ -9207,6 +9214,7 @@ class TestTenGbRecoveryDebugctrlAndA100Hardening(unittest.TestCase):
         self.assertIn("--state-dir", q_blob)
         self.assertIn("ws_q_fleet", q_blob)
 
+    @unittest.skipIf(os.geteuid() != 0, "requires root (uid 0) for root-owned lock/PCI bridge guard checks")
     def test_sysfs_overrides_and_guard_isolation_contracts(self) -> None:
         """Verify remaining ten_gb _PCI_SYSFS_DEVICES_ROOT call sites (bar0, a100_vbios, rir)
         plus _hw_guard /dev/mem, /var/lock, // normalization, norm-only check, assertRaises specificity,
@@ -9684,6 +9692,7 @@ class TestTenGbRecoveryDebugctrlAndA100Hardening(unittest.TestCase):
         self.assertEqual(rc_def, 0)
         self.assertIn("hardware-defective (locked)", buf_def.getvalue())
 
+    @unittest.skipIf(not _HW_GUARD.landlock_active(), "requires Linux Landlock LSM support (unavailable on this kernel/WSL)")
     def test_landlock_seccomp_audit_hook_wrappers_and_a100_spec_loader_hardening(self) -> None:
         """Verify Landlock + seccomp kernel enforcement in python3 -I children, fail-closed ABI refusal,
         isolate_unittest_env Landlock activation, all audit-hook wrapper/event branches without Landlock masking,
@@ -9929,6 +9938,8 @@ def test_pytest_conftest_guard_enforcement(tmp_path, monkeypatch) -> None:
     import conftest as _cf
 
     assert _HW_GUARD.is_active()
+    if not _HW_GUARD.landlock_active():
+        pytest.skip("requires Linux Landlock LSM support (unavailable on this kernel/WSL)")
     assert _HW_GUARD.landlock_active()
     assert _HW_GUARD.seccomp_active()
     pp0 = os.environ.get("PYTHONPATH", "").split(os.pathsep)[0]

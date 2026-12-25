@@ -1439,3 +1439,53 @@ CLI equivalents:
   git diff "HEAD..${REVIEW_SHA}" -- tools/burn/ tools/fuseplan/ tools/cardlock.py tools/vfi_common.py tools/vfi_snap.py tools/cimp/cimp_burn.py
   git merge --ff-only "${REVIEW_SHA}"
   ```
+
+
+## setup (`./cimp setup`)
+
+Guided bench profile creation for first-time setup and travel benches:
+
+```bash
+./cimp setup
+./cimp setup --profile travel --find
+```
+
+- Recommends setting a router DHCP reservation for the bench's permanent NIC MAC (for example `192.0.2.10` on a travel router) so the bench keeps a stable address across power cycles.
+- Scans live IPv4 LAN neighbors (`ip neigh show`) or accepts a direct IP/hostname.
+- Fetches the bench SSH public host key via `ssh-keyscan`, displays its `SHA256:...` fingerprint for explicit confirmation (never trusting silently, and refusing any conflicting entry already in `~/.ssh/known_hosts`), and pins `ssh_host_keys=strict`.
+- Supports `key`, `agent`, or `password` SSH auth and `wol`, `ipmi`, or `manual` power control. Optional SSH and IPMI passwords are read without echo and stored in `0600` files (`ssh.pass` / `ipmi.pass`), never in `config.json`.
+- Runs a strict read-only SSH probe to auto-fill permanent NIC MAC (`bench_mac` / `wol_mac`), stable Pico `/dev/serial/by-id/...` path, BMC IP address (via `ipmitool lan print` when `power=ipmi`), and any existing `<bench_dir>/bench_id` anchor.
+- Enforces the existing identity-edit lock, anchored `bench_id`, and one-profile-per-bench gates before saving, generates `ssh_config` / shims / `bench.conf`, and runs `./cimp config --test`.
+
+## demo (`./cimp demo`)
+
+Offline isolated `SIMULATED EXAMPLE` that walks through a synthetic CMP 170HX 8 GB -> 80 GiB Green Core example (`intake -> hunt -> hold -> burn -> verify`) through the real CiMP AIO TUI and Mission Control Observer:
+
+```bash
+./cimp demo                     # interactive TUI + loopback Observer with SIMULATED EXAMPLE banner
+./cimp demo --scene hold        # start on Goldilocks Hold & Pre-Burn Gates
+./cimp demo --all-scenes --summary
+./cimp demo --observer-only --port 8766
+```
+
+- Displays `SIMULATED EXAMPLE` prominently on every TUI screen (header bar, dedicated banner row, help overlay, and summary) and at the top of the Observer web UI.
+- Uses an ephemeral temporary state directory cleaned up on exit and enforces fail-closed isolation across environment variables, blocked-tool `PATH` shims, sockets, file opens, and subprocess execution so SSH, serial, IPMI, WoL, `/dev/mem`, telemetry, and real user profiles/burnstate cannot be reached.
+- Uses synthetic example data only: zero serials, GPU UUIDs, real ECIDs, or private LAN IPs.
+- In interactive demo TUI mode: press `[N]`/`[P]` to step scenes, `[S]` to step shots in Scene 2, `[1-7]` to inspect any stage, `[Space]` to toggle auto-play, `[?]` for help, and `[Q]` to quit.
+
+### Windows / WSL Launcher (`cimp.cmd`) & Demo Playbook
+
+- **Recommended on Windows:** clone the repository directly inside WSL (Ubuntu) so Linux scripts keep LF line endings:
+  ```bash
+  git clone https://github.com/darkmaniac7/cmp170hx-8gb-vfi-tools.git ~/cimp
+  ```
+- Launch a WSL-resident checkout from a Windows desktop shortcut, Run dialog, or PowerShell via `wsl.exe --cd`:
+  ```powershell
+  wsl.exe --cd ~/cimp -- ./cimp demo --open-browser
+  wsl.exe --cd ~/cimp -- ./cimp start
+  wsl.exe --cd ~/cimp -- ./cimp setup
+  ```
+- For checkouts on a Windows drive, double-click `cimp.cmd` (or run `cimp.cmd demo`, `cimp.cmd setup`, `cimp.cmd observe`, `cimp.cmd start`) without silent installs. `.gitattributes` enforces LF on Linux scripts and CRLF on `*.cmd`, and `cimp.cmd` detects CRLF line endings in `./cimp` with exact fix instructions.
+- `cimp observe --open` (and `cimp.cmd observe` / `cimp.cmd demo`) opens the loopback Mission Control Observer directly in the Windows browser.
+- Shallow clones (`git clone --depth 1`) report `unknown (shallow clone)` instead of `b1`.
+- See [DEMO_PLAYBOOK.md](DEMO_PLAYBOOK.md) for the one-page live demo script and troubleshooting card (hAP LAN, VPN routes, WoL, Pico, no hold).

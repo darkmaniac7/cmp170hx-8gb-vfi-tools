@@ -27,14 +27,80 @@ ipmi() {
 }
 
 wol() {
-  [ -n "${WOL_MAC:-}" ] || { echo "POWER=wol needs WOL_MAC"; return 2; }
+  [ -n "${WOL_MAC:-}" ] || { echo "POWER=wol needs WOL_MAC" >&2; return 2; }
   python3 - "$WOL_MAC" ${WOL_BROADCAST:-255.255.255.255} <<'PY'
-import socket, sys
+import ipaddress, re, shutil, socket, subprocess, sys
+
 mac = sys.argv[1].replace(":", "").replace("-", "")
 p = b"\xff" * 6 + bytes.fromhex(mac) * 16
-s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
-for a in sys.argv[2:]:
-    for port in (9, 7): s.sendto(p, (a, port))
+
+targets = []
+def _add(addr):
+    addr = str(addr or "").strip()
+    if addr and addr not in targets:
+        targets.append(addr)
+
+for raw in sys.argv[2:]:
+    for tok in re.split(r"[\s,]+", raw):
+        _add(tok)
+
+skip_prefixes = ("lo", "loopback", "docker", "br-", "veth", "wg", "tun", "tap", "tailscale")
+if shutil.which("ip"):
+    try:
+        pr = subprocess.run(
+            ["ip", "-4", "-o", "addr", "show", "scope", "global"],
+            stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=3,
+        )
+        if pr.returncode == 0:
+            for line in (pr.stdout or "").splitlines():
+                toks = line.split()
+                if len(toks) < 4:
+                    continue
+                dev = toks[1].lower()
+                if dev == "lo" or any(dev.startswith(pfx) for pfx in skip_prefixes):
+                    continue
+                cidr = ""
+                for idx, t in enumerate(toks):
+                    if t == "inet" and idx + 1 < len(toks):
+                        cidr = toks[idx + 1]
+                        break
+                if "/" not in cidr:
+                    continue
+                try:
+                    ifc = ipaddress.IPv4Interface(cidr)
+                except ValueError:
+                    continue
+                if not ifc.ip.is_private or ifc.ip.is_loopback or ifc.ip.is_link_local:
+                    continue
+                if ifc.network.prefixlen < 31:
+                    _add(str(ifc.network.broadcast_address))
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+
+_add("255.255.255.255")
+
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+try:
+    s.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+    sent = []
+    last_err = None
+    for a in targets:
+        ok_a = False
+        for port in (9, 7):
+            try:
+                s.sendto(p, (a, port))
+                ok_a = True
+            except OSError as e:
+                last_err = e
+        if ok_a:
+            sent.append(a)
+finally:
+    s.close()
+
+if not sent:
+    sys.stderr.write("Wake-on-LAN send failed for %s: %s\n" % (", ".join(targets), last_err or "no route"))
+    sys.exit(1)
+print(" ".join(sent))
 PY
 }
 
@@ -47,7 +113,7 @@ cycle_clock() {
 
 # power_cycle: returns 0 when the bench answers ssh again, 7 when it did not go down, 1 when it never came back.
 power_cycle() {
-  local power=${POWER:-wol} offwait=${OFFWAIT:-15} on_delay=${IPMI_ON_RETRY_DELAY:-2} on_delay_norm off i u on_ok on_try on_err
+  local power=${POWER:-wol} offwait=${OFFWAIT:-15} on_delay=${IPMI_ON_RETRY_DELAY:-2} on_delay_norm off i u on_ok on_try on_err wol_used
   case "$on_delay" in
     ''|*[!0-9]*) echo "power_cycle: invalid IPMI_ON_RETRY_DELAY=${on_delay}; defaulting to 2s" >&2; on_delay=2 ;;
   esac
@@ -93,19 +159,37 @@ power_cycle() {
     echo "bench off the network; waiting $((offwait + 15))s for soft-off"; sleep $((offwait + 15))
     if [ "$power" = manual ]; then
       echo "MANUAL POWER: press the bench power button now (waiting up to ${MANUAL_WAIT:-600}s) $(date +%H:%M:%S)"
-      for i in $(seq 1 $(( ${MANUAL_WAIT:-600} / 5 ))); do u=$(bench_uptime); [ -n "$u" ] && break; sleep 5; done
+      for i in $(seq 1 $(( ${MANUAL_WAIT:-600} / 5 ))); do
+        u=$(bench_uptime); [ -n "$u" ] && break
+        if [ -n "${CIMP_DHCP_CHECK_SCRIPT:-}" ] && [ -n "${CIMP_DHCP_RESULT_FILE:-}" ] && [ "$i" -ge 4 ] && [ $((i % 3)) -eq 1 ]; then
+          "${CIMP_DHCP_CHECK_PY:-python3}" "$CIMP_DHCP_CHECK_SCRIPT" --cycle-dhcp-probe --profile "${CIMP_DHCP_CHECK_PROFILE:-default}" --out "$CIMP_DHCP_RESULT_FILE" && {
+            echo "bench moved via DHCP (verified known MAC + pinned SSH host key)"
+            return 8
+          }
+        fi
+        sleep 5
+      done
       [ -n "$u" ] || { echo "bench never came up: stop"; return 1; }
       echo "bench up ${u}s"
       cycle_clock ssh_ready
       return 0
     fi
-    if wol; then
-      echo "power on (Wake-on-LAN) $(date +%H:%M:%S)"
+    if wol_used=$(wol); then
+      echo "power on (Wake-on-LAN) $(date +%H:%M:%S)${wol_used:+ via $wol_used}"
       cycle_clock power_on
     fi
   fi
-  u=""; for i in $(seq 1 60); do u=$(bench_uptime); [ -n "$u" ] && break
-    [ "$power" != ipmi ] && [ "$i" = 30 ] && { wol; echo "no wake after 150 s: resent Wake-on-LAN"; }; sleep 5; done
+  u=""; for i in $(seq 1 60); do
+    u=$(bench_uptime); [ -n "$u" ] && break
+    if [ -n "${CIMP_DHCP_CHECK_SCRIPT:-}" ] && [ -n "${CIMP_DHCP_RESULT_FILE:-}" ] && [ "$i" -ge 4 ] && [ $((i % 3)) -eq 1 ]; then
+      "${CIMP_DHCP_CHECK_PY:-python3}" "$CIMP_DHCP_CHECK_SCRIPT" --cycle-dhcp-probe --profile "${CIMP_DHCP_CHECK_PROFILE:-default}" --out "$CIMP_DHCP_RESULT_FILE" && {
+        echo "bench moved via DHCP (verified known MAC + pinned SSH host key)"
+        return 8
+      }
+    fi
+    if [ "$power" != ipmi ] && [ "$i" = 30 ]; then wol_used=$(wol) || wol_used=""; echo "no wake after 150 s: resent Wake-on-LAN${wol_used:+ via $wol_used}"; fi
+    sleep 5
+  done
   [ -n "$u" ] || { echo "bench never came up: stop"; return 1; }
   echo "bench up ${u}s"
   cycle_clock ssh_ready

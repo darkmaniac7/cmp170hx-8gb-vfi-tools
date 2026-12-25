@@ -37,6 +37,7 @@ import os
 import re
 import select
 import shutil
+import socket
 import signal
 import subprocess
 import sys
@@ -1136,9 +1137,11 @@ class UIState:
 
     def __init__(self, cimp_mod, profile: str, card_label: str = "", snap_path: str = "",
                  plan_path: str = "", hunt_plan: str = "", start_stage: int = 1,
-                 session_sshpass: str = ""):
+                 session_sshpass: str = "", demo_mode: bool = False, demo_controller=None):
         self.cimp = cimp_mod
         self.profile = profile
+        self.demo_mode: bool = bool(demo_mode)
+        self.demo_controller = demo_controller
         self.session_sshpass = session_sshpass or ""
         if self.session_sshpass:
             cimp_mod.set_session_ssh_password(profile, self.session_sshpass)
@@ -3492,6 +3495,9 @@ class UIState:
             self.watch_snap, run_dir=active_dir, session_start_t=hold_since
         ):
             self.goldilocks_seen = True
+        if getattr(self, "demo_mode", False) and self.demo_controller is not None and hasattr(self.demo_controller, "patch_watch_snap"):
+            self.watch_snap = self.demo_controller.patch_watch_snap(self.watch_snap)
+            self.goldilocks_seen = ((self.watch_snap.get("phase") or ("", ""))[0] == "HOLD")
         return self.watch_snap
 
     def effective_hunt_plan_info(self) -> tuple[bool, str]:
@@ -3699,6 +3705,9 @@ class UIState:
             self.reload_profile()
             if r["changed"]:
                 self.log("MAC %s moved: %s -> %s (strict host key verified)" % (r["mac"], r["previous"], r["ip"]))
+                if r.get("wol_broadcast_updated"):
+                    self.log("Updated wol_broadcast: %s -> %s (new subnet)"
+                             % (r.get("wol_broadcast_previous") or "", r.get("wol_broadcast") or ""))
             else:
                 self.log("MAC %s confirmed at %s (strict host key verified)" % (r["mac"], r["ip"]))
         else:
@@ -3723,8 +3732,46 @@ class UIState:
         if self.has_active_hold() and not discard_hold:
             self.log("REFUSED: a hold is active; confirm DISCARD HOLD to power cycle/on.")
             return False
-        if self.eff.get("power") != "ipmi":
-            self.log("Power control is '%s'; use power=ipmi for remote power-on." % self.eff.get("power"))
+        pmode = (self.eff.get("power") or "").strip().lower()
+        if pmode == "wol":
+            mac = (self.eff.get("wol_mac") or self.eff.get("bench_mac") or "").strip()
+            norm_mac = self.cimp.normalize_mac(mac) if mac else ""
+            if not norm_mac:
+                self.log("Wake-on-LAN settings incomplete (set wol_mac or bench_mac in profile).")
+                return False
+            bcast_raw = (self.eff.get("wol_broadcast") or "").strip()
+            targets = self.cimp.resolve_wol_broadcast_targets(bcast_raw)
+            mac_hex = norm_mac.replace(":", "").replace("-", "")
+            packet = b"\xff" * 6 + bytes.fromhex(mac_hex) * 16
+            sent_targets = []
+            last_err = None
+            try:
+                sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+                try:
+                    sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+                    for addr in targets:
+                        ok_a = False
+                        for port in (9, 7):
+                            try:
+                                sock.sendto(packet, (addr, port))
+                                ok_a = True
+                            except OSError as e:
+                                last_err = e
+                        if ok_a:
+                            sent_targets.append(addr)
+                finally:
+                    sock.close()
+            except OSError as e:
+                last_err = e
+            if not sent_targets:
+                self.log("Wake-on-LAN failed: %s" % (last_err or "no reachable broadcast target"))
+                return False
+            self.cold_cycled = False
+            self.cycle_boot_id = ""
+            self.log("Wake-on-LAN magic packet sent to %s via %s." % (norm_mac, ", ".join(sent_targets)))
+            return True
+        if pmode != "ipmi":
+            self.log("Power control is '%s'; remote power-on requires power=ipmi or power=wol." % self.eff.get("power"))
             return False
         pf = os.path.expanduser(self.eff.get("ipmi_passfile") or "")
         if not (self.eff.get("ipmi_host") and self.eff.get("ipmi_user") and pf and os.path.isfile(pf)):
@@ -8391,6 +8438,12 @@ class UIState:
 
 def _ui_tick(st: UIState, poll_live: bool | None = None, on_beep=None) -> None:
     """One refresh tick: updates Watch and auto-advances Stage 4 -> 5 ONLY on a live session Goldilocks hold."""
+    if getattr(st, "demo_mode", False):
+        dc = getattr(st, "demo_controller", None)
+        if dc is not None and hasattr(dc, "tick"):
+            dc.tick()
+        st.refresh_watch(poll_live=False)
+        return
     eff_poll_live = poll_live
     if st._live_temp_blocked_by_hold() or (
         (st.watch_snap.get("phase") or ("", ""))[0] == "HOLD"
@@ -10177,8 +10230,12 @@ def _draw_header_and_footer(scr, st: UIState, col: dict[str, int], hotkeys: str)
         s = st.info["summary"]
         card_desc = "%s (SM %d->%d, %d->%dGB%s)" % (st.card_label, s["sm_now"], s["sm_ceiling"], s["gib_now"], s["gib_ceiling"],
                                                   "; pre-burn, verify owed" if st._verify_owed() else "")
-    top = " CiMP AIO | %s | %s | %s | temp:%s | live-temp:%s " % (
-        st.profile, st.eff.get("bench_host") or "unset", card_desc, t_str, lt_str)
+    if getattr(st, "demo_mode", False):
+        top = " [SIMULATED EXAMPLE] CiMP AIO | %s | %s | %s | temp:%s " % (
+            st.profile, st.eff.get("bench_host") or "192.0.2.42", card_desc, t_str)
+    else:
+        top = " CiMP AIO | %s | %s | %s | temp:%s | live-temp:%s " % (
+            st.profile, st.eff.get("bench_host") or "unset", card_desc, t_str, lt_str)
     badge, upd_avail = cupd.format_header_badge(
         getattr(st, "build_info", None),
         getattr(st, "update_info", None),
@@ -10209,12 +10266,25 @@ def _draw_header_and_footer(scr, st: UIState, col: dict[str, int], hotkeys: str)
             _safe_add(scr, 1, x, ">", col["dim"])
             x += 1 if compact_tabs else 2
 
-    _safe_add(scr, 2, 0, "-" * (w - 1), col["dim"])
-    next_txt, next_ckey = _next_step_text(st)
+    body_top = 3
+    if getattr(st, "demo_mode", False):
+        dc = getattr(st, "demo_controller", None)
+        banner_txt = dc.banner_line(w - 1) if (dc is not None and hasattr(dc, "banner_line")) else " SIMULATED EXAMPLE - OFFLINE DEMO (NO LIVE HARDWARE) "
+        _safe_add(scr, 2, 0, banner_txt[:max(1, w - 1)].ljust(max(1, w - 1)), col["yellow"] | curses.A_REVERSE, max(1, w - 1))
+        _safe_add(scr, 3, 0, "-" * (w - 1), col["dim"])
+        body_top = 4
+    else:
+        _safe_add(scr, 2, 0, "-" * (w - 1), col["dim"])
+    if getattr(st, "demo_mode", False):
+        dc = getattr(st, "demo_controller", None)
+        next_txt = dc.next_hint() if (dc is not None and hasattr(dc, "next_hint")) else "SIMULATED EXAMPLE: press [N] Next scene, [P] Prev scene, [1-7] Stage, [Q] Quit."
+        next_ckey = "yellow"
+    else:
+        next_txt, next_ckey = _next_step_text(st)
     _safe_add(scr, h - 3, 0, (" NEXT:   " + next_txt).ljust(w - 1), col.get(next_ckey, col["green"]))
     _safe_add(scr, h - 2, 0, (" STATUS: " + st.status_msg).ljust(w - 1), col["cyan"])
     _draw_hotkey_bar(scr, h - 1, w, hotkeys, col)
-    return 3, h - 4
+    return body_top, h - 4
 
 
 def _draw_bench_conflict_panel(scr, st: UIState, col: dict[str, int], top: int, bot: int) -> None:
@@ -10325,11 +10395,18 @@ def _draw_stage1(scr, st: UIState, col: dict[str, int], top: int, bot: int) -> N
 
     _safe_add(scr, y, 2, "Bench Profile", col["title"], lw); y += 1
     _safe_add(scr, y, 4, "Host:  %s   MAC: %s" % (st.eff.get("bench_host") or "unset", st.eff.get("bench_mac") or "unset"), 0, lw - 2); y += 1
+    _pmode_s1 = (st.eff.get("power") or "").strip().lower()
+    _ptarget_s1 = (
+        (st.eff.get("wol_mac") or st.eff.get("bench_mac") or "-")
+        if _pmode_s1 == "wol"
+        else (st.eff.get("ipmi_host") or "-")
+    )
+    _pbtn_s1 = "WoL Wake" if _pmode_s1 == "wol" else ("IPMI ON" if _pmode_s1 == "ipmi" else "Power ON")
     _safe_add(scr, y, 4, "Power: %s (%s)   HotPlugMask: %d   Pico: %s" % (
-        st.eff.get("power"), st.eff.get("ipmi_host") or "-", st.eff.get("mask_pciehp", 0),
+        st.eff.get("power"), _ptarget_s1, st.eff.get("mask_pciehp", 0),
         _pico_label(st.eff.get("pico_port"))), 0, lw - 2); y += (2 if wide else 1)
 
-    _safe_add(scr, y, 2, "Live Bench Checks ([T] test, [F] MAC, [P] IPMI ON)", col["title"], lw); y += 1
+    _safe_add(scr, y, 2, "Live Bench Checks ([T] test, [F] MAC, [P] %s)" % _pbtn_s1, col["title"], lw); y += 1
     max_check_y = (bot - 1) if wide else min(bot - 6, y + 4)
     if not st.bench_checks:
         if y <= max_check_y:
@@ -10869,6 +10946,12 @@ def _draw_stage4(scr, st: UIState, col: dict[str, int], top: int, bot: int) -> N
     elif detached:
         r_txt = ("DETACHED (pid %d)" % st.detached_hunt_pid) if st.detached_hunt_pid else "DETACHED (active lock)"
         r_attr = col["yellow"]
+    elif getattr(st, "demo_mode", False) and ph_name == "SHOOTING":
+        r_txt = "SIMULATED SWEEP (active)"
+        r_attr = col["green"]
+    elif getattr(st, "demo_mode", False) and ph_name == "HOLD":
+        r_txt = "HOLD PAUSED (simulated)"
+        r_attr = col["magenta"]
     else:
         r_txt = "IDLE"
         r_attr = col["dim"]
@@ -11108,10 +11191,12 @@ def _draw_stage6_launcher(scr, st: UIState, col: dict[str, int], top: int, bot: 
     n_col = len(col_writes)
     n_total = n_ff + n_col
     if not ready:
-        for ln in _wrap_text("BLOCKED: " + why, mw, max_lines=3 if pp_s6 else 2):
+        _s6_pfx = "PREVIEW (step to Scene 3/4): " if getattr(st, "demo_mode", False) else "BLOCKED: "
+        _s6_attr = col["yellow"] if getattr(st, "demo_mode", False) else col["red"]
+        for ln in _wrap_text(_s6_pfx + why, mw, max_lines=3 if pp_s6 else 2):
             if y > bot:
                 break
-            _safe_add(scr, y, 4, ln, col["red"], mw); y += 1
+            _safe_add(scr, y, 4, ln, _s6_attr, mw); y += 1
         y += 1
         if y <= bot:
             _safe_add(scr, y, 4, ("Stop here for an owner decision; [7] shows Stage 7 (no cold boot on your own)."
@@ -11612,7 +11697,7 @@ def _draw_help_overlay(scr, st: UIState, col: dict[str, int]) -> None:
             ("[F] MAC", "Find bench DHCP IP by MAC with strict SSH host-key check."),
             ("[U] PicoFW", "Verify & flash fresh RP2350 Pico 2 firmware (lab-psr1-push3)."),
             ("[W] Update", "Check GitHub repo for latest CiMP build and optionally pull."),
-            ("[P] PowerON", "Send IPMI chassis power ON (typed POWERON / DISCARD HOLD)."),
+            ("[P] PowerON", "Send IPMI power ON or Wake-on-LAN packet (typed POWERON / DISCARD HOLD)."),
             ("[R] ReadCard", "Capture live 512-row cold snapshot from bench (~15s; core Green)."),
             ("[E] ReadExt", "Capture 512-row cold snapshot with --ext (12 MIG/Media/NVLink regs)."),
             ("[L] Load", "Load an existing cold snapshot JSON from disk."),
@@ -11699,7 +11784,12 @@ def _draw_help_overlay(scr, st: UIState, col: dict[str, int]) -> None:
         h, w = scr.getmaxyx()
         scr.erase()
         mw = max(20, w - 4)
-        _safe_add(scr, 0, 0, " CiMP AIO HELP | [Up/Dn] Scroll | [?]/[Esc]/[Enter]/[Q] Return ".ljust(w), col["hdr"])
+        _help_title = (
+            " [SIMULATED EXAMPLE] CiMP DEMO HELP | [N]Next [P]Prev [1-7]Stage [Space]Auto | [?]/[Q] Return "
+            if getattr(st, "demo_mode", False) else
+            " CiMP AIO HELP | [Up/Dn] Scroll | [?]/[Esc]/[Enter]/[Q] Return "
+        )
+        _safe_add(scr, 0, 0, _help_title.ljust(w), (col["yellow"] | curses.A_REVERSE) if getattr(st, "demo_mode", False) else col["hdr"])
         ov = " ".join(("[%d:%s]" % (n, nm)) if n == st.stage else ("%d:%s" % (n, nm)) for n, nm in STAGES)
         lines: list[tuple[str, int]] = [
             ("STAGES: " + ov, col["cyan"]),
@@ -13172,8 +13262,12 @@ def _curses_loop(scr, st: UIState) -> int:
     }
 
     def _stage1_hotkeys(width: int = 120) -> str:
+        pmode = (st.eff.get("power") or "").strip().lower()
         if width < 96:
-            return "[T]Tst [U]Pico [W]Upd [P]Pwr [R]Rd [E]Ext [L]Ld [0]10G [?]Hlp [Q]Quit"
+            ptag = "[P]WoL" if pmode == "wol" else "[P]Pwr"
+            return "[T]Tst [U]Pico [W]Upd %s [R]Rd [E]Ext [L]Ld [0]10G [?]Hlp [Q]Quit" % ptag
+        if pmode == "wol":
+            return hotkeys_by_stage[1].replace("[P]PwrON", "[P]Wake")
         return hotkeys_by_stage[1]
 
     def _stage2_hotkeys(width: int = 120) -> str:
@@ -13648,7 +13742,14 @@ def _curses_loop(scr, st: UIState) -> int:
 
     def _run_telemetry_consent_modal() -> None:
         ct = st._telemetry_mod()
-        lines = ct.consent_summary_lines()
+        detail_lines = ct.consent_summary_lines()
+        short_lines = [
+            "Help tune CiMP's adaptive glitch hunter with anonymous run telemetry?",
+            "Default is OFF. Nothing is sent unless you opt in with [Y].",
+            "Sends only glitch timing, voltage, and outcome stats (never serials, UUIDs, ECIDs, or IPs).",
+            "Press [D] for full field details, or change anytime with `./cimp telemetry on|off`.",
+        ]
+        show_details = False
         _flush_modal_input()
         _cons_fast_err = [0]
         while True:
@@ -13658,18 +13759,33 @@ def _curses_loop(scr, st: UIState) -> int:
             try:
                 scr.erase()
                 mh, mw = scr.getmaxyx()
-                _safe_add(scr, 0, 0, (" OPTIONAL GLITCH TELEMETRY (OPT-IN) " + " " * mw)[:mw], col["hdr"], mw)
+                hdr_lbl = (
+                    " OPTIONAL GLITCH TELEMETRY (OPT-IN) - DETAILS "
+                    if show_details else
+                    " OPTIONAL GLITCH TELEMETRY (OPT-IN) "
+                )
+                _safe_add(scr, 0, 0, (hdr_lbl + " " * mw)[:mw], col["hdr"], mw)
+                lines = detail_lines if show_details else short_lines
                 y = 2
                 for ln in lines:
-                    if y >= mh - 5:
+                    if y >= mh - 6:
                         break
-                    attr = col["yellow"] if ln.startswith("NEVER sent:") else (col["cyan"] if ln.startswith("Preview ") else 0)
+                    attr = (
+                        col["yellow"] if ln.startswith(("NEVER sent:", "Default is OFF"))
+                        else (col["cyan"] if ln.startswith(("Preview ", "Press [D]")) else 0)
+                    )
                     _safe_add(scr, y, 2, ln[:max(1, mw - 4)], attr, mw - 4)
                     y += 1
-                y = min(mh - 4, y + 1)
-                _safe_add(scr, y, 2, "[Y] Yes, opt in to send hardware-free glitch telemetry after hunts", col["green"], mw - 4)
-                _safe_add(scr, y + 1, 2, "[N] No, keep telemetry off (default; Enter or Esc also declines)", col["dim"], mw - 4)
-                _safe_add(scr, mh - 1, 0, (" [Y] Opt In   [N/Enter/Esc] Keep OFF (Default)" + " " * mw)[:mw], col["bar"], mw)
+                y = min(mh - 5, y + 1)
+                _safe_add(scr, y, 2, "[Y] Yes, opt in to anonymous glitch telemetry", col["green"], mw - 4)
+                _safe_add(scr, y + 1, 2, "[N] No, keep telemetry OFF (default; Enter or Esc also declines)", col["dim"], mw - 4)
+                _safe_add(
+                    scr, y + 2, 2,
+                    "[D] Hide details" if show_details else "[D] Show full details (exact fields sent & never sent)",
+                    col["cyan"], mw - 4,
+                )
+                bar_txt = " [Y] Opt In   [N/Enter/Esc] Keep OFF (Default)   [D] %s" % ("Summary" if show_details else "Details")
+                _safe_add(scr, mh - 1, 0, (bar_txt + " " * mw)[:mw], col["bar"], mw)
                 scr.refresh()
             except curses.error:
                 _mark_tty_terminated(st)
@@ -13687,6 +13803,9 @@ def _curses_loop(scr, st: UIState) -> int:
                 return
             if ch_t in (-1, curses.KEY_RESIZE):
                 continue
+            if ch_t in (ord("d"), ord("D")):
+                show_details = not show_details
+                continue
             if ch_t in (ord("y"), ord("Y")):
                 st.set_telemetry_consent("enabled")
                 return
@@ -13694,7 +13813,8 @@ def _curses_loop(scr, st: UIState) -> int:
                 st.set_telemetry_consent("disabled")
                 return
 
-    st.start_background_update_check()
+    if not getattr(st, "demo_mode", False):
+        st.start_background_update_check()
     last_watch_t = 0.0
     prev_drawn_stage = 0
     _main_fast_err = [0]
@@ -13711,7 +13831,7 @@ def _curses_loop(scr, st: UIState) -> int:
         if w < 72 or h < 18:
             scr.erase()
             msgs = (
-                "Terminal too small (%dx%d)." % (w, h),
+                ("SIMULATED EXAMPLE - " if getattr(st, "demo_mode", False) else "") + ("Terminal too small (%dx%d)." % (w, h)),
                 "Enlarge to at least 80x24 (100x30 recommended).",
                 "Press Q to quit.",
             )
@@ -13742,7 +13862,7 @@ def _curses_loop(scr, st: UIState) -> int:
                     break
             continue
 
-        if getattr(st, "prompt_telemetry_on_launch", False) and st.needs_telemetry_prompt():
+        if (not getattr(st, "demo_mode", False)) and getattr(st, "prompt_telemetry_on_launch", False) and st.needs_telemetry_prompt():
             st.prompt_telemetry_on_launch = False
             try:
                 _run_telemetry_consent_modal()
@@ -13757,7 +13877,11 @@ def _curses_loop(scr, st: UIState) -> int:
             st.reload_cold_cycle_from_burnstate()
         prev_drawn_stage = st.stage
         has_conflict = st._refresh_bench_conflict()
-        if has_conflict:
+        if getattr(st, "demo_mode", False):
+            dc = getattr(st, "demo_controller", None)
+            auto_lbl = "Auto:ON" if (dc is not None and getattr(dc, "auto_play", False)) else "Auto:OFF"
+            stage_hk = "[N]NextScene [P]PrevScene [1-7]Stage [Space]%s [?]Help [Q]Quit" % auto_lbl
+        elif has_conflict:
             stage_hk = "[1-7]Go [?]Help [Q]Quit  (run: %s)" % (
                 st.bench_conflict_rebind_cmd or ("./cimp burnstate rebind --profile %s" % st.profile)
             )
@@ -13797,7 +13921,7 @@ def _curses_loop(scr, st: UIState) -> int:
         elif st.stage == 7:
             _draw_stage7(scr, st, col, top, bot)
         scr.refresh()
-        if st.can_prompt_update_now():
+        if (not getattr(st, "demo_mode", False)) and st.can_prompt_update_now():
             upd_rc = _run_update_flow(from_startup=True)
             if upd_rc is not None:
                 return upd_rc
@@ -13820,8 +13944,42 @@ def _curses_loop(scr, st: UIState) -> int:
             _draw_help_overlay(scr, st, col)
             continue
         if ch in (ord("q"), ord("Q")):
+            if getattr(st, "demo_mode", False):
+                break
             if _handle_quit():
                 break
+            continue
+
+        if getattr(st, "demo_mode", False):
+            dc = getattr(st, "demo_controller", None)
+            if ch in (ord("n"), ord("N"), ord("]"), curses.KEY_RIGHT, 10, 13, curses.KEY_ENTER):
+                if dc is not None:
+                    dc.next_scene()
+            elif ch in (ord("p"), ord("P"), ord("["), curses.KEY_LEFT, curses.KEY_BACKSPACE, 127, 8):
+                if dc is not None:
+                    dc.prev_scene()
+            elif ch == ord(" "):
+                if dc is not None:
+                    dc.toggle_auto_play()
+            elif ch in (ord("s"), ord("S")) and dc is not None and hasattr(dc, "step_hunt_shot"):
+                if not dc.step_hunt_shot():
+                    st.log("SIMULATED EXAMPLE: press [N] for next scene or [P] for previous scene.")
+            elif ord("1") <= ch <= ord("7"):
+                st.stage = ch - ord("0")
+                st.brief_scroll = 0
+                st.log("SIMULATED EXAMPLE: viewing Stage %d (offline demo; press [N]/[P] to change scene)." % st.stage)
+            elif ch == curses.KEY_UP:
+                if st.stage == 2:
+                    st.fuse_cursor = max(0, st.fuse_cursor - 1)
+                else:
+                    st.brief_scroll = max(0, st.brief_scroll - 1)
+            elif ch == curses.KEY_DOWN:
+                if st.stage == 2:
+                    st.fuse_cursor = min(len(cp.ALL_BURNABLE_GROUPS) - 1, st.fuse_cursor + 1)
+                else:
+                    st.brief_scroll = st.brief_scroll + 1
+            else:
+                st.log("SIMULATED EXAMPLE: live bench/hardware actions are disabled ([N]/[P] step scenes, [1-7] stage, [Q] quit).")
             continue
 
         # Global live-temp toggle (opt-in) in stages 1, 4, 5
@@ -13880,29 +14038,40 @@ def _curses_loop(scr, st: UIState) -> int:
                     st.log(st._no_cold_advice(
                         "REFUSED: controller was armed/burned; run Stage 7 [C] cold power cycle before powering on."))
                 else:
+                    pmode_p = (st.eff.get("power") or "").strip().lower()
+                    is_wol_p = (pmode_p == "wol")
+                    act_desc = "sends Wake-on-LAN magic packets (UDP ports 9 & 7) to the bench NIC" if is_wol_p else "sends IPMI chassis power ON to the bench host"
                     has_hold = st.has_active_hold()
                     if has_hold:
                         want = "DISCARD HOLD"
-                        prompt = "Type DISCARD HOLD to power on bench (anything else cancels)"
-                        modal_title = "WARNING: Active Hold - Power ON"
+                        prompt = (
+                            "Type DISCARD HOLD to send Wake-on-LAN packet (anything else cancels)"
+                            if is_wol_p else
+                            "Type DISCARD HOLD to power on bench (anything else cancels)"
+                        )
+                        modal_title = "WARNING: Active Hold - Wake-on-LAN" if is_wol_p else "WARNING: Active Hold - Power ON"
                         explain = [
-                            "What this does: sends IPMI chassis power ON to the bench host.",
+                            "What this does: %s." % act_desc,
                             "WARNING: an unburned hold is active; powering on/cycling drops that hold.",
                             "Reversible? Yes (no fuses written).",
                             "Cancel: press Esc or empty Enter to cancel safely.",
                         ]
                     else:
                         want = "POWERON"
-                        prompt = "Type POWERON to send IPMI power ON (anything else cancels)"
-                        modal_title = "IPMI Chassis Power ON"
+                        prompt = (
+                            "Type POWERON to send Wake-on-LAN packet (anything else cancels)"
+                            if is_wol_p else
+                            "Type POWERON to send IPMI power ON (anything else cancels)"
+                        )
+                        modal_title = "Wake-on-LAN Power ON" if is_wol_p else "IPMI Chassis Power ON"
                         explain = [
-                            "What this does: sends IPMI chassis power ON to the bench host (normal boot, no glitch).",
+                            "What this does: %s (normal boot, no glitch)." % act_desc,
                             "Reversible? Yes (no fuses written).",
                             "Cancel: press Esc or empty Enter to cancel safely.",
                         ]
                     ans = _call_prompt(scr, prompt, "", title=modal_title, explain=explain, strip=False)
                     if ans == want:
-                        _paint_busy_status(scr, st, col, "Sending IPMI chassis power ON...")
+                        _paint_busy_status(scr, st, col, "Sending Wake-on-LAN magic packet..." if is_wol_p else "Sending IPMI chassis power ON...")
                         st.power_on_bench(discard_hold=has_hold)
                     else:
                         st.log("Power ON cancelled.")
@@ -15951,6 +16120,10 @@ def run_stage7_diag(
 
 def print_headless_summary(st: UIState) -> int:
     """Non-curses text summary for small terminals, scripts, or quick inspection."""
+    if getattr(st, "demo_mode", False):
+        dc = getattr(st, "demo_controller", None)
+        sc_line = dc.banner_line(120).strip() if (dc is not None and hasattr(dc, "banner_line")) else "SIMULATED EXAMPLE - OFFLINE DEMO"
+        print("=== %s ===" % sc_line)
     print("=== CiMP AIO SUMMARY (profile=%s, card=%s, bench=%s) ===" % (
         st.profile, st.card_label, st.eff.get("bench_host") or "unset"))
     det = st.detected_cls if isinstance(st.detected_cls, dict) else None
@@ -16205,3 +16378,101 @@ def main(cimp_mod, profile: str, argv: list[str]) -> int:
             except OSError:
                 pass
         return rc
+
+
+def run_demo_curses(st: UIState) -> int:
+    """Run the real curses TUI locked into offline SIMULATED EXAMPLE mode."""
+    global _ACTIVE_TERMINATED
+    st.demo_mode = True
+    st.prompt_telemetry_on_launch = False
+    os.environ.setdefault("ESCDELAY", "25")
+    prev_in_curses = os.environ.get("CIMP_IN_CURSES")
+    os.environ["CIMP_IN_CURSES"] = "1"
+    rc = 0
+    _ACTIVE_TERMINATED = False
+    st._terminated_signal = False
+    st._was_tty = _stdin_is_live_tty()
+    prev_hup = None
+    prev_term = None
+
+    def _on_term(_signum: int, _frame) -> None:
+        _mark_tty_terminated(st)
+
+    sig_installed = False
+    try:
+        prev_hup = signal.signal(signal.SIGHUP, _on_term)
+        prev_term = signal.signal(signal.SIGTERM, _on_term)
+        sig_installed = True
+    except (ValueError, OSError):
+        pass
+    st._sig_installed = sig_installed
+
+    stdscr = None
+    curses_init_err: curses.error | None = None
+    try:
+        _set_bracketed_paste(True)
+        stdscr = curses.initscr()
+        try:
+            curses.noecho()
+            curses.cbreak()
+            stdscr.keypad(True)
+        except (curses.error, OSError):
+            pass
+        try:
+            curses.start_color()
+        except (curses.error, OSError):
+            pass
+        rc = _curses_main(stdscr, st)
+    except curses.error as exc:
+        if _tty_gone(stdscr, st):
+            _mark_tty_terminated(st)
+            rc = 0
+        elif stdscr is None:
+            curses_init_err = exc
+            rc = 1
+        else:
+            raise
+    except OSError as exc:
+        if _is_tty_hangup_error(exc, stdscr, st):
+            _mark_tty_terminated(st)
+            rc = 0
+        else:
+            raise
+    finally:
+        if stdscr is not None:
+            for fn in (
+                lambda: stdscr.keypad(False),
+                curses.echo,
+                curses.nocbreak,
+                curses.endwin,
+            ):
+                try:
+                    fn()
+                except (curses.error, OSError):
+                    pass
+        _set_bracketed_paste(False)
+        st._sig_installed = False
+        _ACTIVE_TERMINATED = False
+        if prev_hup is not None:
+            try:
+                signal.signal(signal.SIGHUP, prev_hup)
+            except (ValueError, OSError):
+                pass
+        if prev_term is not None:
+            try:
+                signal.signal(signal.SIGTERM, prev_term)
+            except (ValueError, OSError):
+                pass
+        if prev_in_curses is None:
+            os.environ.pop("CIMP_IN_CURSES", None)
+        else:
+            os.environ["CIMP_IN_CURSES"] = prev_in_curses
+    if curses_init_err is not None:
+        print(
+            "ERROR: curses failed to initialize (%s). Set TERM=xterm-256color, or use ./cimp demo --summary."
+            % curses_init_err,
+            file=sys.stderr,
+        )
+        return 1
+    _clear_exit_screen(st)
+    return int(rc or 0)

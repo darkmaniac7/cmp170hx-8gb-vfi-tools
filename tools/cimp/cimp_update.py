@@ -143,6 +143,7 @@ def local_build_info(repo_dir: str | Path = REPO) -> dict:
     info = {
         "version": APP_VERSION,
         "build_num": 0,
+        "shallow": False,
         "git_sha": "",
         "git_sha_full": "",
         "branch": "",
@@ -164,9 +165,13 @@ def local_build_info(repo_dir: str | Path = REPO) -> dict:
         info["git_sha_full"] = full_sha
         info["git_sha"] = full_sha[:7]
 
-        p_cnt = _run_git(rdir, ["rev-list", "--count", "HEAD"], timeout=3.0)
-        if p_cnt.returncode == 0 and p_cnt.stdout.strip().isdigit():
-            info["build_num"] = int(p_cnt.stdout.strip())
+        p_sh = _run_git(rdir, ["rev-parse", "--is-shallow-repository"], timeout=3.0)
+        is_shallow = (p_sh.returncode == 0 and p_sh.stdout.strip().lower() == "true")
+        info["shallow"] = is_shallow
+        if not is_shallow:
+            p_cnt = _run_git(rdir, ["rev-list", "--count", "HEAD"], timeout=3.0)
+            if p_cnt.returncode == 0 and p_cnt.stdout.strip().isdigit():
+                info["build_num"] = int(p_cnt.stdout.strip())
 
         p_br = _run_git(rdir, ["rev-parse", "--abbrev-ref", "HEAD"], timeout=3.0)
         if p_br.returncode == 0:
@@ -185,7 +190,10 @@ def local_build_info(repo_dir: str | Path = REPO) -> dict:
             info["origin_url"] = redact_url(p_or.stdout.strip())
 
         mark = "*" if info["dirty"] else ""
-        if info["build_num"] > 0:
+        if info["shallow"]:
+            info["display"] = "v%s unknown (shallow clone) (%s%s)" % (APP_VERSION, info["git_sha"], mark)
+            info["short_display"] = "unknown (shallow clone) (%s%s)" % (info["git_sha"], mark)
+        elif info["build_num"] > 0:
             info["display"] = "v%s b%d (%s%s)" % (APP_VERSION, info["build_num"], info["git_sha"], mark)
             info["short_display"] = "b%d (%s%s)" % (info["build_num"], info["git_sha"], mark)
         else:

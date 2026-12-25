@@ -1352,9 +1352,8 @@ def classify_boot(out, rc):
     if m:
         if rc != 15:
             return "unknown", None, "unconfirmed stall hold: launcher exit %d, expected 15" % rc
-        if "MISTIMED" in m.group(0):
-            return "partial", None, m.group(0)
-        return ("goldilocks" if "goldilocks signature" in m.group(0) else "partial"), None, m.group(0)
+        # GFW is stalled: never present a stall hold as a normal GOLDILOCKS HELD burn prompt.
+        return "partial", None, m.group(0)
     if re.search(r"^>>> PARTIAL HELD", out, re.M):
         if rc != 13:
             return "unknown", None, "unconfirmed partial hold: launcher exit %d, expected 13" % rc

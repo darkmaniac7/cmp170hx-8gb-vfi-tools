@@ -24,7 +24,7 @@ BOOT = re.compile(r"bench up \S+s boot_id (" + ID + r")\s*$")
 ATTEMPT = re.compile(r"boot-(\d+)\.(out|log)$")
 CLOCK = r"((?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d)"
 CYCLE = re.compile(r"cycle \(\w+\): clean shutdown " + CLOCK + "$")
-ON = re.compile(r"power on(?: \(Wake-on-LAN\))? " + CLOCK + "$")
+ON = re.compile(r"power on(?: \(Wake-on-LAN\))? " + CLOCK + r"(?:\s+via\s+\S.*)?$")
 SAMPLE = re.compile(r"cycle clock: (request|power_on|ssh_ready) (\d{1,15}|\?)(?: cause=([a-z_]+))?")
 LEGACY_PREFLIGHT = re.compile(
     r"(?:NOCYCLE=auto: bench needs fresh power cycle \(CYCLE:([\w.:=!-]+)\)"
@@ -3577,11 +3577,17 @@ def selections(response, allowed):
 
 
 class Observer:
-    def __init__(self, logs, reports, endpoint, model="", run_prefix="", profile_dir=None, profile_name=""):
+    def __init__(self, logs, reports, endpoint, model="", run_prefix="", profile_dir=None, profile_name="",
+                 demo_mode: bool = False, demo_meta_fn=None):
         self.run_prefix = run_prefix
         self.logs, self.reports, self.model = Path(logs), Path(reports), (model or "")
         self.profile_dir = Path(profile_dir) if profile_dir else None
         self.profile_name = profile_name or ""
+        self.demo_mode = bool(demo_mode)
+        self.demo_meta_fn = demo_meta_fn
+        if self.demo_mode:
+            self.model = ""
+            endpoint = ""
         self.endpoint = urlsplit(endpoint) if endpoint else None
         if self.model or endpoint:
             if (not self.endpoint or self.endpoint.scheme != "http"
@@ -3623,15 +3629,26 @@ class Observer:
                     })
                 tl.sort(key=lambda e: (e.get("sort_ms") or 0, e.get("title") or ""), reverse=True)
                 snap["timeline"] = tl[:180]
-            return dict(
+            out = dict(
                 snap,
-                state=self.state,
+                state=("Simulated Example" if self.demo_mode else self.state),
                 activity=act,
                 draft=self.draft.copy(),
                 report=self.report,
-                model=self.model,
-                model_enabled=bool(self.model),
+                model=("" if self.demo_mode else self.model),
+                model_enabled=(False if self.demo_mode else bool(self.model)),
+                demo_mode=self.demo_mode,
             )
+            if self.demo_mode:
+                meta = {}
+                if callable(self.demo_meta_fn):
+                    try:
+                        meta = dict(self.demo_meta_fn() or {})
+                    except Exception:
+                        meta = {}
+                out["demo_banner"] = "SIMULATED EXAMPLE - OFFLINE DEMO (NO LIVE HARDWARE)"
+                out["demo_scene"] = meta
+            return out
 
     def start(self):
         with self.lock:
@@ -3755,6 +3772,8 @@ class Handler(BaseHTTPRequestHandler):
         return self.send(404, {"error": "Unknown path"})
 
     def do_POST(self):
+        if getattr(self.server.observer, "demo_mode", False):
+            return self.send(403, {"error": "SIMULATED EXAMPLE: live review actions are disabled"})
         if (not self.host_ok() or self.headers.get("Origin") != "http://" + self.headers.get("Host", "")
                 or self.headers.get("X-Observer-Action") != "review"):
             return self.send(403, {"error": "Same-origin review required"})
@@ -3849,6 +3868,7 @@ def main(argv=None, *, default_profile: str | None = None):
     p.add_argument("--model-url", default="http://localhost:8002/v1", help="Local OpenAI-compatible API base")
     p.add_argument("--model", default="", help="Optional model ID served by the local endpoint for AI report drafts")
     p.add_argument("--reports", type=Path, help="Directory for this campaign's private report revisions")
+    p.add_argument("--open", action="store_true", help="Open the loopback Observer URL in the Windows (WSL) or local browser")
     a = p.parse_args(argv)
     try:
         root = resolve_logs_dir(a.logs, a.profile)
@@ -3870,11 +3890,20 @@ def main(argv=None, *, default_profile: str | None = None):
             profile_dir=pdir, profile_name=pname,
         )
         if bind_host in ("127.0.0.1", "localhost"):
+            obs_url = f"http://127.0.0.1:{server.server_port}/"
             print(
                 f"CiMP observer on http://localhost:{server.server_port}/ "
                 f"(remote browser: ssh -L {server.server_port}:127.0.0.1:{server.server_port} <host>)",
                 flush=True,
             )
+            if a.open:
+                try:
+                    import cimp_demo as _cd_open  # noqa: E402
+                    _cd_open.open_loopback_browser(obs_url)
+                except Exception:
+                    pass
+        elif a.open:
+            print("WARNING: --open is only supported when bound to 127.0.0.1 or localhost.", flush=True)
         else:
             print(
                 f"WARNING: CiMP observer bound on {bind_host}:{server.server_port} with no authentication; "

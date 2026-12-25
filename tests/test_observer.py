@@ -601,7 +601,7 @@ class TestObserverSinglePaneTelemetry(unittest.TestCase):
             secret_tokens = [
                 "SuperSecretPass99",
                 "198.51.100.42",
-                "aa:bb:cc:dd:ee:ff",
+                "00:00:5e:00:53:ff",
                 "SN9876543210",
                 "9988776655443",
                 "11112222-3333-4444-5555-666677778888",
@@ -610,7 +610,7 @@ class TestObserverSinglePaneTelemetry(unittest.TestCase):
             (run / "shots.jsonl").write_text(json.dumps({
                 "shot_n": 1, "ts": "2026-12-06T08:00:00Z", "v_mv": 370, "trough_mv": 318, "outcome": "poisoned",
                 "notes": (
-                    "SSHPASS=SuperSecretPass99 host=198.51.100.42 mac=aa:bb:cc:dd:ee:ff "
+                    "SSHPASS=SuperSecretPass99 host=198.51.100.42 mac=00:00:5e:00:53:ff "
                     "board_serial=SN9876543210 bare=9988776655443 boot=11112222-3333-4444-5555-666677778888 "
                     "pico=usb-Raspberry_Pi_Pico_CAFEBABE1234-if00 /home/alice/private.key"
                 ),

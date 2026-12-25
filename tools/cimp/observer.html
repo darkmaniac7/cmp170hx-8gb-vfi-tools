@@ -50,6 +50,32 @@
       font-variant-numeric: tabular-nums;
     }
 
+    .demo-banner {
+      background: repeating-linear-gradient(
+        -45deg,
+        rgba(245, 158, 11, 0.20),
+        rgba(245, 158, 11, 0.20) 12px,
+        rgba(15, 23, 38, 0.94) 12px,
+        rgba(15, 23, 38, 0.94) 24px
+      );
+      border-bottom: 2px solid var(--sig-warn);
+      color: #fde68a;
+      font: 700 13px/1.35 var(--mono);
+      letter-spacing: 0.04em;
+      padding: 8px 16px;
+      text-align: center;
+    }
+    .demo-banner[hidden] { display: none; }
+    .demo-banner .demo-tag {
+      display: inline-block;
+      background: var(--sig-warn);
+      color: #111827;
+      padding: 2px 8px;
+      border-radius: 4px;
+      margin-right: 10px;
+      font-weight: 800;
+    }
+
     /* Top Status Strip */
     .topbar {
       position: relative;
@@ -849,6 +875,9 @@
   </style>
 </head>
 <body>
+  <div class="demo-banner" id="demo-banner" role="status" aria-live="polite" hidden>
+    <span class="demo-tag">SIMULATED EXAMPLE</span><span id="demo-banner-text">OFFLINE DEMO (NO LIVE HARDWARE)</span>
+  </div>
   <header class="topbar">
     <div class="topbar-inner">
       <div class="brand-group">
@@ -1204,6 +1233,19 @@
     }
 
     function renderTopBar(d) {
+      const demoEl = el('demo-banner');
+      if (demoEl) {
+        if (d.demo_mode) {
+          demoEl.hidden = false;
+          const sc = d.demo_scene || {};
+          const scTxt = sc.title ? ('  |  Scene ' + (sc.index || 1) + '/' + (sc.total || 5) + ': ' + sc.title) : '';
+          set('demo-banner-text', 'OFFLINE DEMO (NO LIVE HARDWARE)' + scTxt);
+          document.title = 'SIMULATED EXAMPLE - CiMP Observer';
+        } else {
+          demoEl.hidden = true;
+          document.title = 'CiMP Mission Control Observer';
+        }
+      }
       const b = d.bench || {};
       const card = b.card ? 'Card ' + b.card : 'CiMP Bench';
       const prof = b.profile ? ' (' + b.profile + ')' : '';
@@ -1774,7 +1816,7 @@
       const conn = el('connection');
       if (conn) {
         conn.className = 'conn-pill';
-        conn.textContent = 'Live (' + (snap.state === 'Reviewing' ? '0.25s' : '2.5s') + ')';
+        conn.textContent = snap.demo_mode ? 'Simulated Example' : ('Live (' + (snap.state === 'Reviewing' ? '0.25s' : '2.5s') + ')');
       }
 
       // Optional Local LLM Reviewer

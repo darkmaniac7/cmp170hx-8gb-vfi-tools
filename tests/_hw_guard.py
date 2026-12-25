@@ -1110,6 +1110,7 @@ def landlock_blocks_reparenting() -> bool:
 
 def bootstrap_test_process(test_file: str | None = None, *, extra_rw: list[str] | None = None) -> None:
     """Fail-closed bootstrap for pytest, burn_mutants, and every directly invoked test file (including python3 -I)."""
+    os.environ.setdefault("CIMP_DISABLE_LAN_SWEEP", "1")
     enable()
     repo_root = os.path.dirname(os.path.dirname(os.path.abspath(test_file or __file__)))
     install_tool_stubs()
@@ -1148,6 +1149,8 @@ def ensure_child_sitecustomize(dirpath: str) -> str:
         "if _spec is not None and _spec.loader is not None:",
         "    _mod = _iu.module_from_spec(_spec)",
         "    _spec.loader.exec_module(_mod)",
+        "    import os as _os",
+        "    _os.environ.setdefault('CIMP_DISABLE_LAN_SWEEP', '1')",
         "    _mod.enable()",
         "",
     ]
@@ -1185,6 +1188,7 @@ def isolate_unittest_env(test_case, root_dir) -> None:
     clean_env["XDG_CACHE_HOME"] = fake_cache
     prev_roots = clean_env.get("CIMP_TEST_GUARD_TMP_ROOTS", "")
     clean_env["CIMP_TEST_GUARD_TMP_ROOTS"] = root_s if not prev_roots else (root_s + os.pathsep + prev_roots)
+    clean_env["CIMP_DISABLE_LAN_SWEEP"] = "1"
     prev_pp = clean_env.get("PYTHONPATH", "")
     clean_env["PYTHONPATH"] = site_dir if not prev_pp else (site_dir + os.pathsep + prev_pp)
     p_env = mock.patch.dict(os.environ, clean_env, clear=True)

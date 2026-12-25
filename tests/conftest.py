@@ -71,6 +71,7 @@ def _isolate_cimp_user_env(tmp_path, monkeypatch):
         monkeypatch.setenv("XDG_RUNTIME_DIR", fake_run)
         monkeypatch.setenv("XDG_CACHE_HOME", str(fake_cache))
         monkeypatch.setenv("CIMP_TEST_GUARD_TMP_ROOTS", str(tmp_path))
+        monkeypatch.setenv("CIMP_DISABLE_LAN_SWEEP", "1")
         cur_pp = os.environ.get("PYTHONPATH", "")
         new_pp = site_dir if not cur_pp else (site_dir + os.pathsep + cur_pp)
         monkeypatch.setenv("PYTHONPATH", new_pp)
