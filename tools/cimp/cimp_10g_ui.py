@@ -2299,7 +2299,7 @@ def _draw_help_overlay(scr, st: TenGBUIState, col: dict[str, int]) -> None:
                 y += 1
             y += 1
             if y < h - 3:
-                _safe_add(scr, y, 3, "Global keys: [1-6] Jump stage | [Bksp] Back | [8] Switch to 8 GB Pico TUI | [Q] Quit", col["yellow"], w - 5)
+                _safe_add(scr, y, 3, "Global keys: [1-6] Jump stage | [!] Doctor | [Bksp] Back | [8] Switch to 8 GB Pico TUI | [Q] Quit", col["yellow"], w - 5)
             _safe_add(scr, h - 2, 2, "Press any key to close help.", col["dim"], w - 4)
             scr.refresh()
             t0 = time.monotonic()
@@ -2336,6 +2336,108 @@ def _draw_help_overlay(scr, st: TenGBUIState, col: dict[str, int]) -> None:
             fast_err = 0
             continue
         return
+
+
+def _render_doctor_canvas(scr, st: TenGBUIState, col: dict[str, int], res: dict) -> None:
+    """Render read-only Doctor ('What's wrong?') overlay in 10 GB TUI with full wrapping."""
+    import cimp_doctor as cdoc  # noqa: E402
+    h, w = scr.getmaxyx()
+    scr.erase()
+    hdr = " CiMP DOCTOR (What's Wrong? - Read-Only) | [R] Re-run [!]/[Q]/[Esc] Close "
+    _safe_add(scr, 0, 0, hdr.ljust(w), col["bar"], w)
+    sub_hdr = "Profile: %s  |  10 GB Stage: %d  |  Elapsed: %.1fs  |  Read-only" % (
+        res.get("profile") or st.profile, int(res.get("stage") or st.stage), float(res.get("elapsed_s") or 0.0)
+    )
+    inner_w = max(10, w - 4)
+    _safe_add(scr, 1, 2, sub_hdr, col["cyan"], inner_w)
+    layout = cdoc.build_doctor_tui_rows(res, h, w)
+    y = 2
+    for st_tag, badge, lbl, det_seg, is_cont in layout["check_rows"]:
+        if y >= h - 2:
+            break
+        attr = col["green"] if st_tag == "OK" else (col["red"] if st_tag == "PROBLEM" else col["yellow"])
+        det_x = 2 + len(badge) + 1 + len(lbl) + 1
+        det_w = max(8, w - det_x - 1)
+        if not is_cont:
+            _safe_add(scr, y, 2, badge, attr, len(badge))
+            _safe_add(scr, y, 2 + len(badge) + 1, lbl, col["title"], len(lbl))
+        _safe_add(scr, y, det_x, det_seg, 0, det_w)
+        y += 1
+    footer_need = 1 + len(layout["next_lines"]) + len(layout["run_lines"])
+    if y + 1 + footer_need <= h - 1:
+        y += 1
+    if y < h - 1:
+        _safe_add(scr, y, 2, "-" * inner_w, col["dim"], inner_w)
+        y += 1
+    n_attr = col["red"] if res.get("exit_code") == 1 else col["green"]
+    for ln in layout["next_lines"]:
+        if y >= h - 1:
+            break
+        _safe_add(scr, y, 2, ln, n_attr, inner_w)
+        y += 1
+    for ln in layout["run_lines"]:
+        if y >= h - 1:
+            break
+        _safe_add(scr, y, 2, ln, col["cyan"], inner_w)
+        y += 1
+    _safe_add(scr, h - 1, 0, " [R] Re-run Doctor  [!]/[Q]/[Esc] Close (read-only; no config/hardware changed) ".ljust(w), col["bar"], w)
+    scr.refresh()
+
+
+def _draw_doctor_overlay(scr, st: TenGBUIState, col: dict[str, int]) -> None:
+    """Interactive [!] Doctor ('What's wrong?') overlay available from every 10 GB stage (leaves [H] Hold untouched)."""
+    import cimp_doctor as cdoc  # noqa: E402
+    cimp_m = st.cimp
+    if cimp_m is None:
+        import cimp as cimp_m  # noqa: E402
+    prof = st.profile or (cimp_m.pick_profile(None) if hasattr(cimp_m, "pick_profile") else None) or "default"
+    real_scr = _is_real_curses_window(scr)
+    fast_err = 0
+    res = cdoc.run_doctor(cimp_m, prof, stage=st.stage)
+    while True:
+        if _stdin_hung_up(scr=scr, st=st):
+            st._terminated_signal = True
+            return
+        try:
+            _render_doctor_canvas(scr, st, col, res)
+            t0 = time.monotonic()
+            ch = scr.getch()
+            dt = time.monotonic() - t0
+        except curses.error:
+            st._terminated_signal = True
+            return
+        except OSError as exc:
+            if not _is_tty_hangup_error(exc, scr, st):
+                raise
+            st._terminated_signal = True
+            return
+        except KeyboardInterrupt:
+            return
+        if _stdin_hung_up(scr=scr, st=st):
+            st._terminated_signal = True
+            return
+        if ch == -1:
+            if getattr(scr, "_eof_on_minus1", False):
+                st._terminated_signal = True
+                return
+            if real_scr or getattr(st, "_was_tty", False):
+                if dt < 0.05:
+                    fast_err += 1
+                    if fast_err >= 8:
+                        st._terminated_signal = True
+                        return
+                else:
+                    fast_err = 0
+                continue
+            return
+        if ch == curses.KEY_RESIZE:
+            fast_err = 0
+            continue
+        if ch in (ord("!"), ord("q"), ord("Q"), 27, 3, 10, 13, curses.KEY_ENTER):
+            return
+        if ch in (ord("r"), ord("R")):
+            fast_err = 0
+            res = cdoc.run_doctor(cimp_m, prof, stage=st.stage)
 
 
 def _next_guidance(st: TenGBUIState) -> tuple[str, str]:
@@ -2785,6 +2887,11 @@ def _curses_10g_loop(scr, st: TenGBUIState, real_scr: bool) -> Any:
             return 0
         if ch == ord("?"):
             _draw_help_overlay(scr, st, col)
+            continue
+        if ch == ord("!"):
+            _draw_doctor_overlay(scr, st, col)
+            if st._terminated_signal or _stdin_hung_up(scr=scr, st=st):
+                break
             continue
         if ch == ord("8"):
             return SWITCH_TO_8G

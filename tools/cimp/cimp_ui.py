@@ -11689,6 +11689,106 @@ def _draw_stage7(scr, st: UIState, col: dict[str, int], top: int, bot: int) -> N
             _safe_add(scr, top + 1 + i, rx, clean_ln, lattr, rw)
 
 
+
+
+def _render_doctor_canvas(scr, st: UIState, col: dict[str, int], res: dict) -> None:
+    """Render read-only Doctor ('What's wrong?') overlay wrapping PROBLEM details, NEXT STEP, and RUN cleanly."""
+    import cimp_doctor as cdoc  # noqa: E402
+    h, w = scr.getmaxyx()
+    scr.erase()
+    hdr = (
+        " [SIMULATED EXAMPLE] CiMP DOCTOR (What's Wrong?) | [R] Re-run [!]/[Q]/[Esc] Close "
+        if getattr(st, "demo_mode", False) else
+        " CiMP DOCTOR (What's Wrong? - Read-Only) | [R] Re-run [!]/[Q]/[Esc] Close "
+    )
+    _safe_add(scr, 0, 0, hdr.ljust(w), (col["yellow"] | curses.A_REVERSE) if getattr(st, "demo_mode", False) else col["hdr"])
+    sub_hdr = "Profile: %s  |  Stage: %d  |  Elapsed: %.1fs  |  Read-only" % (
+        res.get("profile") or st.profile, int(res.get("stage") or st.stage), float(res.get("elapsed_s") or 0.0)
+    )
+    inner_w = max(10, w - 4)
+    _safe_add(scr, 1, 2, sub_hdr, col["cyan"], inner_w)
+    layout = cdoc.build_doctor_tui_rows(res, h, w)
+    y = 2
+    for st_tag, badge, lbl, det_seg, is_cont in layout["check_rows"]:
+        if y >= h - 2:
+            break
+        attr = col["green"] if st_tag == "OK" else (col["red"] if st_tag == "PROBLEM" else col["yellow"])
+        det_x = 2 + len(badge) + 1 + len(lbl) + 1
+        det_w = max(8, w - det_x - 1)
+        if not is_cont:
+            _safe_add(scr, y, 2, badge, attr, len(badge))
+            _safe_add(scr, y, 2 + len(badge) + 1, lbl, col["title"], len(lbl))
+        _safe_add(scr, y, det_x, det_seg, 0, det_w)
+        y += 1
+    footer_need = 1 + len(layout["next_lines"]) + len(layout["run_lines"])
+    if y + 1 + footer_need <= h - 1:
+        y += 1
+    if y < h - 1:
+        _safe_add(scr, y, 2, "-" * inner_w, col["dim"], inner_w)
+        y += 1
+    n_attr = col["red"] if res.get("exit_code") == 1 else col["green"]
+    for ln in layout["next_lines"]:
+        if y >= h - 1:
+            break
+        _safe_add(scr, y, 2, ln, n_attr, inner_w)
+        y += 1
+    for ln in layout["run_lines"]:
+        if y >= h - 1:
+            break
+        _safe_add(scr, y, 2, ln, col["cyan"], inner_w)
+        y += 1
+    _safe_add(scr, h - 1, 0, " [R] Re-run Doctor  [!]/[Q]/[Esc] Close (read-only; no config/hardware changed) ".ljust(w), col["bar"])
+    scr.refresh()
+
+
+def _draw_doctor_overlay(scr, st: UIState, col: dict[str, int]) -> None:
+    """Interactive [!] Doctor ('What's wrong?') overlay available from every stage."""
+    import cimp_doctor as cdoc  # noqa: E402
+    _paint_busy_status(scr, st, col, "Running read-only CiMP Doctor checks...")
+    res = cdoc.run_doctor(st.cimp, st.profile, stage=st.stage, demo_mode=bool(getattr(st, "demo_mode", False)))
+    scr.timeout(500)
+    _doc_fast_err = [0]
+    try:
+        while True:
+            if _tty_gone(scr, st):
+                _mark_tty_terminated(st)
+                break
+            try:
+                _render_doctor_canvas(scr, st, col, res)
+            except curses.error:
+                _mark_tty_terminated(st)
+                break
+            except OSError as exc:
+                if _is_tty_hangup_error(exc, scr, st):
+                    _mark_tty_terminated(st)
+                    break
+                raise
+            try:
+                ch = _read_curses_key(scr, st, fast_err_state=_doc_fast_err)
+            except KeyboardInterrupt:
+                break
+            if ch == _KEY_HANGUP:
+                break
+            if ch == -1:
+                continue
+            if ch == curses.KEY_RESIZE:
+                try:
+                    curses.update_lines_cols()
+                except Exception:
+                    pass
+                continue
+            if ch in (ord("!"), ord("q"), ord("Q"), 27, 3, 10, 13, curses.KEY_ENTER):
+                break
+            if ch in (ord("r"), ord("R")):
+                _paint_busy_status(scr, st, col, "Re-running read-only CiMP Doctor checks...")
+                res = cdoc.run_doctor(st.cimp, st.profile, stage=st.stage, demo_mode=bool(getattr(st, "demo_mode", False)))
+    finally:
+        try:
+            scr.timeout(250)
+        except Exception:
+            pass
+
+
 def _draw_help_overlay(scr, st: UIState, col: dict[str, int]) -> None:
     """Interactive [?] Help screen covering all 7 stages, current keys, typed words, and recovery."""
     stage_keys = {
@@ -11806,6 +11906,7 @@ def _draw_help_overlay(scr, st: UIState, col: dict[str, int]) -> None:
         lines.append(("", 0))
         lines.append(("NAVIGATION & RECOVERY", col["title"]))
         lines.append(("  Back: [Backspace] (previous stage) or [1-7] (jump on Stages 1-3, 5-7; [7] on Stage 4 when armed/owed/suspect).", 0))
+        lines.append(("  Doctor: [!] Open read-only 'What's wrong?' bench diagnostic from any stage.", 0))
         lines.append(("  Stop a detached hunt cleanly after its current boot: touch <run_dir>/STOP (or Stage 4 [P]).", col["dim"]))
 
         body_h = max(1, h - 3)
@@ -13942,6 +14043,12 @@ def _curses_loop(scr, st: UIState) -> int:
             continue
         if ch == ord("?"):
             _draw_help_overlay(scr, st, col)
+            continue
+        if ch == ord("!"):
+            _draw_doctor_overlay(scr, st, col)
+            if _tty_gone(scr, st):
+                _mark_tty_terminated(st)
+                break
             continue
         if ch in (ord("q"), ord("Q")):
             if getattr(st, "demo_mode", False):

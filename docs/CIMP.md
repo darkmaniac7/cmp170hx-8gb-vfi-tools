@@ -1457,6 +1457,21 @@ Guided bench profile creation for first-time setup and travel benches:
 - Runs a strict read-only SSH probe to auto-fill permanent NIC MAC (`bench_mac` / `wol_mac`), stable Pico `/dev/serial/by-id/...` path, BMC IP address (via `ipmitool lan print` when `power=ipmi`), and any existing `<bench_dir>/bench_id` anchor.
 - Enforces the existing identity-edit lock, anchored `bench_id`, and one-profile-per-bench gates before saving, generates `ssh_config` / shims / `bench.conf`, and runs `./cimp config --test`.
 
+## doctor (`./cimp doctor`)
+
+Read-only "What's wrong?" bench diagnostic (also available on every 8 GB and 10 GB TUI stage via `[!]`):
+
+```bash
+./cimp doctor                  # run all 9 checks for Stage 1 (default)
+./cimp doctor --stage 4        # check driver state against Stage 4 (glitch hunt)
+./cimp doctor --json           # structured JSON output
+```
+
+- Runs strictly read-only checks in order: settings, bench reachability (using the local `/24` sweep to detect DHCP moves without auto-saving), strict SSH host key, power control (WoL NIC MAC + `Wake-on: g`, or read-only BMC `chassis power status`), card presence and 8 GB vs 10 GB family, driver state for the stage, Pico presence (8 GB only; `not needed for 10 GB`), temperature, and persisted burnstate.
+- Reports `OK`, `PROBLEM`, or `NOT CHECKED`, followed by one concrete next step for the first blocking problem.
+- Safe during active hunts/burns (never touches GPU or Pico while a lock is held) and redacts serials, UUIDs, die IDs, ECIDs, and secrets so output can be pasted into an issue.
+- Exit codes: `0` (no blocking problem), `1` (problem found), `2` (could not finish).
+
 ## demo (`./cimp demo`)
 
 Offline isolated `SIMULATED EXAMPLE` that walks through a synthetic CMP 170HX 8 GB -> 80 GiB Green Core example (`intake -> hunt -> hold -> burn -> verify`) through the real CiMP AIO TUI and Mission Control Observer:

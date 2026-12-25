@@ -4,6 +4,7 @@
   cimp start             all-in-one single-screen terminal UI (card read -> checkboxes -> hunt -> AI verify -> burn)
   cimp config            set up (or change) this machine's bench profile, interactively; --yes for agents
   cimp config --test     read-only checks: config, log dir, ping, ssh, Pico port present, bench venv
+  cimp doctor            read-only 'What\'s wrong?' check (OK/PROBLEM/NOT CHECKED + one next step)
   cimp watch             live, read-only status panel of the run (phase, temperature, fan cue, last shots)
   cimp hunt <args>       the goldilocks hunter (tools/hunter/goldilocks_hunt.py) with this profile's bench settings
   cimp plan <args>       inspect a cold snapshot, select unlock groups, compute and cross-check a fuse plan
@@ -5329,6 +5330,7 @@ def build_parser():
     sub = p.add_subparsers(dest="cmd", required=True)
     sub.add_parser("setup", help="guided bench profile setup (host key check, WoL/IPMI/manual, MAC/Pico/BMC probe, config --test)", add_help=False)
     sub.add_parser("demo", help="offline isolated SIMULATED EXAMPLE through the real TUI and Observer (no hardware or network)", add_help=False)
+    sub.add_parser("doctor", help="read-only What's wrong? bench diagnostic with one clear next step", add_help=False)
     sp = sub.add_parser("config", help="set up or show this machine's bench profile")
     # --profile is also accepted after `config`; SUPPRESS keeps the global --profile when this one is absent.
     sp.add_argument("--profile", dest="profile", default=argparse.SUPPRESS, help=argparse.SUPPRESS)
@@ -5394,13 +5396,19 @@ def main(argv=None):
             sys.path.insert(0, HERE)
         import cimp_update  # noqa: E402
         return cimp_update.main_version(argv[i + 1:])
-    if i < len(argv) and argv[i] in ("setup", "demo", "hunt", "plan", "burn", "burnstate", "mem", "a100", "diag", "10g", "media", "pico", "support-bundle", "telemetry", "version", "update", "observe", "start", "ui"):
+    if i < len(argv) and argv[i] in ("setup", "demo", "doctor", "hunt", "plan", "burn", "burnstate", "mem", "a100", "diag", "10g", "media", "pico", "support-bundle", "telemetry", "version", "update", "observe", "start", "ui"):
         subcmd = argv[i]
         if subcmd == "demo":
             if HERE not in sys.path:
                 sys.path.insert(0, HERE)
             import cimp_demo  # noqa: E402
             return cimp_demo.main(argv[i + 1:])
+        if subcmd == "doctor":
+            a_doc = p.parse_args(argv[:i + 1])
+            if HERE not in sys.path:
+                sys.path.insert(0, HERE)
+            import cimp_doctor  # noqa: E402
+            return cimp_doctor.main(sys.modules[__name__], a_doc.profile, argv[i + 1:])
         if subcmd == "setup":
             a_setup = p.parse_args(argv[:i + 1])
             if HERE not in sys.path:
