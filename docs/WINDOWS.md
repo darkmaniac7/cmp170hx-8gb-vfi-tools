@@ -225,6 +225,15 @@ To pull the latest build cleanly:
 
 **What you should see:** A clean fast-forward (`git pull --ff-only`) to the latest commit. Your saved profiles, SSH host keys, and burnstate under `~/.config/cimp/` stay untouched.
 
+**Upgrading from `b127` through `b130` (non-root WSL user):** Those earlier builds refuse `./cimp update` when run without root. Close CiMP first, then update once with plain git:
+
+```bash
+cd ~/cimp
+git pull --ff-only
+```
+
+From `b131` onward, `./cimp update` works directly as your normal WSL user whenever the controller has no local NVIDIA PCI cards or local bench locks. Do not run `sudo ./cimp update` on the laptop, because `root` uses a different home directory and git ownership context than your WSL user.
+
 ---
 
 ## Step 9: How to undo everything

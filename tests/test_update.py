@@ -792,12 +792,24 @@ class TestAstraReviewRegressions(unittest.TestCase):
                         burn_p = lk_dir / "vfi-burn.lock"
                         pico_p = lk_dir / "vfi-pico.lock"
 
+                        pci_nv = td_p / ("pci_nv_%s_%s" % (mode_name, supply_mode))
+                        (pci_nv / "0000:41:00.0").mkdir(parents=True, exist_ok=True)
+                        (pci_nv / "0000:41:00.0" / "vendor").write_text("0x10de\n", encoding="utf-8")
+                        os.chmod(pci_nv, 0o755)
+                        os.chmod(pci_nv / "0000:41:00.0", 0o755)
+                        os.chmod(pci_nv / "0000:41:00.0" / "vendor", 0o644)
+                        dev_clean = td_p / ("dev_clean_%s_%s" % (mode_name, supply_mode))
+                        dev_clean.mkdir(exist_ok=True)
+                        os.chmod(dev_clean, 0o755)
+
                         child_py = (
                             "import sys, os\n"
                             "sys.path.insert(0, %r)\n"
                             "import cimp_update as cupd\n"
                             "cupd.CANONICAL_BURN_LOCK = %r\n"
                             "cupd.CANONICAL_PICO_LOCK = %r\n"
+                            "cupd.PCI_DEVICES_DIR = %r\n"
+                            "cupd.DEV_DIR = %r\n"
                             "try:\n"
                             "    cupd.apply_update(%r, log_fn=lambda _m: None)\n"
                             "    print('UNEXPECTED_SUCCESS')\n"
@@ -805,7 +817,7 @@ class TestAstraReviewRegressions(unittest.TestCase):
                             "except cupd.UpdateError as e:\n"
                             "    print('REFUSED:' + str(e))\n"
                             "    raise SystemExit(0)\n"
-                        ) % (str(mod_dir), str(burn_p), str(pico_p), str(user))
+                        ) % (str(mod_dir), str(burn_p), str(pico_p), str(pci_nv), str(dev_clean), str(user))
 
                         env = {k: v for k, v in os.environ.items() if k not in ("VFI_BURN_LOCK", "VFI_PICO_LOCK")}
                         env["CIMP_CONFIG"] = str(cfg_file)
@@ -824,6 +836,7 @@ class TestAstraReviewRegressions(unittest.TestCase):
                         )
                         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
                         self.assertIn("as non-root UID 65534", p.stdout)
+                        self.assertIn("git pull --ff-only", p.stdout)
                         # Neither lock file may have been created under UID 65534
                         self.assertFalse(burn_p.exists())
                         self.assertFalse(pico_p.exists())
@@ -943,6 +956,348 @@ class TestAstraReviewRegressions(unittest.TestCase):
             self.assertTrue(st.update_applied)
             self.assertEqual(scr.read_count, 0)
 
+
+    def test_u1_nonroot_assessment_policy_and_root_unchanged(self):
+        """U1: fail-closed assessment rejects NVIDIA PCI, /dev/nvidia*, existing/symlink locks, and unreadable state,
+        accepts clean non-NVIDIA PCI or empty WSL PCI, and keeps root (UID 0) lock behavior unchanged."""
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            lk_dir = td_p / "run_lock"
+            lk_dir.mkdir()
+            burn_p = lk_dir / "vfi-burn.lock"
+            pico_p = lk_dir / "vfi-pico.lock"
+            checks = [("local burn device", burn_p), ("local Pico device", pico_p)]
+
+            pci_clean = td_p / "pci_clean"
+            for bdf, vid in (("4080:00:00.0", "0x1af4"), ("b17b:00:00.0", "0x1414")):
+                (pci_clean / bdf).mkdir(parents=True)
+                (pci_clean / bdf / "vendor").write_text(vid + "\n", encoding="utf-8")
+
+            pci_nv = td_p / "pci_nv"
+            (pci_nv / "0000:41:00.0").mkdir(parents=True)
+            (pci_nv / "0000:41:00.0" / "vendor").write_text("0x10de\n", encoding="utf-8")
+
+            pci_bad_vendor = td_p / "pci_bad_vendor"
+            (pci_bad_vendor / "0000:00:00.0").mkdir(parents=True)
+            (pci_bad_vendor / "0000:00:00.0" / "vendor").write_text("not-hex\n", encoding="utf-8")
+
+            pci_empty = td_p / "pci_empty"
+            pci_empty.mkdir()
+
+            dev_clean = td_p / "dev_clean"
+            dev_clean.mkdir()
+            (dev_clean / "dxg").write_text("", encoding="utf-8")
+
+            dev_nv = td_p / "dev_nv"
+            dev_nv.mkdir()
+            (dev_nv / "nvidia0").write_text("", encoding="utf-8")
+
+            pv_wsl = td_p / "proc_version_wsl"
+            pv_wsl.write_text("Linux version 6.6.87.2-microsoft-standard-WSL2\n", encoding="utf-8")
+            pv_linux = td_p / "proc_version_linux"
+            pv_linux.write_text("Linux version 6.8.0-generic\n", encoding="utf-8")
+
+            # Clean non-NVIDIA controller (bare-metal Linux or WSL) -> allowed
+            ok, why = cupd._assess_nonroot_canonical_lock_skip(
+                checks, pci_devices_dir=pci_clean, dev_dir=dev_clean, proc_version_path=pv_linux,
+            )
+            self.assertTrue(ok, why)
+            self.assertFalse(burn_p.exists())
+            self.assertFalse(pico_p.exists())
+
+            # Empty PCI dir allowed ONLY on WSL kernel
+            ok_wsl, why_wsl = cupd._assess_nonroot_canonical_lock_skip(
+                checks, pci_devices_dir=pci_empty, dev_dir=dev_clean, proc_version_path=pv_wsl,
+            )
+            self.assertTrue(ok_wsl, why_wsl)
+
+            # All refusal cases
+            refusal_cases = [
+                ("nvidia_pci", pci_nv, dev_clean, pv_linux, None, "NVIDIA PCI"),
+                ("dev_nvidia", pci_clean, dev_nv, pv_wsl, None, "NVIDIA device node"),
+                ("missing_pci_dir", td_p / "no_pci", dev_clean, pv_wsl, None, "cannot read PCI"),
+                ("corrupt_pci_vendor", pci_bad_vendor, dev_clean, pv_wsl, None, "cannot read PCI vendor"),
+                ("empty_pci_non_wsl", pci_empty, dev_clean, pv_linux, None, "empty on non-WSL"),
+                ("missing_dev_dir", pci_clean, td_p / "no_dev", pv_wsl, None, "cannot read"),
+                ("burn_lock_exists", pci_clean, dev_clean, pv_wsl, "burn_file", "already exists"),
+                ("pico_lock_exists", pci_clean, dev_clean, pv_wsl, "pico_file", "already exists"),
+                ("burn_dangling_symlink", pci_clean, dev_clean, pv_wsl, "burn_symlink", "already exists"),
+            ]
+            for label, pdir, ddir, pver, lock_setup, want_sub in refusal_cases:
+                with self.subTest(case=label):
+                    for lp in (burn_p, pico_p):
+                        if lp.is_symlink() or lp.exists():
+                            lp.unlink()
+                    if lock_setup == "burn_file":
+                        burn_p.write_text("", encoding="utf-8")
+                    elif lock_setup == "pico_file":
+                        pico_p.write_text("", encoding="utf-8")
+                    elif lock_setup == "burn_symlink":
+                        burn_p.symlink_to(td_p / "dangling-target")
+                    ok_r, why_r = cupd._assess_nonroot_canonical_lock_skip(
+                        checks, pci_devices_dir=pdir, dev_dir=ddir, proc_version_path=pver,
+                    )
+                    self.assertFalse(ok_r, f"{label} unexpectedly allowed")
+                    self.assertIn(want_sub, why_r)
+                    for lp in (burn_p, pico_p):
+                        if lp.is_symlink() or lp.exists():
+                            lp.unlink()
+
+            # Root (UID 0) behavior unchanged: creates and acquires BOTH canonical locks even with no NVIDIA PCI devices.
+            if os.geteuid() == 0:
+                _, _, user = _make_bare_and_clone(td_p, with_frozen_core=True)
+                cfg_file = td_p / "cfg.json"
+                cfg_file.write_text(json.dumps({"version": 1, "profiles": {}}), encoding="utf-8")
+                env = {k: v for k, v in os.environ.items() if k not in ("VFI_BURN_LOCK", "VFI_PICO_LOCK")}
+                env["CIMP_CONFIG"] = str(cfg_file)
+                with mock.patch.dict(os.environ, env, clear=True), \
+                     mock.patch.object(cupd, "CANONICAL_BURN_LOCK", str(burn_p)), \
+                     mock.patch.object(cupd, "CANONICAL_PICO_LOCK", str(pico_p)), \
+                     mock.patch.object(cupd, "PCI_DEVICES_DIR", str(pci_clean)), \
+                     mock.patch.object(cupd, "DEV_DIR", str(dev_clean)):
+                    with cupd._acquire_update_guards(user, check_bench_activity=True):
+                        self.assertTrue(burn_p.is_file())
+                        self.assertTrue(pico_p.is_file())
+
+    def test_u1_real_nonroot_controller_updates_without_locks_and_enforces_all_guards(self):
+        """U1 end-to-end as real non-root UID (UID 65534 subprocess when root, or current UID when already non-root):
+        updates cleanly with 0 canonical lock files in both 0755 and 1777 dirs, refuses NVIDIA PCI, existing locks,
+        unreadable lock/PCI dirs, busy bench.lock, armed burnstate, and mid-fetch lock appearance."""
+        run_as_child = (os.geteuid() == 0)
+        tools_dir = os.path.join(ROOT, "tools")
+        if tools_dir not in sys.path:
+            sys.path.insert(0, tools_dir)
+        import cardlock
+
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            os.chmod(td_p, 0o755)
+            bare, writer, user = _make_bare_and_clone(td_p, with_frozen_core=True)
+            (writer / "README.md").write_text("v2-real-uid\n", encoding="utf-8")
+            _git(writer, "add", "README.md")
+            _git(writer, "commit", "-m", "v2")
+            _git(writer, "push", "origin", "main")
+            sha_v1 = _git(user, "rev-parse", "HEAD")
+            sha_v2 = _git(writer, "rev-parse", "HEAD")
+
+            cfg_dir = td_p / "cimp_cfg"
+            cfg_dir.mkdir()
+            os.chmod(cfg_dir, 0o755)
+            cfg_file = cfg_dir / "config.json"
+            cfg_file.write_text(json.dumps({"version": 1, "profiles": {"travel": {}}}), encoding="utf-8")
+            os.chmod(cfg_file, 0o644)
+
+            if run_as_child:
+                os.chown(cfg_dir, 65534, 65534)
+                os.chown(cfg_file, 65534, 65534)
+                for target_tree in (user, bare):
+                    for root_d, _dirs, files in os.walk(target_tree):
+                        os.chown(root_d, 65534, 65534)
+                        for fn in files:
+                            os.chown(os.path.join(root_d, fn), 65534, 65534)
+
+            tools_copy = td_p / "tools"
+            shutil.copytree(Path(ROOT) / "tools", tools_copy)
+            for rd, _ds, fs in os.walk(tools_copy):
+                os.chmod(rd, 0o755)
+                for fn in fs:
+                    try:
+                        os.chmod(os.path.join(rd, fn), 0o644)
+                    except OSError:
+                        pass
+            mod_dir = tools_copy / "cimp"
+
+            pci_clean = td_p / "pci_clean"
+            (pci_clean / "4080:00:00.0").mkdir(parents=True)
+            (pci_clean / "4080:00:00.0" / "vendor").write_text("0x1af4\n", encoding="utf-8")
+            pci_nv = td_p / "pci_nv"
+            (pci_nv / "0000:41:00.0").mkdir(parents=True)
+            (pci_nv / "0000:41:00.0" / "vendor").write_text("0x10de\n", encoding="utf-8")
+            pci_empty = td_p / "pci_empty"
+            pci_empty.mkdir()
+            dev_clean = td_p / "dev_clean"
+            dev_clean.mkdir()
+            pv_wsl = td_p / "proc_version_wsl"
+            pv_wsl.write_text("Linux version 6.6.87.2-microsoft-standard-WSL2\n", encoding="utf-8")
+            for d_x in (pci_clean, pci_clean / "4080:00:00.0", pci_nv, pci_nv / "0000:41:00.0", pci_empty, dev_clean):
+                os.chmod(d_x, 0o755)
+            for f_x in (pci_clean / "4080:00:00.0" / "vendor", pci_nv / "0000:41:00.0" / "vendor", pv_wsl):
+                os.chmod(f_x, 0o644)
+
+            def _run_nonroot(
+                burn_p: Path,
+                pico_p: Path,
+                pci_p: Path,
+                *,
+                pv_p: Path | None = None,
+                race_create_burn: bool = False,
+            ) -> subprocess.CompletedProcess:
+                child_py = (
+                    "import sys\n"
+                    "from pathlib import Path\n"
+                    "sys.path.insert(0, %r)\n"
+                    "import cimp_update as cupd\n"
+                    "cupd.CANONICAL_BURN_LOCK = %r\n"
+                    "cupd.CANONICAL_PICO_LOCK = %r\n"
+                    "cupd.PCI_DEVICES_DIR = %r\n"
+                    "cupd.DEV_DIR = %r\n"
+                    "if %r:\n"
+                    "    cupd.PROC_VERSION_PATH = %r\n"
+                    "if %r:\n"
+                    "    _orig_rg = cupd._run_git\n"
+                    "    def _rg_race(rd, args, **kw):\n"
+                    "        r = _orig_rg(rd, args, **kw)\n"
+                    "        if args and args[0] == 'fetch':\n"
+                    "            Path(%r).write_text('', encoding='utf-8')\n"
+                    "        return r\n"
+                    "    cupd._run_git = _rg_race\n"
+                    "try:\n"
+                    "    res = cupd.apply_update(%r, log_fn=lambda _m: None)\n"
+                    "    print('OK:' + str(res.get('updated')))\n"
+                    "    raise SystemExit(0)\n"
+                    "except cupd.UpdateError as e:\n"
+                    "    print('REFUSED:' + str(e))\n"
+                    "    raise SystemExit(2)\n"
+                ) % (
+                    str(mod_dir), str(burn_p), str(pico_p), str(pci_p), str(dev_clean),
+                    bool(pv_p), str(pv_p or ""), race_create_burn, str(burn_p), str(user),
+                )
+                env = {k: v for k, v in os.environ.items() if k not in ("VFI_BURN_LOCK", "VFI_PICO_LOCK")}
+                env["CIMP_CONFIG"] = str(cfg_file)
+                env["HOME"] = str(td_p)
+                env["GIT_CONFIG_GLOBAL"] = "/dev/null"
+                env["GIT_CONFIG_NOSYSTEM"] = "1"
+                kw = {"env": env, "capture_output": True, "text": True, "timeout": 20}
+                if run_as_child:
+                    kw["user"] = 65534
+                    kw["group"] = 65534
+                return subprocess.run([sys.executable, "-c", child_py], **kw)
+
+            # 1. Local NVIDIA PCI refuses
+            lk_nv = td_p / "lk_nv"
+            lk_nv.mkdir()
+            os.chmod(lk_nv, 0o1777)
+            p_nv = _run_nonroot(lk_nv / "vfi-burn.lock", lk_nv / "vfi-pico.lock", pci_nv)
+            self.assertEqual(p_nv.returncode, 2, p_nv.stdout + p_nv.stderr)
+            self.assertIn("NVIDIA PCI", p_nv.stdout)
+            self.assertIn("git pull --ff-only", p_nv.stdout)
+            self.assertFalse((lk_nv / "vfi-burn.lock").exists())
+
+            # 2. Existing canonical lock file refuses (even unheld, no NVIDIA card)
+            lk_ex = td_p / "lk_ex"
+            lk_ex.mkdir()
+            os.chmod(lk_ex, 0o755)
+            burn_ex = lk_ex / "vfi-burn.lock"
+            burn_ex.write_text("", encoding="utf-8")
+            p_ex = _run_nonroot(burn_ex, lk_ex / "vfi-pico.lock", pci_clean)
+            self.assertEqual(p_ex.returncode, 2, p_ex.stdout + p_ex.stderr)
+            self.assertIn("already exists", p_ex.stdout)
+            self.assertEqual(_git(user, "-c", "safe.directory=*", "rev-parse", "HEAD"), sha_v1)
+
+            # 3. Root-only 0700/0711 lock dir and 0700 PCI dir refuse UID 65534
+            if run_as_child:
+                for dm in (0o700, 0o711):
+                    lk_u = td_p / ("lk_%o" % dm)
+                    lk_u.mkdir()
+                    os.chmod(lk_u, dm)
+                    p_u = _run_nonroot(lk_u / "vfi-burn.lock", lk_u / "vfi-pico.lock", pci_clean)
+                    self.assertEqual(p_u.returncode, 2, p_u.stdout + p_u.stderr)
+                    self.assertIn("as non-root UID 65534", p_u.stdout)
+                pci_u = td_p / "pci_0700"
+                pci_u.mkdir()
+                os.chmod(pci_u, 0o700)
+                p_pu = _run_nonroot(lk_nv / "vfi-burn.lock", lk_nv / "vfi-pico.lock", pci_u)
+                self.assertEqual(p_pu.returncode, 2, p_pu.stdout + p_pu.stderr)
+                self.assertIn("as non-root UID 65534", p_pu.stdout)
+
+            # 4. Controller bench.lock and armed burnstate STILL refuse non-root controller
+            prof_dir = cfg_dir / "profiles" / "travel"
+            prof_dir.mkdir(parents=True, exist_ok=True)
+            os.chmod(cfg_dir / "profiles", 0o755)
+            os.chmod(prof_dir, 0o755)
+            prof_lock = prof_dir / "bench.lock"
+            prof_lock.write_text("", encoding="utf-8")
+            os.chmod(prof_lock, 0o600)
+            if run_as_child:
+                os.chown(cfg_dir / "profiles", 65534, 65534)
+                os.chown(prof_dir, 65534, 65534)
+                os.chown(prof_lock, 65534, 65534)
+            fd_pl = os.open(str(prof_lock), os.O_RDWR)
+            try:
+                fcntl.flock(fd_pl, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                p_busy = _run_nonroot(lk_nv / "vfi-burn.lock", lk_nv / "vfi-pico.lock", pci_clean)
+                self.assertEqual(p_busy.returncode, 2, p_busy.stdout + p_busy.stderr)
+                self.assertIn("lock busy", p_busy.stdout.lower())
+            finally:
+                fcntl.flock(fd_pl, fcntl.LOCK_UN)
+                os.close(fd_pl)
+
+            bs_p = prof_dir / "bench-burnstate.json"
+            bs_p.write_text(json.dumps({"armed_boot_id": "boot-live-1", "reason": "armed"}), encoding="utf-8")
+            if run_as_child:
+                os.chown(bs_p, 65534, 65534)
+            p_bs = _run_nonroot(lk_nv / "vfi-burn.lock", lk_nv / "vfi-pico.lock", pci_clean)
+            self.assertEqual(p_bs.returncode, 2, p_bs.stdout + p_bs.stderr)
+            self.assertIn("armed", p_bs.stdout.lower())
+            bs_p.unlink()
+
+            # 5. Mid-fetch canonical lock race refuses BEFORE git merge --ff-only
+            lk_race = td_p / "lk_race"
+            lk_race.mkdir()
+            os.chmod(lk_race, 0o1777)
+            p_race = _run_nonroot(lk_race / "vfi-burn.lock", lk_race / "vfi-pico.lock", pci_clean, race_create_burn=True)
+            self.assertEqual(p_race.returncode, 2, p_race.stdout + p_race.stderr)
+            self.assertIn("already exists", p_race.stdout)
+            self.assertEqual(_git(user, "-c", "safe.directory=*", "rev-parse", "HEAD"), sha_v1)
+
+            # 6. Clean non-root controller updates cleanly in BOTH 0755 and 1777 lock dirs (plus WSL empty PCI)
+            #    and creates ZERO canonical lock files; root cardlock.take() still works cleanly afterward.
+            for idx_m, (dmode, pdir_use, pv_use) in enumerate((
+                (0o755, pci_clean, None),
+                (0o1777, pci_empty, pv_wsl),
+            )):
+                if idx_m > 0:
+                    if run_as_child:
+                        for root_d, _dirs, files in os.walk(bare):
+                            os.chown(root_d, 0, 0)
+                            for fn in files:
+                                os.chown(os.path.join(root_d, fn), 0, 0)
+                    (writer / "README.md").write_text("v3-real-uid\n", encoding="utf-8")
+                    _git(writer, "add", "README.md")
+                    _git(writer, "commit", "-m", "v3")
+                    _git(writer, "push", "origin", "main")
+                    if run_as_child:
+                        for root_d, _dirs, files in os.walk(bare):
+                            os.chown(root_d, 65534, 65534)
+                            for fn in files:
+                                os.chown(os.path.join(root_d, fn), 65534, 65534)
+                    want_sha = _git(writer, "rev-parse", "HEAD")
+                else:
+                    want_sha = sha_v2
+                lk_d = td_p / ("lk_clean_%d_%o" % (idx_m, dmode))
+                lk_d.mkdir()
+                os.chmod(lk_d, dmode)
+                bp_c = lk_d / "vfi-burn.lock"
+                pp_c = lk_d / "vfi-pico.lock"
+                p_ok = _run_nonroot(bp_c, pp_c, pdir_use, pv_p=pv_use)
+                self.assertEqual(p_ok.returncode, 0, p_ok.stdout + p_ok.stderr)
+                self.assertIn("OK:True", p_ok.stdout)
+                self.assertEqual(_git(user, "-c", "safe.directory=*", "rev-parse", "HEAD"), want_sha)
+                self.assertFalse(bp_c.exists())
+                self.assertFalse(pp_c.exists())
+                if run_as_child:
+                    fd_b = cardlock.take(str(bp_c))
+                    os.close(fd_b)
+                    fd_p = cardlock.take(str(pp_c))
+                    os.close(fd_p)
+
+    def test_u1_windows_guide_step8_documents_git_pull_upgrade_from_b127_to_b130(self):
+        """U1 docs: docs/WINDOWS.md Step 8 documents plain git pull --ff-only with CiMP closed for b127-b130."""
+        wdoc = Path(ROOT, "docs", "WINDOWS.md").read_text(encoding="utf-8")
+        self.assertIn("b127", wdoc)
+        self.assertIn("b130", wdoc)
+        self.assertIn("git pull --ff-only", wdoc)
+        self.assertIn("Close CiMP first", wdoc)
 
 if __name__ == "__main__":
     unittest.main()

@@ -42,6 +42,9 @@ DEFAULT_BRANCH = "main"
 DEFAULT_REMOTE_URL = "https://github.com/darkmaniac7/cmp170hx-8gb-vfi-tools.git"
 CANONICAL_PICO_LOCK = "/run/lock/vfi-pico.lock"
 CANONICAL_BURN_LOCK = "/run/lock/vfi-burn.lock"
+PCI_DEVICES_DIR = "/sys/bus/pci/devices"
+DEV_DIR = "/dev"
+PROC_VERSION_PATH = "/proc/version"
 
 _SHA40_RE = re.compile(r"^[0-9a-f]{40}$")
 _GH_URL_RE = re.compile(r"^https://github\.com/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+?)(?:\.git)?/?$")
@@ -584,6 +587,90 @@ def assert_bench_burnstate_idle(
         _check_one_burnstate_dict(raw, str(fp), cp)
 
 
+def _is_wsl_kernel(proc_version_path: str | Path = PROC_VERSION_PATH) -> bool:
+    """Return True if proc_version_path identifies a WSL kernel."""
+    try:
+        txt = Path(proc_version_path).read_text(encoding="utf-8", errors="ignore").lower()
+    except OSError:
+        return False
+    return ("microsoft" in txt) or ("wsl" in txt)
+
+
+def _assess_nonroot_canonical_lock_skip(
+    canonical_paths: list[tuple[str, Path]],
+    *,
+    pci_devices_dir: str | Path | None = None,
+    dev_dir: str | Path | None = None,
+    proc_version_path: str | Path | None = None,
+) -> tuple[bool, str]:
+    """Fail-closed check: allow a non-root controller to skip canonical device locks ONLY when
+    neither canonical lock file exists in a readable lock directory and no local NVIDIA GPU is present.
+    """
+    seen_paths: set[str] = set()
+    for lbl, lp in canonical_paths:
+        s_lp = str(lp)
+        if s_lp in seen_paths:
+            continue
+        seen_paths.add(s_lp)
+        parent = lp.parent
+        try:
+            st_dir = os.stat(str(parent))
+        except OSError as e:
+            return False, "cannot access lock directory %s (%s)" % (parent, e)
+        if not stat.S_ISDIR(st_dir.st_mode):
+            return False, "lock parent %s is not a directory" % parent
+        try:
+            os.listdir(str(parent))
+        except OSError as e:
+            return False, "cannot read lock directory %s (%s)" % (parent, e)
+        try:
+            os.lstat(s_lp)
+            return False, "%s lock file already exists at %s" % (lbl, lp)
+        except FileNotFoundError:
+            pass
+        except OSError as e:
+            return False, "cannot inspect %s lock %s (%s)" % (lbl, lp, e)
+
+    ddir = str(DEV_DIR if dev_dir is None else dev_dir)
+    try:
+        dev_entries = os.listdir(ddir)
+    except OSError as e:
+        return False, "cannot read %s (%s)" % (ddir, e)
+    for name in sorted(dev_entries):
+        if name.lower().startswith("nvidia"):
+            return False, "local NVIDIA device node detected (%s)" % os.path.join(ddir, name)
+
+    pdir = Path(PCI_DEVICES_DIR if pci_devices_dir is None else pci_devices_dir)
+    try:
+        pci_entries = sorted(os.listdir(str(pdir)))
+    except OSError as e:
+        return False, "cannot read PCI device list %s (%s)" % (pdir, e)
+    if not pci_entries:
+        pv = PROC_VERSION_PATH if proc_version_path is None else proc_version_path
+        if not _is_wsl_kernel(pv):
+            return False, "PCI device list %s is empty on non-WSL host" % pdir
+    for dev_name in pci_entries:
+        vendor_p = pdir / dev_name / "vendor"
+        try:
+            raw_vendor = vendor_p.read_text(encoding="utf-8").strip()
+            vendor_id = int(raw_vendor, 16)
+        except (OSError, ValueError) as e:
+            return False, "cannot read PCI vendor for %s (%s)" % (dev_name, e)
+        if vendor_id == 0x10DE:
+            return False, "local NVIDIA PCI device detected (%s)" % dev_name
+
+    return True, ""
+
+
+def _format_nonroot_canonical_lock_refusal(label: str, lock_path: Path, reason: str) -> str:
+    return (
+        "REFUSED: cannot acquire canonical %s lock (%s) as non-root UID %d "
+        "(%s; bench tools require root-owned device locks; run the updater as root on a local bench, "
+        "or close CiMP and update manually with: git pull --ff-only)"
+        % (label, lock_path, os.geteuid(), reason)
+    )
+
+
 @contextlib.contextmanager
 def _acquire_update_guards(
     repo_dir: str | Path,
@@ -638,8 +725,14 @@ def _acquire_update_guards(
 
             # 3. Enforce single ownership contract on BOTH canonical device locks (burn first, pico second):
             #    `tools/cardlock.py` requires root (UID 0) ownership of canonical bench locks. An unprivileged
-            #    user must NEVER skip device exclusion AND must NEVER create non-root files in a 1777 lock
-            #    directory (which would cause root `cardlock.take()` to refuse those locks afterward).
+            #    controller may skip canonical device locks ONLY when it positively proves this host has no
+            #    local NVIDIA PCI devices, no /dev/nvidia* nodes, and neither canonical lock file exists in
+            #    a readable lock directory. It NEVER creates a non-root file at either canonical lock path.
+            canonical_checks: list[tuple[str, Path]] = [
+                ("local burn device", Path(CANONICAL_BURN_LOCK)),
+                ("local Pico device", Path(CANONICAL_PICO_LOCK)),
+            ]
+            skipped_canonical_items: list[tuple[str, Path]] = []
             for env_k, def_p, lbl in (
                 ("VFI_BURN_LOCK", CANONICAL_BURN_LOCK, "local burn device"),
                 ("VFI_PICO_LOCK", CANONICAL_PICO_LOCK, "local Pico device"),
@@ -649,11 +742,14 @@ def _acquire_update_guards(
                 eff_real = os.path.realpath(os.path.abspath(str(dev_lp)))
                 canon_real = os.path.realpath(os.path.abspath(str(def_p)))
                 if eff_real == canon_real and os.geteuid() != 0:
-                    raise UpdateError(
-                        "REFUSED: cannot acquire canonical %s lock (%s) as non-root UID %d "
-                        "(bench tools require root-owned device locks; run the updater as root)"
-                        % (lbl, dev_lp, os.geteuid())
-                    )
+                    check_list = list(canonical_checks)
+                    if str(dev_lp) not in {str(p) for _, p in check_list}:
+                        check_list.append((lbl, dev_lp))
+                    ok_skip, skip_why = _assess_nonroot_canonical_lock_skip(check_list)
+                    if not ok_skip:
+                        raise UpdateError(_format_nonroot_canonical_lock_refusal(lbl, dev_lp, skip_why))
+                    skipped_canonical_items.append((lbl, dev_lp))
+                    continue
                 _lock_one(dev_lp, create=True, label=lbl)
 
             # 4. Canonical burnstate check UNDER the held locks (catches armed_boot_id, verify_required, corrupt, etc.)
@@ -665,7 +761,22 @@ def _acquire_update_guards(
             if why:
                 raise UpdateError(str(why))
 
-        yield
+        def _recheck_nonroot_canonical() -> None:
+            if not skipped_canonical_items:
+                return
+            check_list = [
+                ("local burn device", Path(CANONICAL_BURN_LOCK)),
+                ("local Pico device", Path(CANONICAL_PICO_LOCK)),
+            ]
+            for lbl_i, path_i in skipped_canonical_items:
+                if str(path_i) not in {str(p) for _, p in check_list}:
+                    check_list.append((lbl_i, path_i))
+            ok_re, why_re = _assess_nonroot_canonical_lock_skip(check_list)
+            if not ok_re:
+                lbl0, path0 = skipped_canonical_items[0]
+                raise UpdateError(_format_nonroot_canonical_lock_refusal(lbl0, path0, why_re))
+
+        yield _recheck_nonroot_canonical
     finally:
         for fd in reversed(held_fds):
             try:
@@ -713,7 +824,7 @@ def apply_update(
     if verify_core_pin:
         trusted_pins, pin_tag = _load_trusted_core_pins(repo_dir)
 
-    with _acquire_update_guards(repo_dir, check_bench_activity=check_bench_activity, precheck_fn=precheck_fn):
+    with _acquire_update_guards(repo_dir, check_bench_activity=check_bench_activity, precheck_fn=precheck_fn) as recheck_guards:
         recheck_local = local_build_info(repo_dir)
         if recheck_local["dirty"]:
             raise UpdateError(
@@ -768,6 +879,7 @@ def apply_update(
                 )
             pin_msg = "core pin verified (%s)" % pin_tag
 
+        recheck_guards()
         log_fn("Updating via `git merge --ff-only %s`..." % fetched_sha[:7])
         merge_completed = False
         try:
