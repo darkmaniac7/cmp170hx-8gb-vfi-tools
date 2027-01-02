@@ -1982,11 +1982,11 @@ class Plan(_HermeticTestCase):
             ),
             ["smc: SM now=74 ceiling=120 -> SM now=70 ceiling=110"],
         )
+        # A summary without the printed counts must not propose an smc from the fuse recount: the
+        # bench gate greps the live vfi_snap line, and the recount is a different number on cards
+        # with aliased-zero SMs, so the proposal could never match.
         fallback_info = {"summary": {"gpc_disable": "0x00000023", "sm_now": 72, "sm_ceiling": 116}}
-        self.assertEqual(
-            cp.diff_card_identity(same_cfg, fallback_info, "/other/dir/snap-a.json"),
-            ["smc: SM now=70 ceiling=110 -> SM now=72 ceiling=116"],
-        )
+        self.assertEqual(cp.diff_card_identity(same_cfg, fallback_info, "/other/dir/snap-a.json"), [])
         self.assertEqual(
             cp.diff_card_identity(same_cfg, base_info, "/other/dir/snap-b.json"),
             ["die_dump: snap-a.json -> snap-b.json"],
@@ -2033,6 +2033,124 @@ class Plan(_HermeticTestCase):
             self.assertNotIn("--allow-group", by_key[k]["lock_reason"])
         for entry in cp.FUSE_CATALOG:
             self.assertNotIn("--allow-group", entry.get("lock_reason", ""))
+
+    def test_printed_sm_fields_uses_printed_keys_then_registers_then_none(self):
+        sys.path.insert(0, os.path.join(REPO, "tools", "cimp"))
+        import cimp_plan as cp
+
+        with open(self.SNAP) as f:
+            snap_obj = json.load(f)
+        self.assertEqual(cp.printed_sm_fields(snap_obj), (70, 126))
+
+        # printed keys absent (a snapshot from an older vfi_snap.py): recompute from the registers
+        stripped = {k: v for k, v in snap_obj.items()
+                    if k not in ("sm_status_now", "sm_ceiling_nondefective")}
+        self.assertEqual(cp.printed_sm_fields(stripped), (70, 126))
+
+        # nothing printed and no registers to recompute: (None, None), never the fuse recount
+        self.assertEqual(cp.printed_sm_fields({}), (None, None))
+        self.assertEqual(cp.printed_sm_fields({"sm_now": 74, "sm_ceiling": 128}), (None, None))
+
+    def test_inspect_snapshot_summary_keeps_printed_and_recount_apart(self):
+        sys.path.insert(0, os.path.join(REPO, "tools", "cimp"))
+        import cimp_plan as cp
+
+        with open(self.SNAP) as f:
+            snap_obj = json.load(f)
+        # the reporter's shape: the registers say 66 SMs now (4 aliased-zero defects) while the fuse
+        # recount of the same snapshot still says 70; the two must never be mixed up
+        snap_obj["sm_status_now"] = 66
+        snap_obj["per_gpc"]["tpc_status"][2] = "0x3"
+        snap_obj["per_gpc"]["tpc_status"][3] = "0x3"
+        p_printed = os.path.join(self.home, "snap-printed.json")
+        with open(p_printed, "w") as f:
+            json.dump(snap_obj, f)
+        s = cp.inspect_snapshot(p_printed)["summary"]
+        self.assertEqual((s["snap_sm_now"], s["snap_sm_ceiling"]), (66, 126))
+        self.assertEqual(s["sm_now"], 70)
+        self.assertEqual(s["aliases_zero"], 17)
+
+        stripped = {k: v for k, v in snap_obj.items()
+                    if k not in ("sm_status_now", "sm_ceiling_nondefective")}
+        p_stripped = os.path.join(self.home, "snap-stripped.json")
+        with open(p_stripped, "w") as f:
+            json.dump(stripped, f)
+        s2 = cp.inspect_snapshot(p_stripped)["summary"]
+        self.assertEqual((s2["snap_sm_now"], s2["snap_sm_ceiling"]), (66, 126))
+        self.assertEqual(s2["sm_now"], 70)
+
+    def test_stored_smc_greps_the_vfi_snap_line_and_the_recount_does_not(self):
+        # The contract bootrun.sh:523 relies on: the stored smc is a substring of the line vfi_snap.py
+        # prints, so grep -q finds it; the fuse recount is a different string and must not match. This
+        # pins the byte format of both formatters against each other, so a future change to either one
+        # that breaks the match fails here instead of at the bench gate.
+        sys.path.insert(0, os.path.join(REPO, "tools", "cimp"))
+        import cimp_plan as cp
+        import subprocess
+        with open(self.SNAP) as f:
+            snap_obj = json.load(f)
+        snap_obj["sm_status_now"] = 66                 # printed now drops to 66 (4 aliased-zero) ...
+        snap_obj["per_gpc"]["tpc_status"][2] = "0x3"   # ... registers agree ...
+        snap_obj["per_gpc"]["tpc_status"][3] = "0x3"   # ... while the fuse recount of the same snap stays 70
+        p = os.path.join(self.home, "snap-grep.json")
+        with open(p, "w") as f:
+            json.dump(snap_obj, f)
+        s = cp.inspect_snapshot(p)["summary"]
+        stored = "SM now=%d ceiling=%d" % (s["snap_sm_now"], s["snap_sm_ceiling"])
+        recount = "SM now=%d ceiling=%d" % (s["sm_now"], s["sm_ceiling"])
+        self.assertNotEqual(stored, recount)   # the two must differ for the negative case to mean anything
+        line = ("  GPC dis/def/st=%s/%s/0x0 FBP dis/def/st=0x0/0x0/0xfff "
+                "SM now=%d ceiling=%d aliases_zero=%s/17"
+                % (s["gpc_disable"], s["gpc_defective"], s["snap_sm_now"], s["snap_sm_ceiling"],
+                   s["aliases_zero"]))
+        lp = os.path.join(self.home, "snapline.txt")
+        with open(lp, "w") as f:
+            f.write(line + "\n")
+        self.assertEqual(subprocess.run(["grep", "-q", stored, lp]).returncode, 0)
+        self.assertNotEqual(subprocess.run(["grep", "-q", recount, lp]).returncode, 0)
+
+    def test_register_card_plan_stores_printed_smc_and_refuses_without_it(self):
+        sys.path.insert(0, os.path.join(REPO, "tools", "cimp"))
+        import cimp as cimp_mod
+        import cimp_plan as cp
+        saved = {k: os.environ.get(k) for k in ("HOME", "CIMP_CONFIG")}
+        try:
+            os.environ["HOME"] = self.home
+            os.environ["CIMP_CONFIG"] = self.cfg
+            cimp_mod.save_file({
+                "version": 1, "default_profile": "default",
+                "profiles": {"default": {"bench_host": "bench.example.lan", "power": "manual"}},
+            })
+            eff, _s, _c = cimp_mod.resolve("default")
+            plan_p = os.path.join(self.home, "x-plan.json")
+            with open(plan_p, "w") as f:
+                f.write("{}")
+            cp.register_card_plan(cimp_mod, "default", eff, "x", cp.inspect_snapshot(self.SNAP),
+                                  self.SNAP, plan_p, "a" * 64,
+                                  plan_remote="/opt/vfi/plans/x", sync_bench=False)
+            data = cimp_mod.load_file()
+            self.assertEqual(data["profiles"]["default"]["cards"]["x"]["smc"], "SM now=70 ceiling=126")
+
+            # a snapshot with no printed SM counts and no registers: refuse, write nothing
+            import hashlib
+            with open(self.SNAP, "rb") as f:
+                raw = f.read()
+            bad_info = {"summary": {"gpc_disable": "0x00000013", "sm_now": 70, "sm_ceiling": 126,
+                                    "snap_sm_now": None, "snap_sm_ceiling": None},
+                        "snap_raw": raw, "snap_sha": hashlib.sha256(raw).hexdigest()}
+            with self.assertRaises(SystemExit) as cm:
+                cp.register_card_plan(cimp_mod, "default", eff, "y", bad_info, self.SNAP, plan_p,
+                                      "b" * 64, plan_remote="/opt/vfi/plans/y", sync_bench=False)
+            self.assertIn("re-read the card", str(cm.exception))
+            data = cimp_mod.load_file()
+            self.assertNotIn("y", data["profiles"]["default"].get("cards", {}))
+            self.assertEqual(data["profiles"]["default"]["cards"]["x"]["smc"], "SM now=70 ceiling=126")
+        finally:
+            for k, v in saved.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
 
 
 class Burn(_HermeticTestCase):

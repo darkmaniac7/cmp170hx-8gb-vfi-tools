@@ -702,10 +702,12 @@ def _diff_card_identity_safe(card_cfg: dict, info: dict | None, snap_path: str) 
     if not card_cfg or not info:
         return []
     s = info.get("summary") or {}
+    snap_sm_now, snap_sm_ceiling = s.get("snap_sm_now"), s.get("snap_sm_ceiling")
     new_vals = {
         "gpc": str(s.get("gpc_disable") or ""),
-        "smc": "SM now=%d ceiling=%d" % (s.get("snap_sm_now", s.get("sm_now", 0)),
-                                         s.get("snap_sm_ceiling", s.get("sm_ceiling", 0))),
+        # Never propose an smc from the fuse recount: only the printed counts can match the bench gate.
+        "smc": ("SM now=%d ceiling=%d" % (snap_sm_now, snap_sm_ceiling)
+                if isinstance(snap_sm_now, int) and isinstance(snap_sm_ceiling, int) else ""),
         "die_dump": os.path.basename(os.path.abspath(snap_path)) if snap_path else "",
     }
     diffs: list[str] = []
@@ -5386,7 +5388,9 @@ class UIState:
                 media_sweep_path=active_ms or "",
             )
         except (SystemExit, subprocess.TimeoutExpired, OSError) as e:
-            self.log("Register/sync failed: %s" % str(e).splitlines()[0][:100])
+            # Wide cap: the register refusals carry the remedy in their first line, and the Stage 2
+            # log is where the operator needs to see it (the old 100-char cut hid it).
+            self.log("Register/sync failed: %s" % str(e).splitlines()[0][:300])
             return False
         self.plan_synced = bool(reg.get("synced_bench"))
         self.reload_profile()
@@ -7491,6 +7495,7 @@ class UIState:
             return False
 
         # Update profile card identity (gpc, smc, die_dump, snapshot_sha256) so Pass 2 hunt does not hit IDENTITY MISMATCH
+        smc_note = "profile identity not updated"
         try:
             data = self.cimp.load_file() or {
                 "version": self.cimp.VERSION,
@@ -7503,7 +7508,10 @@ class UIState:
             s = self.info["summary"]
             c.setdefault("tag", "card %s" % self.card_label)
             c["gpc"] = s["gpc_disable"]
-            c["smc"] = "SM now=%d ceiling=%d" % (s["snap_sm_now"], s["snap_sm_ceiling"])
+            snap_sm_now, snap_sm_ceiling = s.get("snap_sm_now"), s.get("snap_sm_ceiling")
+            wrote_new_smc = isinstance(snap_sm_now, int) and isinstance(snap_sm_ceiling, int)
+            if wrote_new_smc:
+                c["smc"] = "SM now=%d ceiling=%d" % (snap_sm_now, snap_sm_ceiling)
             c["die_dump"] = os.path.basename(os.path.abspath(new_snap))
             c["snapshot_sha256"] = self.info["snap_sha"]
             c["plan_local"] = os.path.dirname(os.path.abspath(new_snap))
@@ -7515,6 +7523,9 @@ class UIState:
             data["version"] = self.cimp.VERSION
             self.cimp.save_file(data)
             self.reload_profile()
+            # Set only after the save landed, so a failed write never reports "updated".
+            smc_note = ("profile identity updated to %s" % c["smc"]) if wrote_new_smc else \
+                "profile identity kept (the snapshot carries no printed SM counts)"
         except (SystemExit, OSError, ValueError) as e:
             self.log("Loaded post-burn snap, but profile identity update failed: %s" % str(e).splitlines()[0][:80])
 
@@ -7533,8 +7544,8 @@ class UIState:
         self.brief_scroll = 0
         rem = len((self.preview or {}).get("plan", {}).get("records", []) or []) if (self.preview or {}).get("state") == "ok" else 0
         self.log(
-            "Reloaded post-burn snap (%s); profile identity updated (SM=%d, %d rows left). Lock & sync Pass 2 in Stage 2->3."
-            % (os.path.basename(new_snap), self.info["summary"]["sm_now"], rem)
+            "Reloaded post-burn snap (%s); %s, %d rows left. Lock & sync Pass 2 in Stage 2->3."
+            % (os.path.basename(new_snap), smc_note, rem)
         )
         return True
 

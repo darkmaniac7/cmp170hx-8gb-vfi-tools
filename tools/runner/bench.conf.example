@@ -43,7 +43,8 @@ ON_HOLD=                                     # command run here when a goldilock
 card_example() {
   TAG="card example"                         # label in the runner's log
   GPC=0x00000000                             # GPC_DISABLE as vfi_snap.py prints it: "GPC dis/def/st=<GPC>/..."
-  SMC="SM now=70 ceiling=0"                  # must appear in vfi_snap.py's output as printed
+  SMC="SM now=70 ceiling=0"                  # must appear in vfi_snap.py's output as printed (the printed SM
+                                             # counts, never the fuse recount: they differ on aliased-zero cards)
   CARD_BDF=                                  # optional; empty = the only 10de:20c2 card on the bench
   SENTINEL_EXPECT=                           # optional: the card's healthy value of the 0x820410 fuse alias on a fresh
                                              # boot (0x1 on one card here); the runner stops if a boot reads otherwise

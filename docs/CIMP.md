@@ -174,7 +174,7 @@ Cards (one set per card label; `tag`, `gpc` and `smc` are required, the rest opt
 |---|---|
 | `card.<label>.tag` | label in the runner's log, e.g. card E |
 | `card.<label>.gpc` | GPC_DISABLE as vfi_snap.py prints it on a cold boot, e.g. 0x00000023 |
-| `card.<label>.smc` | the SM line vfi_snap.py prints, e.g. SM now=70 ceiling=110 |
+| `card.<label>.smc` | the SM line vfi_snap.py prints (the `SM now=<n> ceiling=<n>` prefix; never the fuse recount, which is higher on cards with aliased-zero SMs), e.g. SM now=70 ceiling=110 |
 
 On a first card you cannot know `gpc` and `smc` yet: the card has never been read. Leave both empty (Enter) in
 `./cimp config`. Until the first plan is locked, `./cimp config` prints `note: card <label> has no gpc/smc yet` and
