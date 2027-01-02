@@ -11,7 +11,7 @@ cross-checks and **Node.js on the bench host** for `arm-check` and `burn` cross-
 ```sh
 ./cimp start --card <label>   # unified 7-stage terminal UI (alias: ./cimp ui); --summary for non-interactive text
 ./cimp config                 # set up this machine's bench profile (asked on first use if there is no config)
-./cimp config --test          # checks: settings, log dir, ping, ssh, Pico port, bench python, no nvidia/nouveau, HotPlug+
+./cimp config --test          # checks: settings (incl. the smc format), controller tools, log dir, ping, ssh, Pico port, bench python, no nvidia/nouveau, HotPlug+
 ./cimp config --find-bench    # find bench IP by bench_mac with strict host-key verification and update profile
 ./cimp config --init-bench-id     # TTY-only (type INIT BENCH <id>): write physical-NIC-bound <bench_dir>/bench_id
 ./cimp config --reanchor-bench-id # TTY-only (type REANCHOR <profile>, or REPLACE NICS <profile> after a NIC swap)
@@ -232,7 +232,8 @@ with that config. `cimp hunt run` puts the shims first on `PATH` and points `BEN
 
 It first rewrites the profile's generated `ssh_config`, `ssh`/`scp` shims and `bench.conf`; the checks themselves
 are read-only: the settings are complete, the generated files and the config file are private, the hunter and runner
-are present, the log directory is readable (here or on the runner host; a missing local log directory is a SKIP, the
+are present, the controller tools (`bash`, `python3`, `ssh`, `scp`) are on `PATH` (`bootrun.sh` runs on this machine), the
+log directory is readable (here or on the runner host; a missing local log directory is a SKIP, the
 first run creates it), the bench answers ping (a miss is a SKIP: the bench may be off), ssh to the bench works with
 this profile, and on the bench: the Pico port exists (`test -e`, the port is not
 opened), the bench python exists, the bench directory exists, no NVIDIA driver is loaded (a glitched card must
@@ -242,7 +243,9 @@ on link loss). When any bench NIC carries an OS-set or cloned MAC (`addr_assign_
 compares them with `bench_mac`/`wol_mac`, and, when `bench_id` is set or the bench has an anchor, checks that
 `<bench_dir>/bench_id` is present, names the same `bench_id` and is bound to the live NICs. It prints both MAC lists and
 fails on a mismatch, so a mistyped MAC shows up here instead of at the first bench command. A card with no `gpc`/`smc`
-yet shows `SKIP  card values from first read` (expected on a first card, see above).
+yet shows `SKIP  card values from first read` (expected on a first card, see above). An `smc` that is set but is not
+the SM line vfi_snap.py prints fails `settings complete`: a typo like `celing` would otherwise surface as
+`IDENTITY MISMATCH` at the first boot.
 
 ## hunt
 

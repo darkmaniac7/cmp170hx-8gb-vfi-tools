@@ -15031,6 +15031,19 @@ class NoviceSetupUx(_HermeticTestCase):
         self.assertEqual(cimp_m.check_required(eff, cards), ["card c1 needs gpc", "card c1 needs smc"])
         self.assertEqual(cimp_m.cards_awaiting_first_read(cards), ["c1"])
 
+    def test_smc_with_surrounding_whitespace_is_flagged(self):
+        # The format check matches the stripped value, but the bench greps the stored
+        # string as-is, so a padded smc is its own problem, not a format one.
+        cimp_m, _cp = self._mods()
+        eff = {"bench_host": "h", "power": "manual", "wol_mac": "", "ssh_auth": "agent", "ssh_key": "",
+               "tstart_c": 0, "tmin_c": 0, "ipmi_host": "", "ipmi_user": "", "ipmi_passfile": ""}
+        padded = {"c1": {"tag": "card C1", "smc": " SM now=70 ceiling=126"}}
+        probs = cimp_m.check_required(eff, padded, need_card_read=False)
+        self.assertEqual(len(probs), 1, probs)
+        self.assertIn("surrounding whitespace", probs[0])
+        clean = {"c1": {"tag": "card C1", "smc": "SM now=70 ceiling=126"}}
+        self.assertEqual(cimp_m.check_required(eff, clean, need_card_read=False), [])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=1)

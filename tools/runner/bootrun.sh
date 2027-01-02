@@ -345,7 +345,11 @@ HPY
     echo "boot reuse: probe SSH failed (rc=$ssh_rc); refusing ambiguous power cycle: stop"
     exit 3
   fi
-  _hchk_lines=$(printf '%s\n' "$_hchk" | wc -l)
+  # Pure-bash line count: macOS /bin/bash is 3.2 (no mapfile) and BSD left-pads the external
+  # counters' output, so nothing here may depend on controller coreutils formatting. Command
+  # substitution already stripped trailing newlines, so newlines + 1 is the line count.
+  _hchk_nolf=${_hchk//$'\n'/}
+  _hchk_lines=$(( ${#_hchk} - ${#_hchk_nolf} + 1 ))
   _want_bdf=""
   if [ -n "${CARD_BDF:-}" ]; then
     _want_bdf=$(printf '%s' "$CARD_BDF" | tr '[:upper:]' '[:lower:]')
@@ -423,14 +427,11 @@ if [ -n "$DIE" ]; then
   case "$VERIFIED_DIE_SHA256" in *[!0-9a-f]*|"") VERIFIED_DIE_SHA256="" ;; esac
 fi
 if [ -n "$PLAN_FILES" ]; then
-  # Hash lines include the file names; both sides must hash every plan file, and match line for line.
-  nf=$(echo "$PLAN_FILES" | wc -w)
-  # shellcheck disable=SC2086
-  a=$(cd "$PLAN_LOCAL" && sha256sum $PLAN_FILES) || { echo "PLAN SHA FAILED (local hash): stop"; exit 4; }
-  b=$(ssh "$H" "cd $(printf %q "$PLAN_REMOTE") && sha256sum $PLAN_FILES") || { echo "PLAN SHA FAILED (bench hash): stop"; exit 4; }
-  [ "$(echo "$a" | grep -cE '^[0-9a-f]{64}  ')" = "$nf" ] && [ "$(echo "$b" | grep -cE '^[0-9a-f]{64}  ')" = "$nf" ] \
-    || { echo "PLAN SHA FAILED (need $nf hashes on each side): stop"; exit 4; }
-  [ "$a" = "$b" ] && echo "PLAN SHA MATCH ($CARD)" || { echo "PLAN SHA MISMATCH: stop"; exit 4; }
+  # One hashlib implementation on both sides; the bench copies come by scp, the transfer this
+  # script already uses for runner staging, so the gate adds no tool anyone needs. It must not
+  # depend on controller coreutils output (BSD left-pads word counts; a stock macOS ships no
+  # GNU hash tool); the module prints the documented stop strings, exit 4.
+  python3 -I -c 'import sys; sys.path.insert(0, sys.argv[1]); import cimp_plansha as ps; sys.exit(ps.main(sys.argv[2:]))' "$TOOLS/cimp" "$PLAN_LOCAL" "$PLAN_FILES" "$H" "$PLAN_REMOTE" "$CARD" "$(command -v scp || echo scp)" || exit 4
 fi
 STAGE_DIR=${BENCH_STAGE_DIR:-}
 if [ -z "$STAGE_DIR" ] && [ -f "$TOOLS/cimp/cimp_burn.py" ]; then

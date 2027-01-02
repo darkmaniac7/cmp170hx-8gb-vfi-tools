@@ -3401,10 +3401,13 @@ class TestSeq19B2PermaddrClonedMacAndLowPolish(unittest.TestCase):
                 self.assertEqual(gate["live_macs"], ["00:00:5e:00:53:10", "00:00:5e:00:53:11"])
 
                 # 2. config --test prints bench NICs read via permaddr AND passes both identity checks!
+                # which() answers None only for ping (hermetic: no ping); the controller tools check
+                # needs real answers there or run_checks reports a FAIL this test does not mean.
                 with (
                     mock.patch.object(cp.subprocess, "run", side_effect=_local_ssh),
                     mock.patch.object(cimp_mod.subprocess, "run", side_effect=_local_ssh),
-                    mock.patch.object(cimp_mod.shutil, "which", return_value=None),
+                    mock.patch.object(cimp_mod.shutil, "which",
+                                      side_effect=lambda name: None if name == "ping" else "/usr/bin/" + name),
                     contextlib.redirect_stdout(io.StringIO()) as out_t,
                 ):
                     fails = cimp_mod.run_checks("b79", eff, cards)

@@ -1666,6 +1666,10 @@ INTERACTIVE_SKIP = frozenset(("bench_id", "bench_id_anchored"))
 # Card values a first-time user cannot know before the card was ever read; the first Stage 1 cold read fills them.
 FIRST_READ_KEYS = ("gpc", "smc")
 FIRST_READ_PROMPT = "optional on a first card: Enter leaves it empty, the first Stage 1 cold read fills it"
+# The stored smc must be the SM line vfi_snap.py prints: the bare prefix, or the full line with the
+# aliases_zero suffix. A typo like "celing" would otherwise pass every offline check and fail the
+# bench identity gate with a confusing IDENTITY MISMATCH at the first boot.
+R_SMC_LINE = re.compile(r"^SM now=[0-9]+ ceiling=[0-9]+( aliases_zero=[0-9]+/17)?$")
 
 
 def cards_awaiting_first_read(cards):
@@ -1696,6 +1700,18 @@ def check_required(eff, cards, need_card_read=True):
         for k in ("tag",) + (FIRST_READ_KEYS if need_card_read else ()):
             if not c.get(k):
                 probs.append("card %s needs %s" % (label, k))
+        smc_raw = str(c.get("smc") or "")
+        smc = smc_raw.strip()
+        if smc and smc != smc_raw:
+            # The check matches the stripped value but the bench greps the stored string
+            # as-is and the identity diff compares it as-is, so padding can fail the gate.
+            probs.append("card %s smc is stored with surrounding whitespace; it is grep'd at "
+                         "the bench verbatim, so strip it" % label)
+        if smc and not R_SMC_LINE.match(smc):
+            probs.append("card %s smc %r is not the SM line vfi_snap.py prints (expected "
+                         "'SM now=<n> ceiling=<n>', optionally with the ' aliases_zero=<n>/17' "
+                         "suffix); a mistyped value fails the bench identity gate with IDENTITY "
+                         "MISMATCH" % (label, smc))
     return probs
 
 
@@ -1736,6 +1752,10 @@ def run_checks(profile, eff, cards):
         res("config file private (0600)", perms == "0o600", perms)
     res("hunter and runner present", os.path.exists(os.path.join(TOOLS, "hunter", "goldilocks_hunt.py"))
         and os.path.exists(os.path.join(TOOLS, "runner", "bootrun.sh")), TOOLS)
+    missing_tools = [t for t in ("bash", "python3", "ssh", "scp") if not shutil.which(t)]
+    res("controller tools on PATH", not missing_tools,
+        "bash, python3, ssh and scp present" if not missing_tools
+        else "missing: %s (bootrun.sh runs on this machine and needs them)" % ", ".join(missing_tools))
     if eff["runner_host"] == "local":
         d = abs_log_dir(eff)
         res("log dir readable", os.access(d, os.R_OK) if os.path.isdir(d) else None,

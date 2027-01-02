@@ -212,11 +212,25 @@ case "$cmd" in
                  echo "end temp_raw=380 runner_rc=${FAKE_REMOTE_RC:-0}"; exit "${FAKE_REMOTE_RC:-0}" ;;
   *uptime*) echo "${FAKE_UPTIME:-120}"; exit "${FAKE_UPTIME_RC:-0}" ;;
   *boot_id*) if [ -z "${FAKE_SAME_BOOT:-}" ] && grep -q POWEROFF "$FAKE_DIR/ssh.log"; then echo "fake-boot-id-2"; else echo "fake-boot-id"; fi ;;
-  *sha256sum*) exec bash -c "$cmd" ;;
   *poweroff*) echo POWEROFF >> "$FAKE_DIR/ssh.log" ;;
 esac
 exit 0''',
-    "scp": '#!/bin/bash\necho "SCP $*" >> "$FAKE_DIR/ssh.log"; exit "${FAKE_SCP_RC:-0}"',
+    "scp": r'''#!/bin/bash
+echo "SCP $*" >> "$FAKE_DIR/ssh.log"
+# The plan-SHA gate downloads (host:src -> local dst); the fixture bench is this
+# machine, so the source path is local and the copy is real. Staging uploads
+# (local src -> host:dst) stay log-only, and FAKE_SCP_RC fails those only: it
+# stands for "the runner transfer failed", which is what the launcher tests use it for.
+src=""; dst=""
+for a in "$@"; do
+  case "$a" in -*) continue ;; esac
+  if [ -z "$src" ]; then src="$a"; else dst="$a"; fi
+done
+case "$src" in
+  *:*) cp "${src#*:}" "$dst" || exit 1 ;;
+  *)   [ "${FAKE_SCP_RC:-0}" != 0 ] && exit "${FAKE_SCP_RC}" ;;
+esac
+exit 0''',
     "ping": "#!/bin/bash\nexit 1",
     "sleep": "#!/bin/bash\nexit 0",
     "python3": '#!/bin/bash\nif [ "${1:-}" = - ]; then cat > /dev/null; echo "WOL ${*:2}" >> "$FAKE_DIR/ssh.log"; exit 0; fi\nexec /usr/bin/env -u PATH python3 "$@"',
@@ -300,7 +314,9 @@ class BootrunTest(unittest.TestCase):
         self.assertEqual(rc, 4, out)
         self.assertIn("CORE_PIN_TAG", out)
         self.assertIn("BENCH_STAGE_DIR", out)
-        self.assertNotIn("SCP", logs["ssh.log"])
+        # The plan-SHA gate's scp downloads precede staging and are expected; what must
+        # not happen is the runner staging itself (its first upload names the runner).
+        self.assertNotIn("bisect_shots.py", logs["ssh.log"])
         self.assertNotIn("bash -s --", logs["ssh.log"])
         # An explicit BENCH_STAGE_DIR still works without the import.
         rc, out, logs = self.run_bootrun(BENCH_STAGE_DIR="/opt/vfi/burn-explicit")
@@ -484,6 +500,20 @@ class BootrunTest(unittest.TestCase):
         self.assertEqual(rc, 6, out)
         self.assertIn("NOT A FRESH BOOT: boot_id fake-boot-id after the power cycle, fake-boot-id before", out)
         self.assertNotIn("bash -s --", logs["ssh.log"])                 # no shot, nothing ran on the bench
+
+
+class BootrunControllerDepsTest(unittest.TestCase):
+    """The controller side of bootrun.sh must not invoke tools whose output format varies by
+    platform: BSD wc left-pads its count and stock macOS ships no GNU hash tool, which broke
+    every boot on a macOS controller. The plan SHA gate (tools/cimp/cimp_plansha.py) replaces
+    both with Python hashlib and per-file scp fetches; this guard keeps them from creeping back."""
+
+    def test_no_wc_or_hash_tool_on_the_controller_side(self):
+        src = open(os.path.join(RUNNER_DIR, "bootrun.sh")).read()
+        controller = src.split("<<'R'", 1)[0]   # everything before the bench-side heredoc
+        self.assertNotRegex(controller, r"\bwc\b")
+        self.assertNotIn("sha256sum", controller)
+        self.assertNotIn("shasum", controller)
 
 
 class HostGuardTest(unittest.TestCase):
